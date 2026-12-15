@@ -931,6 +931,160 @@ func TestRound1RouterRegressions(t *testing.T) {
 	})
 }
 
+func TestRound2RouterRegressions(t *testing.T) {
+	t.Run("BlockerOnRedirectAndProceedExemption", func(t *testing.T) {
+		pageB := router.Route("b", router.Path[router.NoParams]().Lit("b"))
+		pageC := router.Route("c", router.Path[router.NoParams]().Lit("c"))
+		pageA := router.Route("a", router.Path[router.NoParams]().Lit("a")).
+			WithGuard(func(_ context.Context, gc *router.GuardContext) router.GuardResult {
+				if gc.ToLocation == "/a?tab=2" {
+					return router.Redirect(pageB.To(router.NoParams{}))
+				}
+				return router.Allow()
+			})
+
+		var b1, b2 *router.Blocker
+		tree, err := router.NewTree(
+			router.Node(pageA, func(rc *router.Context[router.NoParams, router.NoSearch]) {
+				b1 = router.UseBlocker(rc, func(tx router.Transition) bool { return tx.FromPath != tx.ToPath })
+				b2 = router.UseBlocker(rc, func(tx router.Transition) bool { return tx.ToPath == "/c" })
+				ui.Text("A")
+			}),
+			router.Node(pageB, func(_ *router.Context[router.NoParams, router.NoSearch]) { ui.Text("B") }),
+			router.Node(pageC, func(_ *router.Context[router.NoParams, router.NoSearch]) { ui.Text("C") }),
+		)
+		if err != nil {
+			t.Fatalf("NewTree failed: %v", err)
+		}
+		nav := router.NewNavigator(tree, router.WithInitialLocation("/a"))
+		tt := ui.NewTester(func() { nav.View() }, 300, 200)
+		defer assertTesterClean(t, tt)
+
+		// Navigation to /a?tab=2 passes b1, then guard redirects to /b which MUST re-check blocker b1.
+		nav.NavigateLocation("/a?tab=2")
+		tt.Frame()
+		if ui.Untrack(nav.UIRouter().Location) != "/a" || nav.Phase() != router.NavBlocking || !b1.IsBlocked() {
+			t.Fatalf("expected blocker on redirect /b, got loc=%q phase=%v b1=%v", ui.Untrack(nav.UIRouter().Location), nav.Phase(), b1.IsBlocked())
+		}
+		b1.Proceed()
+		tt.Frame()
+		if ui.Untrack(nav.UIRouter().Location) != "/b" || nav.Phase() != router.NavIdle {
+			t.Fatalf("expected Proceed to reach /b, got loc=%q phase=%v", ui.Untrack(nav.UIRouter().Location), nav.Phase())
+		}
+
+		// Navigate back to /a, confirm b1 on /c -> b2 must still evaluate /c independently.
+		nav.Back()
+		tt.Frame()
+		nav.Push(pageC.To(router.NoParams{}))
+		if !b1.IsBlocked() {
+			t.Fatal("expected b1 blocked on /c")
+		}
+		b1.Proceed()
+		if !b2.IsBlocked() || nav.Phase() != router.NavBlocking {
+			t.Fatalf("expected b2 still evaluated for /c after b1.Proceed(), phase=%v b2=%v", nav.Phase(), b2.IsBlocked())
+		}
+	})
+
+	t.Run("PreloadNavigationSupersedesCommit", func(t *testing.T) {
+		var nav *router.Navigator
+		inner := router.Route("inner", router.Path[router.NoParams]().Lit("inner"))
+		outer := router.Route("outer", router.Path[router.NoParams]().Lit("outer")).
+			WithPreload(func(_ context.Context, _ router.NoParams, _ router.NoSearch) {
+				nav.Push(inner.To(router.NoParams{}))
+			})
+		tree, err := router.NewTree(
+			router.Node(inner, func(_ *router.Context[router.NoParams, router.NoSearch]) { ui.Text("Inner") }),
+			router.Node(outer, func(_ *router.Context[router.NoParams, router.NoSearch]) { ui.Text("Outer") }),
+		)
+		if err != nil {
+			t.Fatalf("NewTree failed: %v", err)
+		}
+		nav = router.NewNavigator(tree)
+		nav.Push(outer.To(router.NoParams{}))
+		if ui.Untrack(nav.UIRouter().Location) != "/inner" {
+			t.Fatalf("outer commit overwrote navigation started inside WithPreload: got %q", ui.Untrack(nav.UIRouter().Location))
+		}
+	})
+
+	t.Run("NativeBackSupersedesAsyncGuard", func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		slow := router.Route("slow", router.Path[router.NoParams]().Lit("slow")).
+			WithAsyncGuard(func(ctx context.Context, _ *router.GuardContext) router.GuardResult {
+				close(started)
+				select {
+				case <-release:
+					return router.Allow()
+				case <-ctx.Done():
+					return router.Deny(ctx.Err())
+				}
+			})
+		pageA := router.Route("a", router.Path[router.NoParams]().Lit("a"))
+		pageB := router.Route("b", router.Path[router.NoParams]().Lit("b"))
+		tree, err := router.NewTree(
+			router.Node(pageA, func(_ *router.Context[router.NoParams, router.NoSearch]) { ui.Text("A") }),
+			router.Node(pageB, func(_ *router.Context[router.NoParams, router.NoSearch]) { ui.Text("B") }),
+			router.Node(slow, func(_ *router.Context[router.NoParams, router.NoSearch]) { ui.Text("Slow") }),
+		)
+		if err != nil {
+			t.Fatalf("NewTree failed: %v", err)
+		}
+		nav := router.NewNavigator(tree, router.WithInitialLocation("/a"))
+		tt := ui.NewTester(func() { nav.View() }, 300, 200)
+		defer assertTesterClean(t, tt)
+
+		nav.Push(pageB.To(router.NoParams{}))
+		tt.Frame()
+		nav.Push(slow.To(router.NoParams{}))
+		<-started
+
+		// Native back on underlying ui.Router while async guard is in flight must invalidate slow guard.
+		nav.UIRouter().Back()
+		tt.Frame()
+		close(release)
+		tt.Advance(20 * time.Millisecond)
+		if loc := ui.Untrack(nav.UIRouter().Location); loc != "/a" {
+			t.Fatalf("stale async guard overwrote native back: got %q", loc)
+		}
+		if nav.Phase() != router.NavIdle {
+			t.Fatalf("expected NavIdle after native back supersedes guard, got %v", nav.Phase())
+		}
+	})
+
+	t.Run("EscapedSegmentPrefixCollision", func(t *testing.T) {
+		type xyParams struct{ X, Y string }
+		p := router.Path[xyParams]().Lit("u").
+			Str("x", func(p xyParams) string { return p.X }, func(p *xyParams, v string) { p.X = v }).
+			Str("y", func(p xyParams) string { return p.Y }, func(p *xyParams, v string) { p.Y = v })
+		codec := router.ComparableSearchCodec(
+			func(q router.QueryReader) string { return q.String("v", "") },
+			func(v string, w *router.QueryWriter) { w.String("v", v) },
+		)
+		uRoute := router.RouteWithSearch("u", p, codec)
+
+		var firstRC *router.Context[xyParams, string]
+		tree, err := router.NewTree(router.Node(uRoute, func(rc *router.Context[xyParams, string]) {
+			if firstRC == nil {
+				firstRC = rc
+			}
+			ui.Text("U")
+		}))
+		if err != nil {
+			t.Fatalf("NewTree failed: %v", err)
+		}
+
+		nav := router.NewNavigator(tree, router.WithInitialLocation("/u/a%2Fb/c?v=first"))
+		tt := ui.NewTester(func() { nav.View() }, 300, 200)
+		defer assertTesterClean(t, tt)
+
+		nav.NavigateLocation("/u/a/b%2Fc?v=second")
+		tt.Frame()
+		if firstRC.Active().Peek() || firstRC.Search().Peek() != "first" {
+			t.Fatalf("escaped segment collision: hidden active=%v search=%q", firstRC.Active().Peek(), firstRC.Search().Peek())
+		}
+	})
+}
+
 func BenchmarkTrieMatch(b *testing.B) {
 	orgLayout := router.Layout("org",
 		router.Path[orgParams]().Lit("orgs").Str("org",

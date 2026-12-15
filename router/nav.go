@@ -104,7 +104,9 @@ type GuardResult struct {
 // Allow permits navigation to proceed.
 func Allow() GuardResult { return GuardResult{Action: GuardAllow} }
 
-// Redirect redirects navigation to target (pushing onto history unless Replace() is given).
+// Redirect redirects navigation to target, inheriting Push/Replace mode from the
+// intercepted navigation (converting Back/Forward to Push) unless opts specify Replace()
+// or ReplaceForward().
 func Redirect(target Target, opts ...NavOption) GuardResult {
 	return GuardResult{
 		Action:  GuardRedirect,
@@ -236,10 +238,14 @@ func (c *Context[P, S]) UpdateSearch(fn func(*S), opts ...NavOption) {
 	c.Nav.navigateRaw(loc, navPush, nil, opts...)
 }
 
+type mountedPageKey struct {
+	routeID   string
+	matchPath string
+}
+
 type mountedPage struct {
 	instID     uint64
-	routeID    string
-	matchPath  string
+	key        mountedPageKey
 	activeSig  *ui.Signal[bool]
 	pageLocSig *ui.Signal[string]
 }
@@ -458,7 +464,7 @@ func (n *Navigator) Go(delta int) {
 		loc:   toLoc,
 		kind:  navGo,
 		delta: actualDelta,
-	}, false)
+	})
 }
 
 // Preload cancels any prior preload context and invokes preload hooks across the full
@@ -478,13 +484,17 @@ func (n *Navigator) Preload(target Target) {
 			}
 		}
 		if hasChainPreload {
-			n.preloadMatched(m, normLoc)
+			n.preloadMatched(m, normLoc, 0, false)
 			return
 		}
 	}
 	if target.preload == nil {
 		return
 	}
+	n.runStandalonePreload(target.preload)
+}
+
+func (n *Navigator) runStandalonePreload(fn func(context.Context)) {
 	n.preloadMu.Lock()
 	if n.preloadCan != nil {
 		n.preloadCan()
@@ -493,7 +503,7 @@ func (n *Navigator) Preload(target Target) {
 	n.preloadCan = cancel
 	n.preloadMu.Unlock()
 
-	target.preload(ctx)
+	fn(ctx)
 }
 
 // Close cancels any in-flight preload/guard context, pending blocker state, and unload listeners.
@@ -530,14 +540,14 @@ func (n *Navigator) navigateRaw(loc string, defaultKind navKind, preloadFn func(
 		loc:       loc,
 		kind:      cfg.kind,
 		preloadFn: preloadFn,
-	}, false)
+	})
 }
 
-func (n *Navigator) dispatch(p pendingNav, skipBlockers bool) {
-	n.dispatchWithRedirects(p, skipBlockers, 0)
+func (n *Navigator) dispatch(p pendingNav) {
+	n.dispatchWithRedirects(p, 0, "", 0)
 }
 
-func (n *Navigator) dispatchWithRedirects(p pendingNav, skipBlockers bool, initialRedirects int) {
+func (n *Navigator) dispatchWithRedirects(p pendingNav, confirmedBlockerID uint64, confirmedLoc string, initialRedirects int) {
 	fromLoc := ui.Untrack(n.uiRouter.Location)
 	if fromLoc == "" {
 		fromLoc = "/"
@@ -563,7 +573,7 @@ func (n *Navigator) dispatchWithRedirects(p pendingNav, skipBlockers bool, initi
 	n.navGen++
 	myGen := n.navGen
 
-	if !skipBlockers && n.pending != nil {
+	if confirmedBlockerID == 0 && n.pending != nil {
 		n.clearBlockedSignals()
 		n.pending = nil
 	}
@@ -571,32 +581,33 @@ func (n *Navigator) dispatchWithRedirects(p pendingNav, skipBlockers bool, initi
 	fromPath := pathOfLocation(fromLoc)
 	toPath := pathOfLocation(p.loc)
 
-	if !skipBlockers {
-		tx := Transition{
-			FromLocation: fromLoc,
-			FromPath:     fromPath,
-			ToLocation:   p.loc,
-			ToPath:       toPath,
-			Delta:        p.delta,
-			IsReplace:    p.kind == navReplace || p.kind == navReplaceForward,
+	tx := Transition{
+		FromLocation: fromLoc,
+		FromPath:     fromPath,
+		ToLocation:   p.loc,
+		ToPath:       toPath,
+		Delta:        p.delta,
+		IsReplace:    p.kind == navReplace || p.kind == navReplaceForward,
+	}
+	for _, entry := range n.blockers {
+		if entry.id == confirmedBlockerID && p.loc == confirmedLoc {
+			continue
 		}
-		for _, entry := range n.blockers {
-			if entry.active != nil && !entry.active.Peek() {
-				continue
-			}
-			if entry.shouldBlock != nil && entry.shouldBlock(tx) {
-				if n.navGen != myGen {
-					return
-				}
-				p.blockerID = entry.id
-				n.pending = &p
-				entry.blocker.blocked.Set(true)
-				n.phaseSig.Set(NavBlocking)
-				return
-			}
+		if entry.active != nil && !entry.active.Peek() {
+			continue
+		}
+		if entry.shouldBlock != nil && entry.shouldBlock(tx) {
 			if n.navGen != myGen {
 				return
 			}
+			p.blockerID = entry.id
+			n.pending = &p
+			entry.blocker.blocked.Set(true)
+			n.phaseSig.Set(NavBlocking)
+			return
+		}
+		if n.navGen != myGen {
+			return
 		}
 	}
 
@@ -736,7 +747,7 @@ func (n *Navigator) handleGuardOutcome(myGen uint64, res GuardResult, p pendingN
 			loc:       res.Target.Location(),
 			kind:      nextKind,
 			preloadFn: res.Target.preload,
-		}, true, redirects+1)
+		}, 0, "", redirects+1)
 	}
 }
 
@@ -753,9 +764,12 @@ func (n *Navigator) commitNavigation(
 	}
 	n.phaseSig.Set(NavCommitting)
 	if matched != nil {
-		n.preloadMatched(matched, curLoc)
+		n.preloadMatched(matched, curLoc, myGen, true)
 	} else if curPreload != nil {
-		n.Preload(Target{preload: curPreload})
+		n.runStandalonePreload(curPreload)
+	}
+	if n.navGen != myGen {
+		return
 	}
 
 	n.committing = true
@@ -783,7 +797,7 @@ func (n *Navigator) commitNavigation(
 	n.phaseSig.Set(NavIdle)
 }
 
-func (n *Navigator) preloadMatched(m *routeMatch, loc string) {
+func (n *Navigator) preloadMatched(m *routeMatch, loc string, expectedGen uint64, checkGen bool) {
 	hasPreload := false
 	for _, s := range m.route.steps {
 		if s.preload != nil {
@@ -803,8 +817,14 @@ func (n *Navigator) preloadMatched(m *routeMatch, loc string) {
 	n.preloadMu.Unlock()
 
 	for i, s := range m.route.steps {
+		if checkGen && n.navGen != expectedGen {
+			return
+		}
 		if s.preload != nil {
 			s.preload(ctx, m.stepParams[i], loc)
+			if checkGen && n.navGen != expectedGen {
+				return
+			}
 		}
 	}
 }
@@ -816,7 +836,7 @@ func (n *Navigator) proceedBlocked(blockerID uint64) {
 	p := *n.pending
 	n.pending = nil
 	n.clearBlockedSignals()
-	n.dispatch(p, true)
+	n.dispatchWithRedirects(p, blockerID, p.loc, 0)
 }
 
 func (n *Navigator) resetBlocked(blockerID uint64) {
@@ -919,15 +939,33 @@ func (n *Navigator) syncExternalLocation(loc string) {
 	if n.committing {
 		return
 	}
+	externalChanged := true
 	if len(n.history) > 0 {
 		if n.history[n.historyAt] == loc {
 			// Initial mount or no-op location sync.
+			externalChanged = false
 		} else if n.historyAt > 0 && n.history[n.historyAt-1] == loc {
 			n.historyAt--
 		} else if n.historyAt+1 < len(n.history) && n.history[n.historyAt+1] == loc {
 			n.historyAt++
 		} else {
 			n.recordHistoryPush(loc)
+		}
+	}
+	if externalChanged {
+		// Real external navigation (native Back/Forward/ui.Link) supersedes in-flight guards & pending blockers.
+		n.navGen++
+		if n.guardCan != nil {
+			n.guardCan()
+			n.guardCan = nil
+		}
+		if n.pending != nil {
+			n.pending = nil
+			n.clearBlockedSignals()
+		}
+		n.lastErrSig.Set(nil)
+		if n.phaseSig.Peek() != NavIdle {
+			n.phaseSig.Set(NavIdle)
 		}
 	}
 	p := pathOfLocation(loc)
@@ -950,10 +988,21 @@ func (n *Navigator) syncActiveIDs(curPath string) {
 	n.activeIDs.Set(ids)
 }
 
+func escapedPrefix(segs []string) string {
+	if len(segs) == 0 {
+		return "/"
+	}
+	esc := make([]string, len(segs))
+	for i, s := range segs {
+		esc[i] = escapeSegment(s)
+	}
+	return "/" + strings.Join(esc, "/")
+}
+
 func (n *Navigator) updateMountedActive(curLoc, curPath string) {
 	segs := segmentsOfLocation(curPath)
 	m, err := n.tree.matchSegments(segs)
-	activeKeys := make(map[string]bool)
+	activeKeys := make(map[mountedPageKey]bool)
 	if err == nil && m != nil {
 		pos := 0
 		for _, step := range m.route.steps {
@@ -962,12 +1011,14 @@ func (n *Navigator) updateMountedActive(curLoc, curPath string) {
 			} else {
 				pos = min(pos+step.segCount, len(segs))
 			}
-			prefixPath := "/" + strings.Join(segs[:pos], "/")
-			activeKeys[step.routeID+"|"+prefixPath] = true
+			activeKeys[mountedPageKey{
+				routeID:   step.routeID,
+				matchPath: escapedPrefix(segs[:pos]),
+			}] = true
 		}
 	}
 	for _, mp := range n.mountedPages {
-		want := activeKeys[mp.routeID+"|"+mp.matchPath]
+		want := activeKeys[mp.key]
 		if want {
 			mp.pageLocSig.Set(curLoc)
 		}
@@ -984,8 +1035,7 @@ func (n *Navigator) registerMountedPage(routeID, matchPath, rawLoc string) (uint
 	pageLocSig := ui.NewSignal(rawLoc)
 	mp := &mountedPage{
 		instID:     id,
-		routeID:    routeID,
-		matchPath:  matchPath,
+		key:        mountedPageKey{routeID: routeID, matchPath: matchPath},
 		activeSig:  activeSig,
 		pageLocSig: pageLocSig,
 	}
@@ -1062,7 +1112,7 @@ func (n *Navigator) renderLevel(r *ui.Route, stepIdx int, preMatched *routeMatch
 			consumed = min(consumed+s.segCount, len(allSegs))
 		}
 	}
-	matchPath := "/" + strings.Join(allSegs[:consumed], "/")
+	matchPath := escapedPrefix(allSegs[:consumed])
 	instID, pageLocSig, activeSig := n.registerMountedPage(step.routeID, matchPath, rawLoc)
 
 	if step.isLayout {

@@ -19,11 +19,12 @@
 //     intercepted before touching ui.Router. Direct calls to ui.Router.Push/Back,
 //     native ui.Link, ui.BackButton, Cmd+[/Alt+Left shortcuts, browser popstate,
 //     Android SystemStack back, and iOS SystemStack edge-swipe bypass Navigator guards.
-//   - Per-page Search parsing reads r.Query("") (to subscribe only to the page's own
-//     location signal) alongside ui.Untrack(uiRouter.Location) so multi-value queries
-//     (?tag=a&tag=b) are preserved without subscribing hidden Keep-Alive pages to the
-//     global router signal.
-//   - Active page tracking distinguishes pages by path/layout chain. If the exact same
-//     path is pushed multiple times into history concurrently, pure userland cannot
-//     distinguish two identical-path routePage instances until upstream Route.Active lands.
+//   - Per-page Search parsing reads a per-page location snapshot updated only when that
+//     page is active, so multi-value queries (?tag=a&tag=b) are preserved while keeping
+//     hidden Keep-Alive pages isolated from both global router signals and active pages'
+//     search updates.
+//   - Active page tracking distinguishes pages by (routeID, canonical escaped prefix).
+//     If the exact same path is pushed multiple times into history concurrently, pure
+//     userland cannot distinguish two identical-path routePage instances until upstream
+//     Route.Active lands.
 package router
