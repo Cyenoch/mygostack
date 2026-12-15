@@ -1,6 +1,7 @@
 package query
 
 import (
+	"context"
 	"sync/atomic"
 	"time"
 
@@ -36,8 +37,8 @@ func WithPlaceholder[V any](fn func() (V, bool)) UseOption[V] {
 	}
 }
 
-// WithRefetchInterval enables recursive polling every d while the subscription is active
-// and the window is visible.
+// WithRefetchInterval enables recursive polling every d while the subscription is bound,
+// active, and the client is open.
 func WithRefetchInterval[V any](d time.Duration) UseOption[V] {
 	return func(c *useConfig[V]) {
 		c.refetchInterval = d
@@ -141,22 +142,25 @@ type observer[K comparable, V any] struct {
 	disposed      atomic.Bool
 	syncScheduled atomic.Bool
 
-	// Owned under client.mu
-	bound        bool
-	curKey       K
-	curEntry     *entry[K, V]
-	curFlight    *flight[V]
-	hasPrev      bool
-	prevData     V
-	isPlacehold  bool
+	// Guarded by client.mu (bound also mirrored for UI-thread poll check).
+	bound    bool
+	boundAt  atomic.Bool
+	curKey   K
+	curEntry *entry[K, V]
+	hasPrev  bool
+	prevData V
 }
 
 func (o *observer[K, V]) isActiveObserver() bool {
 	return !o.disposed.Load() && o.effectiveAct.Load()
 }
 
+func (o *observer[K, V]) wantsReconnectRefetch() bool {
+	return o.cfg.refetchReconnect
+}
+
 func (o *observer[K, V]) scheduleSync() {
-	if o.disposed.Load() {
+	if o.disposed.Load() || o.client.closed.Load() {
 		return
 	}
 	if !o.syncScheduled.CompareAndSwap(false, true) {
@@ -164,7 +168,7 @@ func (o *observer[K, V]) scheduleSync() {
 	}
 	o.client.dispatchUI(func() {
 		o.syncScheduled.Store(false)
-		if o.disposed.Load() {
+		if o.disposed.Load() || o.client.closed.Load() {
 			return
 		}
 		o.syncFromEntry()
@@ -180,6 +184,9 @@ func (o *observer[K, V]) syncFromEntry() {
 		fetching      bool
 		paused        bool
 		isPlaceholder bool
+		tryPlacehold  bool
+		hasPrev       = o.hasPrev
+		prevData      = o.prevData
 	)
 	if o.bound && o.curEntry != nil {
 		e := o.curEntry
@@ -188,25 +195,27 @@ func (o *observer[K, V]) syncFromEntry() {
 			data = e.data
 			o.hasPrev = true
 			o.prevData = e.data
-			o.isPlacehold = false
-		} else if o.cfg.keepPreviousData && o.hasPrev {
+		} else if o.cfg.keepPreviousData && hasPrev {
 			hasData = true
-			data = o.prevData
+			data = prevData
 			isPlaceholder = true
-			o.isPlacehold = true
 		} else if o.cfg.placeholder != nil {
-			if pv, ok := o.cfg.placeholder(); ok {
-				hasData = true
-				data = pv
-				isPlaceholder = true
-				o.isPlacehold = true
-			}
+			tryPlacehold = true
 		}
 		err = e.err
 		fetching = e.fetching
 		paused = e.paused
 	}
 	o.client.mu.Unlock()
+
+	// Call user placeholder callback strictly outside Client.mu to allow re-entrant Client reads.
+	if tryPlacehold {
+		if pv, ok := o.cfg.placeholder(); ok {
+			hasData = true
+			data = pv
+			isPlaceholder = true
+		}
+	}
 
 	o.applySignals(hasData, isPlaceholder, data, err, fetching, paused)
 }
@@ -240,33 +249,31 @@ func (o *observer[K, V]) applySignals(hasData, isPlaceholder bool, data V, err e
 func (o *observer[K, V]) rebindKey(key K, enabled bool) {
 	c := o.client
 	c.mu.Lock()
-	if o.disposed.Load() {
+	if o.disposed.Load() || c.closed.Load() {
 		c.mu.Unlock()
+		o.stopPoll()
 		return
 	}
 	if o.bound && o.curEntry != nil && enabled && o.curKey == key {
-		// Same key; check if entry became stale while active.
 		if o.effectiveAct.Load() && o.curEntry.isStale(c.clock.Now(), c.staleTimeOf(o.def.spec.StaleTime)) {
-			f := c.startOrJoinFlightLocked(o.table, o.curEntry, false)
-			if f != nil && o.curFlight != f {
-				f.waiters++
-				o.curFlight = f
-			}
+			c.startOrJoinFlightLocked(o.table, o.curEntry, false)
 		}
 		c.unlockAndFlush()
+		o.syncPollState()
 		o.syncFromEntry()
 		return
 	}
 
-	// Detach previous entry if any.
 	o.detachLocked()
 
 	if !enabled {
 		o.bound = false
+		o.boundAt.Store(false)
 		o.hasPrev = false
 		var zero V
 		o.prevData = zero
 		c.unlockAndFlush()
+		o.syncPollState()
 		o.applySignals(false, false, zero, nil, false, false)
 		return
 	}
@@ -274,21 +281,16 @@ func (o *observer[K, V]) rebindKey(key K, enabled bool) {
 	e := o.table.getOrCreateLocked(c, key)
 	c.cancelGCLocked(e)
 	o.bound = true
+	o.boundAt.Store(true)
 	o.curKey = key
 	o.curEntry = e
 	e.observers[o] = struct{}{}
 
-	if f := e.activeFlight; f != nil {
-		f.waiters++
-		o.curFlight = f
-	} else if o.effectiveAct.Load() && e.isStale(c.clock.Now(), c.staleTimeOf(o.def.spec.StaleTime)) {
-		f := c.startOrJoinFlightLocked(o.table, e, false)
-		if f != nil {
-			f.waiters++
-			o.curFlight = f
-		}
+	if e.activeFlight == nil && o.effectiveAct.Load() && e.isStale(c.clock.Now(), c.staleTimeOf(o.def.spec.StaleTime)) {
+		c.startOrJoinFlightLocked(o.table, e, false)
 	}
 	c.unlockAndFlush()
+	o.syncPollState()
 	o.syncFromEntry()
 }
 
@@ -298,31 +300,32 @@ func (o *observer[K, V]) detachLocked() {
 	}
 	e := o.curEntry
 	delete(e.observers, o)
-	if o.curFlight != nil {
-		o.client.releaseWaiterLocked(o.table, e, o.curFlight)
-		o.curFlight = nil
-	}
+	o.curEntry = nil
+	o.bound = false
+	o.boundAt.Store(false)
+	o.client.cancelFlightIfUnneededLocked(o.table, e, e.activeFlight)
 	if len(e.observers) == 0 && e.activeFlight == nil {
 		o.client.scheduleGCLocked(o.table, e)
 	}
-	o.curEntry = nil
-	o.bound = false
 }
 
 func (o *observer[K, V]) forceRefetch() {
 	c := o.client
 	c.mu.Lock()
-	if o.disposed.Load() || !o.bound || o.curEntry == nil {
+	if o.disposed.Load() || c.closed.Load() || !o.bound || o.curEntry == nil {
 		c.mu.Unlock()
 		return
 	}
 	e := o.curEntry
 	e.invalidated = true
-	f := c.startOrJoinFlightLocked(o.table, e, false)
-	if f != nil && o.curFlight != f {
-		f.waiters++
-		o.curFlight = f
+	e.writeGen++
+	if f := e.activeFlight; f != nil {
+		f.settle(context.Canceled)
+		e.activeFlight = nil
+		e.fetching = false
+		e.paused = false
 	}
+	c.startOrJoinFlightLocked(o.table, e, false)
 	c.unlockAndFlush()
 	o.syncFromEntry()
 }
@@ -334,14 +337,33 @@ func (o *observer[K, V]) stopPoll() {
 	}
 }
 
+func (o *observer[K, V]) syncPollState() {
+	if o.shouldPoll() {
+		if o.pollCancel == nil {
+			o.startPoll()
+		}
+		return
+	}
+	o.stopPoll()
+}
+
+func (o *observer[K, V]) shouldPoll() bool {
+	return !o.disposed.Load() &&
+		!o.client.closed.Load() &&
+		o.boundAt.Load() &&
+		o.effectiveAct.Load() &&
+		o.cfg.refetchInterval > 0 &&
+		o.win != nil
+}
+
 func (o *observer[K, V]) startPoll() {
 	o.stopPoll()
-	if o.disposed.Load() || o.cfg.refetchInterval <= 0 || !o.effectiveAct.Load() || o.win == nil {
+	if !o.shouldPoll() {
 		return
 	}
 	o.pollCancel = o.win.After(o.cfg.refetchInterval, func() {
 		o.pollCancel = nil
-		if o.disposed.Load() || !o.effectiveAct.Load() {
+		if !o.shouldPoll() {
 			return
 		}
 		o.client.mu.Lock()
@@ -437,11 +459,12 @@ func UseConditional[K comparable, V any](h Handle, def *QueryDef[K, V], keyFn fu
 	}
 
 	res := &Result[V]{
-		dataSig:        ui.NewSignalFunc(initData, def.equal),
-		hasDataSig:     ui.NewSignal(initHasData),
-		statusSig:      ui.NewSignal(initStatus),
-		fetchSig:       ui.NewSignal(initFetch),
-		errSig:         ui.NewSignalFunc[error](initErr, func(a, b error) bool { return a == b }),
+		dataSig:    ui.NewSignalFunc(initData, def.equal),
+		hasDataSig: ui.NewSignal(initHasData),
+		statusSig:  ui.NewSignal(initStatus),
+		fetchSig:   ui.NewSignal(initFetch),
+		// Never compare two non-nil error interfaces with == (may hold uncomparable dynamic values).
+		errSig:         ui.NewSignalFunc[error](initErr, func(a, b error) bool { return a == nil && b == nil }),
 		placeholderSig: ui.NewSignal(false),
 		phaseSig:       ui.NewSignal(initPhase),
 	}
@@ -458,7 +481,9 @@ func UseConditional[K comparable, V any](h Handle, def *QueryDef[K, V], keyFn fu
 		winHidden:  win.WindowHidden(),
 		winActive:  win.WindowActive(),
 	}
-	res.refetchFn = obs.forceRefetch
+	res.refetchFn = func() {
+		obs.keyTick.Set(obs.keyTick.Peek() + 1)
+	}
 
 	initActive := ui.Untrack(func() bool {
 		if win.WindowHidden().Get() {
@@ -474,7 +499,8 @@ func UseConditional[K comparable, V any](h Handle, def *QueryDef[K, V], keyFn fu
 		tick    uint64
 	}
 
-	// Watch key changes & manual refetch ticks; keyTick guarantees Watch is never static.
+	// Watch key changes and manual Refetch ticks; keyTick ensures Watch is never static.
+	keyMounted := false
 	ui.WatchFunc(
 		func() keySnap {
 			tick := obs.keyTick.Get()
@@ -485,7 +511,12 @@ func UseConditional[K comparable, V any](h Handle, def *QueryDef[K, V], keyFn fu
 			k, ok := keyFn()
 			return keySnap{key: k, enabled: ok, tick: tick}
 		},
-		func(cur, _ keySnap) {
+		func(cur, prev keySnap) {
+			if keyMounted && cur.tick != prev.tick && cur.enabled && cur.key == prev.key {
+				obs.forceRefetch()
+				return
+			}
+			keyMounted = true
 			obs.rebindKey(cur.key, cur.enabled)
 		},
 		func(a, b keySnap) bool {
@@ -508,28 +539,18 @@ func UseConditional[K comparable, V any](h Handle, def *QueryDef[K, V], keyFn fu
 			obs.effectiveAct.Store(active)
 			if !visMounted {
 				visMounted = true
-				if active {
-					obs.startPoll()
-				}
+				obs.syncPollState()
 				return
 			}
-			if active {
-				if !prev {
-					obs.client.mu.Lock()
-					if obs.bound && obs.curEntry != nil && obs.curEntry.isStale(obs.client.clock.Now(), obs.client.staleTimeOf(obs.def.spec.StaleTime)) {
-						f := obs.client.startOrJoinFlightLocked(obs.table, obs.curEntry, false)
-						if f != nil && obs.curFlight != f {
-							f.waiters++
-							obs.curFlight = f
-						}
-					}
-					obs.client.unlockAndFlush()
-					obs.syncFromEntry()
+			if active && !prev {
+				obs.client.mu.Lock()
+				if obs.bound && obs.curEntry != nil && obs.curEntry.isStale(obs.client.clock.Now(), obs.client.staleTimeOf(obs.def.spec.StaleTime)) {
+					obs.client.startOrJoinFlightLocked(obs.table, obs.curEntry, false)
 				}
-				obs.startPoll()
-			} else {
-				obs.stopPoll()
+				obs.client.unlockAndFlush()
+				obs.syncFromEntry()
 			}
+			obs.syncPollState()
 		},
 	)
 
@@ -552,11 +573,7 @@ func UseConditional[K comparable, V any](h Handle, def *QueryDef[K, V], keyFn fu
 			obs.lastFocusAt = now
 			obs.client.mu.Lock()
 			if obs.bound && obs.curEntry != nil && obs.curEntry.isStale(now, obs.client.staleTimeOf(obs.def.spec.StaleTime)) {
-				f := obs.client.startOrJoinFlightLocked(obs.table, obs.curEntry, false)
-				if f != nil && obs.curFlight != f {
-					f.waiters++
-					obs.curFlight = f
-				}
+				obs.client.startOrJoinFlightLocked(obs.table, obs.curEntry, false)
 			}
 			obs.client.unlockAndFlush()
 			obs.syncFromEntry()
@@ -568,7 +585,7 @@ func UseConditional[K comparable, V any](h Handle, def *QueryDef[K, V], keyFn fu
 		obs.stopPoll()
 		client.mu.Lock()
 		obs.detachLocked()
-		client.mu.Unlock()
+		client.unlockAndFlush()
 		client.unregisterWindow(win)
 	})
 

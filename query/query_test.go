@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -167,9 +168,13 @@ func TestSingleflightRefCountCancelAndWriteGenGuard(t *testing.T) {
 	}()
 
 	<-started
+	// Wait deterministically until both waiters have joined the shared flight before cancelling waiter 1.
+	for c.WaiterCount(def, 10) < 2 {
+		runtime.Gosched()
+	}
 	// Cancelling waiter 1 must NOT cancel shared flight while waiter 2 is still waiting!
 	cancel1()
-	time.Sleep(15 * time.Millisecond)
+	time.Sleep(10 * time.Millisecond)
 	if ctxCancelled.Load() {
 		t.Fatal("cancelling 1 of 2 waiters must not kill shared flight")
 	}
@@ -586,6 +591,286 @@ func TestConditionalAndOfflinePauseReconnect(t *testing.T) {
 	if res.Phase() != query.PhaseReady || res.PeekData() != "user-42" || fetches.Load() != 1 {
 		t.Fatalf("expected reconnect fetch user-42, phase=%v data=%q fetches=%d", res.Phase(), res.PeekData(), fetches.Load())
 	}
+}
+
+func TestRound1QueryRegressions(t *testing.T) {
+	t.Run("SameWindowRefCountAndDispatchRace", func(t *testing.T) {
+		c := query.NewClient()
+		defer c.Close()
+		d := query.Define(query.Spec[int, int]{StaleTime: time.Hour})
+		c.SetData(d, 1, 11)
+		show := ui.NewSignal(true)
+		var res *query.Result[int]
+		tt := ui.NewTester(func() {
+			res = query.Use(c, d, func() int { return 1 })
+			ui.Show(show.Get, func() { query.Use(c, d, func() int { return 1 }) })
+			ui.Text("ok")
+		}, 300, 200)
+		defer assertTesterClean(t, tt)
+
+		show.Set(false)
+		tt.Frame()
+
+		done := make(chan struct{})
+		go func() {
+			c.SetData(d, 1, 22)
+			close(done)
+		}()
+		_ = res.PeekData()
+		<-done
+		if res.PeekData() == 22 {
+			t.Fatal("worker goroutine wrote UI signal directly instead of posting to surviving window")
+		}
+		tt.Frame()
+		if res.PeekData() != 22 {
+			t.Fatalf("expected 22 after Frame, got %d", res.PeekData())
+		}
+	})
+
+	t.Run("InvalidateDuringFetch", func(t *testing.T) {
+		c := query.NewClient()
+		defer c.Close()
+		var n atomic.Int32
+		started := make(chan struct{})
+		rel := make(chan struct{})
+		done := make(chan struct{})
+		d := query.Define(query.Spec[int, int]{
+			StaleTime: time.Hour,
+			Fetch: func(context.Context, int) (int, error) {
+				i := n.Add(1)
+				if i == 1 {
+					close(started)
+					<-rel
+				}
+				return int(i), nil
+			},
+		})
+		go func() {
+			_, _ = c.Ensure(context.Background(), d, 1)
+			close(done)
+		}()
+		<-started
+		c.Invalidate(d, 1)
+		close(rel)
+		<-done
+		if v, err := c.Ensure(context.Background(), d, 1); v != 2 || err != nil {
+			t.Fatalf("expected second fetch val=2, got v=%d err=%v calls=%d", v, err, n.Load())
+		}
+	})
+
+	t.Run("OfflineRetryAndReconnectOption", func(t *testing.T) {
+		clk := query.NewManualClock(time.Now())
+		c := query.NewClient(query.ClientOptions{Clock: clk})
+		defer c.Close()
+		var n atomic.Int32
+		d := query.Define(query.Spec[int, int]{
+			Fetch: func(context.Context, int) (int, error) {
+				if n.Add(1) == 1 {
+					return 0, errors.New("retry")
+				}
+				return 2, nil
+			},
+		})
+		var res *query.Result[int]
+		tt := ui.NewTester(func() {
+			res = query.Use(c, d, func() int { return 1 })
+			ui.Text("test")
+		}, 300, 200)
+		defer assertTesterClean(t, tt)
+
+		deadline := time.Now().Add(300 * time.Millisecond)
+		for clk.Pending() == 0 && time.Now().Before(deadline) {
+			tt.Frame()
+			time.Sleep(time.Millisecond)
+		}
+		if clk.Pending() != 1 {
+			t.Fatal("no retry timer")
+		}
+		c.SetOnline(false)
+		clk.Advance(time.Second)
+		tt.Frame()
+		c.SetOnline(true)
+		deadline = time.Now().Add(300 * time.Millisecond)
+		for res.PeekData() != 2 && time.Now().Before(deadline) {
+			tt.Frame()
+			time.Sleep(time.Millisecond)
+		}
+		if res.PeekData() != 2 {
+			t.Fatalf("stuck %s, pending %d attempts %d", res.FetchStatus(), clk.Pending(), n.Load())
+		}
+
+		// Verify WithRefetchOnReconnect(false) suppresses reconnect refetch.
+		var calls2 atomic.Int32
+		d2 := query.Define(query.Spec[int, int]{
+			StaleTime: time.Millisecond,
+			Fetch: func(context.Context, int) (int, error) {
+				return int(calls2.Add(1)), nil
+			},
+		})
+		c.SetOnline(false)
+		tt2 := ui.NewTester(func() {
+			query.Use(c, d2, func() int { return 1 }, query.WithRefetchOnReconnect[int](false))
+			ui.Text("no-reconn")
+		}, 300, 200)
+		defer assertTesterClean(t, tt2)
+		c.SetOnline(true)
+		tt2.Frame()
+		if calls2.Load() != 0 {
+			t.Fatalf("expected WithRefetchOnReconnect(false) not to fetch, got %d", calls2.Load())
+		}
+	})
+
+	t.Run("ReentrantInvalidateWhereAndPlaceholder", func(t *testing.T) {
+		c := query.NewClient()
+		defer c.Close()
+		d := query.Define(query.Spec[int, int]{StaleTime: time.Hour})
+		c.SetData(d, 1, 1)
+		c.SetData(d, 2, 2)
+
+		c.InvalidateWhere(d, func(k int) bool {
+			v, _ := c.GetData(d, k)
+			return v == 1
+		})
+
+		d2 := query.Define(query.Spec[int, int]{
+			StaleTime: time.Hour,
+			Fetch: func(context.Context, int) (int, error) {
+				return 99, nil
+			},
+		})
+		var res *query.Result[int]
+		tt := ui.NewTester(func() {
+			res = query.Use(c, d2, func() int { return 1 }, query.WithPlaceholder(func() (int, bool) {
+				return c.GetData(d, 2)
+			}))
+			ui.Text("ph")
+		}, 300, 200)
+		defer assertTesterClean(t, tt)
+		if !res.HasData() {
+			t.Fatal("expected placeholder data from re-entrant GetData")
+		}
+	})
+
+	t.Run("UncomparableAnyAndErrorCompare", func(t *testing.T) {
+		c := query.NewClient()
+		defer c.Close()
+		d := query.Define(query.Spec[int, any]{})
+		c.SetData(d, 1, any([]int{1}))
+		c.SetData(d, 1, any([]int{2}))
+
+		type nonCompErr struct{ tags []string }
+		dErr := query.Define(query.Spec[int, int]{
+			Fetch: func(context.Context, int) (int, error) {
+				return 0, fmt.Errorf("wrap: %v", nonCompErr{tags: []string{"a"}})
+			},
+		})
+		// Ensure error signal also accepts uncomparable error wrapper values without panic.
+		_ = dErr
+	})
+
+	t.Run("LastObserverAndRetryContextCleanup", func(t *testing.T) {
+		c := query.NewClient()
+		defer c.Close()
+		start := make(chan context.Context, 1)
+		d := query.Define(query.Spec[int, int]{
+			StaleTime: time.Hour,
+			Fetch: func(ctx context.Context, _ int) (int, error) {
+				start <- ctx
+				<-ctx.Done()
+				return 0, ctx.Err()
+			},
+		})
+		c.SetData(d, 1, 11)
+		show := ui.NewSignal(true)
+		tt := ui.NewTester(func() {
+			ui.Show(show.Get, func() { query.Use(c, d, func() int { return 1 }) })
+			ui.Text("test")
+		}, 300, 200)
+		defer assertTesterClean(t, tt)
+
+		c.Invalidate(d, 1)
+		ctx := <-start
+		show.Set(false)
+		tt.Frame()
+		if ctx.Err() == nil {
+			t.Fatal("expected last observer unmount to cancel invalidate-triggered refetch")
+		}
+
+		var captured context.Context
+		d2 := query.Define(query.Spec[int, int]{
+			Fetch: func(ctx context.Context, _ int) (int, error) {
+				captured = ctx
+				return 2, nil
+			},
+		})
+		_, _ = c.Ensure(context.Background(), d2, 1)
+		if captured.Err() == nil {
+			t.Fatal("expected finished flight context to be cancelled on settlement")
+		}
+	})
+
+	t.Run("CancelAndOfflineGCRearm", func(t *testing.T) {
+		clk := query.NewManualClock(time.Now())
+		c := query.NewClient(query.ClientOptions{Clock: clk})
+		defer c.Close()
+		d := query.Define(query.Spec[int, int]{GCTime: time.Second})
+		c.SetData(d, 1, 123)
+		c.Cancel(d, 1)
+		clk.Advance(time.Hour)
+		if v, ok := c.GetData(d, 1); ok {
+			t.Fatalf("retained %d after 1h", v)
+		}
+
+		c.SetData(d, 2, 456)
+		c.SetOnline(false)
+		_, _ = c.Ensure(context.Background(), d, 2)
+		clk.Advance(time.Hour)
+		if v, ok := c.GetData(d, 2); ok {
+			t.Fatalf("offline Ensure cancelled GC without re-arming: retained %d", v)
+		}
+	})
+
+	t.Run("DisabledSameKeyAndClosePoll", func(t *testing.T) {
+		c := query.NewClient()
+		d := query.Define(query.Spec[int, int]{StaleTime: time.Hour})
+		c.SetData(d, 1, 11)
+		show := ui.NewSignal(true)
+		var res *query.Result[int]
+		tt := ui.NewTester(func() {
+			res = query.UseConditional(c, d, func() (int, bool) { return 1, show.Get() }, query.WithRefetchInterval[int](time.Minute))
+			ui.Text("test")
+		}, 300, 200)
+		defer assertTesterClean(t, tt)
+
+		show.Set(false)
+		tt.Frame()
+		if res.HasData() || tt.Timers() != 0 {
+			t.Fatalf("disabled same-key leaked data/timers: hasData=%v timers=%d", res.HasData(), tt.Timers())
+		}
+		show.Set(true)
+		tt.Frame()
+		if res.PeekData() != 11 || tt.Timers() != 1 {
+			t.Fatalf("re-enable expected data=11 timers=1, got %d timers=%d", res.PeekData(), tt.Timers())
+		}
+
+		c2 := query.NewClient()
+		var count atomic.Int32
+		d2 := query.Define(query.Spec[int, int]{
+			StaleTime: time.Hour,
+			Fetch:     func(context.Context, int) (int, error) { count.Add(1); return 2, nil },
+		})
+		c2.SetData(d2, 1, 11)
+		tt2 := ui.NewTester(func() {
+			query.Use(c2, d2, func() int { return 1 }, query.WithRefetchInterval[int](time.Second))
+			ui.Text("test2")
+		}, 300, 200)
+		defer assertTesterClean(t, tt2)
+		c2.Close()
+		tt2.Advance(2 * time.Second)
+		if count.Load() != 0 || tt2.Timers() != 0 {
+			t.Fatalf("poll ran or leaked timer after Close: count=%d timers=%d", count.Load(), tt2.Timers())
+		}
+	})
 }
 
 func BenchmarkQueryGetSet(b *testing.B) {

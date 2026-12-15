@@ -2,7 +2,6 @@ package query
 
 import (
 	"context"
-	"reflect"
 	"sync/atomic"
 	"time"
 )
@@ -44,7 +43,7 @@ type Spec[K comparable, V any] struct {
 	// Retry overrides the client's DefaultRetry policy for this query definition.
 	Retry RetryPolicy
 	// Equal compares cached values to suppress redundant reactive notifications.
-	// If nil and V is comparable, == is used automatically.
+	// When nil, updates wake subscribers unconditionally via write versions without reflection.
 	Equal func(a, b V) bool
 	// Tags derives typed invalidation tags for key k.
 	Tags func(k K) []Tag
@@ -61,14 +60,10 @@ type QueryDef[K comparable, V any] struct {
 
 // Define creates a QueryDef[K, V] from Spec[K, V].
 func Define[K comparable, V any](spec Spec[K, V]) *QueryDef[K, V] {
-	eq := spec.Equal
-	if eq == nil && reflect.TypeFor[V]().Comparable() {
-		eq = func(a, b V) bool { return any(a) == any(b) }
-	}
 	return &QueryDef[K, V]{
 		id:    nextDefID.Add(1),
 		spec:  spec,
-		equal: eq,
+		equal: spec.Equal,
 	}
 }
 

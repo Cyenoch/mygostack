@@ -2,8 +2,8 @@ package query
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -13,18 +13,20 @@ import (
 )
 
 const (
-	defaultStaleTime     = 0
 	defaultGCTime        = 5 * time.Minute
 	defaultFocusThrottle = 2 * time.Second
 )
 
+// ErrOffline is returned by Ensure when the client is offline.
+var ErrOffline = errors.New("query: offline")
+
 // ClientOptions configures a shared QueryClient.
 type ClientOptions struct {
-	DefaultStaleTime  time.Duration
-	DefaultGCTime     time.Duration
-	DefaultRetry      RetryPolicy
-	FocusThrottle     time.Duration
-	Clock             Clock
+	DefaultStaleTime    time.Duration
+	DefaultGCTime       time.Duration
+	DefaultRetry        RetryPolicy
+	FocusThrottle       time.Duration
+	Clock               Clock
 	SkipPrefetchMetered bool
 }
 
@@ -70,7 +72,17 @@ type anyEntry interface {
 	invalidateFromTag(c *Client)
 }
 
+type flightState uint8
+
+const (
+	flightRunning flightState = iota
+	flightBackoff
+	flightPaused
+	flightSettled
+)
+
 type flight[V any] struct {
+	state         flightState
 	ctx           context.Context
 	cancel        context.CancelFunc
 	waiters       int
@@ -84,7 +96,30 @@ type flight[V any] struct {
 	retryStop     func() bool
 }
 
-func (f *flight[V]) finish() {
+func (f *flight[V]) settle(err error) {
+	if f.retryStop != nil {
+		f.retryStop()
+		f.retryStop = nil
+	}
+	f.state = flightSettled
+	if f.err == nil && err != nil {
+		f.err = err
+	}
+	f.cancel()
+	f.doneOnce.Do(func() {
+		close(f.done)
+	})
+}
+
+func (f *flight[V]) settleSuccess(val V) {
+	if f.retryStop != nil {
+		f.retryStop()
+		f.retryStop = nil
+	}
+	f.state = flightSettled
+	f.res = val
+	f.err = nil
+	f.cancel()
 	f.doneOnce.Do(func() {
 		close(f.done)
 	})
@@ -93,6 +128,8 @@ func (f *flight[V]) finish() {
 type entryObserver interface {
 	scheduleSync()
 	isActiveObserver() bool
+	wantsReconnectRefetch() bool
+	syncPollState()
 }
 
 type entry[K comparable, V any] struct {
@@ -108,6 +145,7 @@ type entry[K comparable, V any] struct {
 	paused      bool
 
 	writeGen     uint64
+	gcGen        uint64
 	activeFlight *flight[V]
 	gcStop       func() bool
 	observers    map[entryObserver]struct{}
@@ -127,6 +165,15 @@ func (e *entry[K, V]) isStale(now time.Time, staleTime time.Duration) bool {
 func (e *entry[K, V]) hasActiveObserver() bool {
 	for obs := range e.observers {
 		if obs.isActiveObserver() {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *entry[K, V]) hasReconnectObserver() bool {
+	for obs := range e.observers {
+		if obs.isActiveObserver() && obs.wantsReconnectRefetch() {
 			return true
 		}
 	}
@@ -180,10 +227,7 @@ func (t *table[K, V]) getOrCreateLocked(c *Client, k K) *entry[K, V] {
 }
 
 func (t *table[K, V]) deleteEntryLocked(c *Client, e *entry[K, V]) {
-	if e.gcStop != nil {
-		e.gcStop()
-		e.gcStop = nil
-	}
+	c.cancelGCLocked(e)
 	for _, tag := range e.tags {
 		if set := c.byTag[tag]; set != nil {
 			delete(set, e)
@@ -197,8 +241,20 @@ func (t *table[K, V]) deleteEntryLocked(c *Client, e *entry[K, V]) {
 
 func (t *table[K, V]) invalidateEntryLocked(c *Client, e *entry[K, V]) {
 	e.invalidated = true
+	e.writeGen++
+	if f := e.activeFlight; f != nil {
+		f.settle(context.Canceled)
+		e.activeFlight = nil
+		e.fetching = false
+		e.paused = false
+	}
 	if e.hasActiveObserver() {
 		c.startOrJoinFlightLocked(t, e, false)
+	} else {
+		e.enqueueObservers(c)
+		if len(e.observers) == 0 {
+			c.scheduleGCLocked(t, e)
+		}
 	}
 }
 
@@ -218,8 +274,38 @@ func (t *table[K, V]) evictUnused(c *Client) {
 
 func (t *table[K, V]) onOnline(c *Client) {
 	for _, e := range t.entries {
-		if e.paused && e.hasActiveObserver() {
+		if f := e.activeFlight; f != nil && f.state == flightPaused {
+			if f.waiters > 0 || f.keepAlive || e.hasReconnectObserver() {
+				f.state = flightRunning
+				e.paused = false
+				e.fetching = true
+				e.enqueueObservers(c)
+				c.launchFetchAttempt(t, e, f)
+			} else {
+				f.settle(ErrOffline)
+				e.activeFlight = nil
+				e.paused = false
+				e.fetching = false
+				e.enqueueObservers(c)
+				if len(e.observers) == 0 {
+					c.scheduleGCLocked(t, e)
+				}
+			}
+			continue
+		}
+		if e.activeFlight == nil && e.paused {
 			e.paused = false
+			if e.hasReconnectObserver() && e.isStale(c.clock.Now(), c.staleTimeOf(t.def.spec.StaleTime)) {
+				c.startOrJoinFlightLocked(t, e, false)
+			} else {
+				e.enqueueObservers(c)
+				if len(e.observers) == 0 {
+					c.scheduleGCLocked(t, e)
+				}
+			}
+			continue
+		}
+		if e.activeFlight == nil && e.hasReconnectObserver() && e.isStale(c.clock.Now(), c.staleTimeOf(t.def.spec.StaleTime)) {
 			c.startOrJoinFlightLocked(t, e, false)
 		}
 	}
@@ -227,20 +313,12 @@ func (t *table[K, V]) onOnline(c *Client) {
 
 func (t *table[K, V]) clearAll(c *Client) {
 	for _, e := range t.entries {
-		if e.gcStop != nil {
-			e.gcStop()
-			e.gcStop = nil
-		}
+		c.cancelGCLocked(e)
 		if f := e.activeFlight; f != nil {
-			if f.retryStop != nil {
-				f.retryStop()
-				f.retryStop = nil
-			}
-			f.cancel()
-			f.err = context.Canceled
-			f.finish()
+			f.settle(context.Canceled)
 			e.activeFlight = nil
 			e.fetching = false
+			e.paused = false
 		}
 	}
 	clear(t.entries)
@@ -255,8 +333,8 @@ type Client struct {
 	byTag       map[Tag]map[anyEntry]struct{}
 	notifyQueue []entryObserver
 
-	winMu   sync.Mutex
-	windows []*ui.Context
+	winMu        sync.Mutex
+	windowCounts map[*ui.Context]int
 
 	online  bool
 	metered bool
@@ -286,13 +364,14 @@ func NewClient(opts ...ClientOptions) *Client {
 	}
 	baseCtx, cancel := context.WithCancel(context.Background())
 	return &Client{
-		opts:    cfg,
-		clock:   clk,
-		buckets: make(map[uint64]anyTable),
-		byTag:   make(map[Tag]map[anyEntry]struct{}),
-		online:  true,
-		baseCtx: baseCtx,
-		cancel:  cancel,
+		opts:         cfg,
+		clock:        clk,
+		buckets:      make(map[uint64]anyTable),
+		byTag:        make(map[Tag]map[anyEntry]struct{}),
+		windowCounts: make(map[*ui.Context]int),
+		online:       true,
+		baseCtx:      baseCtx,
+		cancel:       cancel,
 	}
 }
 
@@ -376,9 +455,7 @@ func (c *Client) registerWindow(win *ui.Context) {
 		return
 	}
 	c.winMu.Lock()
-	if !slices.Contains(c.windows, win) {
-		c.windows = append(c.windows, win)
-	}
+	c.windowCounts[win]++
 	c.winMu.Unlock()
 }
 
@@ -387,7 +464,11 @@ func (c *Client) unregisterWindow(win *ui.Context) {
 		return
 	}
 	c.winMu.Lock()
-	c.windows = slices.DeleteFunc(c.windows, func(w *ui.Context) bool { return w == win })
+	if n := c.windowCounts[win]; n <= 1 {
+		delete(c.windowCounts, win)
+	} else {
+		c.windowCounts[win] = n - 1
+	}
 	c.winMu.Unlock()
 }
 
@@ -406,18 +487,22 @@ func (c *Client) unlockAndFlush() {
 
 // dispatchUI posts fn onto a live registered window's main thread without risking
 // silent drop when one of multiple open windows closes concurrently.
+// Never invokes fn synchronously on non-UI worker threads when no windows are registered.
 func (c *Client) dispatchUI(fn func()) {
 	if c.closed.Load() {
 		return
 	}
 	c.winMu.Lock()
-	wins := slices.Clone(c.windows)
-	c.winMu.Unlock()
-
-	if len(wins) == 0 {
-		fn()
+	if len(c.windowCounts) == 0 {
+		c.winMu.Unlock()
 		return
 	}
+	wins := make([]*ui.Context, 0, len(c.windowCounts))
+	for w := range c.windowCounts {
+		wins = append(wins, w)
+	}
+	c.winMu.Unlock()
+
 	if len(wins) == 1 {
 		wins[0].Post(fn)
 		return
@@ -467,20 +552,18 @@ func (c *Client) scheduleGCLocked[K comparable, V any](t *table[K, V], e *entry[
 	if len(e.observers) > 0 || e.activeFlight != nil || c.closed.Load() {
 		return
 	}
-	if e.gcStop != nil {
-		e.gcStop()
-		e.gcStop = nil
-	}
+	c.cancelGCLocked(e)
 	gcTime := c.gcTimeOf(t.def.spec.GCTime)
 	if gcTime <= 0 {
 		t.deleteEntryLocked(c, e)
 		return
 	}
-	gen := e.writeGen
+	e.gcGen++
+	token := e.gcGen
 	e.gcStop = c.clock.AfterFunc(gcTime, func() {
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		if c.closed.Load() || e.writeGen != gen || len(e.observers) > 0 || e.activeFlight != nil {
+		if c.closed.Load() || e.gcGen != token || len(e.observers) > 0 || e.activeFlight != nil {
 			return
 		}
 		if cur, ok := t.entries[e.key]; ok && cur == e {
@@ -490,6 +573,7 @@ func (c *Client) scheduleGCLocked[K comparable, V any](t *table[K, V], e *entry[
 }
 
 func (c *Client) cancelGCLocked[K comparable, V any](e *entry[K, V]) {
+	e.gcGen++
 	if e.gcStop != nil {
 		e.gcStop()
 		e.gcStop = nil
@@ -497,10 +581,20 @@ func (c *Client) cancelGCLocked[K comparable, V any](e *entry[K, V]) {
 }
 
 func (c *Client) startOrJoinFlightLocked[K comparable, V any](t *table[K, V], e *entry[K, V], keepAlive bool) *flight[V] {
+	if c.closed.Load() {
+		return nil
+	}
 	c.cancelGCLocked(e)
 	if f := e.activeFlight; f != nil {
 		if keepAlive {
 			f.keepAlive = true
+		}
+		if f.state == flightPaused && c.online {
+			f.state = flightRunning
+			e.paused = false
+			e.fetching = true
+			e.enqueueObservers(c)
+			c.launchFetchAttempt(t, e, f)
 		}
 		return f
 	}
@@ -508,10 +602,14 @@ func (c *Client) startOrJoinFlightLocked[K comparable, V any](t *table[K, V], e 
 		e.paused = true
 		e.fetching = false
 		e.enqueueObservers(c)
+		if len(e.observers) == 0 {
+			c.scheduleGCLocked(t, e)
+		}
 		return nil
 	}
 	ctx, cancel := context.WithCancel(c.baseCtx)
 	f := &flight[V]{
+		state:         flightRunning,
 		ctx:           ctx,
 		cancel:        cancel,
 		keepAlive:     keepAlive,
@@ -527,6 +625,9 @@ func (c *Client) startOrJoinFlightLocked[K comparable, V any](t *table[K, V], e 
 }
 
 func (c *Client) launchFetchAttempt[K comparable, V any](t *table[K, V], e *entry[K, V], f *flight[V]) {
+	if c.closed.Load() || f.ctx.Err() != nil {
+		return
+	}
 	fetchFn := t.def.spec.Fetch
 	key := e.key
 	go func() {
@@ -548,12 +649,10 @@ func (c *Client) launchFetchAttempt[K comparable, V any](t *table[K, V], e *entr
 		c.mu.Lock()
 		if c.closed.Load() || e.activeFlight != f || f.startWriteGen != e.writeGen || f.ctx.Err() != nil {
 			if e.activeFlight == f {
+				f.settle(f.ctx.Err())
 				e.activeFlight = nil
 				e.fetching = false
-				if f.err == nil && f.ctx.Err() != nil {
-					f.err = f.ctx.Err()
-				}
-				f.finish()
+				e.paused = false
 				if len(e.observers) == 0 {
 					c.scheduleGCLocked(t, e)
 				}
@@ -573,9 +672,7 @@ func (c *Client) launchFetchAttempt[K comparable, V any](t *table[K, V], e *entr
 			e.fetching = false
 			e.paused = false
 			e.activeFlight = nil
-			f.res = val
-			f.err = nil
-			f.finish()
+			f.settleSuccess(val)
 			e.enqueueObservers(c)
 			if len(e.observers) == 0 {
 				c.scheduleGCLocked(t, e)
@@ -589,27 +686,31 @@ func (c *Client) launchFetchAttempt[K comparable, V any](t *table[K, V], e *entr
 		delay, shouldRetry := c.retryPolicyOf(t.def.spec.Retry)(f.retryAttempt, err)
 		if shouldRetry {
 			if !c.online {
+				f.state = flightPaused
 				e.paused = true
 				e.fetching = false
 				e.enqueueObservers(c)
 				c.unlockAndFlush()
 				return
 			}
+			f.state = flightBackoff
 			gen := f.startWriteGen
 			f.retryStop = c.clock.AfterFunc(delay, func() {
 				c.mu.Lock()
-				if c.closed.Load() || e.activeFlight != f || e.writeGen != gen || f.ctx.Err() != nil {
+				if c.closed.Load() || e.activeFlight != f || e.writeGen != gen || f.ctx.Err() != nil || f.state != flightBackoff {
 					c.mu.Unlock()
 					return
 				}
 				f.retryStop = nil
 				if !c.online {
+					f.state = flightPaused
 					e.paused = true
 					e.fetching = false
 					e.enqueueObservers(c)
 					c.unlockAndFlush()
 					return
 				}
+				f.state = flightRunning
 				c.launchFetchAttempt(t, e, f)
 				c.unlockAndFlush()
 			})
@@ -621,14 +722,26 @@ func (c *Client) launchFetchAttempt[K comparable, V any](t *table[K, V], e *entr
 		e.fetching = false
 		e.paused = false
 		e.activeFlight = nil
-		f.err = err
-		f.finish()
+		f.settle(err)
 		e.enqueueObservers(c)
 		if len(e.observers) == 0 {
 			c.scheduleGCLocked(t, e)
 		}
 		c.unlockAndFlush()
 	}()
+}
+
+func (c *Client) cancelFlightIfUnneededLocked[K comparable, V any](t *table[K, V], e *entry[K, V], f *flight[V]) {
+	if f == nil || e.activeFlight != f {
+		return
+	}
+	if f.waiters == 0 && !f.keepAlive && len(e.observers) == 0 {
+		f.settle(context.Canceled)
+		e.activeFlight = nil
+		e.fetching = false
+		e.paused = false
+		c.scheduleGCLocked(t, e)
+	}
 }
 
 func (c *Client) releaseWaiterLocked[K comparable, V any](t *table[K, V], e *entry[K, V], f *flight[V]) {
@@ -638,19 +751,18 @@ func (c *Client) releaseWaiterLocked[K comparable, V any](t *table[K, V], e *ent
 	if f.waiters > 0 {
 		f.waiters--
 	}
-	if f.waiters == 0 && !f.keepAlive && len(e.observers) == 0 && e.activeFlight == f {
-		if f.retryStop != nil {
-			f.retryStop()
-			f.retryStop = nil
-		}
-		f.cancel()
-		f.err = context.Canceled
-		f.finish()
-		e.activeFlight = nil
-		e.fetching = false
-		e.paused = false
-		c.scheduleGCLocked(t, e)
+	c.cancelFlightIfUnneededLocked(t, e, f)
+}
+
+// WaiterCount returns the number of active Ensure/Prefetch waiters on (def, key).
+func (c *Client) WaiterCount[K comparable, V any](def *QueryDef[K, V], key K) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	tbl := bucketOf(c, def)
+	if e, ok := tbl.entries[key]; ok && e.activeFlight != nil {
+		return e.activeFlight.waiters
 	}
+	return 0
 }
 
 // GetData returns the cached value for (def, key) if present, O(1).
@@ -678,14 +790,7 @@ func (c *Client) SetData[K comparable, V any](def *QueryDef[K, V], key K, val V)
 	c.cancelGCLocked(e)
 	e.writeGen++
 	if f := e.activeFlight; f != nil {
-		if f.retryStop != nil {
-			f.retryStop()
-			f.retryStop = nil
-		}
-		f.cancel()
-		f.res = val
-		f.err = nil
-		f.finish()
+		f.settleSuccess(val)
 		e.activeFlight = nil
 	}
 	if !(e.hasData && def.equal != nil && def.equal(e.data, val)) {
@@ -704,7 +809,8 @@ func (c *Client) SetData[K comparable, V any](def *QueryDef[K, V], key K, val V)
 	c.unlockAndFlush()
 }
 
-// Invalidate marks (def, key) stale in O(1) and triggers a background refetch if actively observed.
+// Invalidate marks (def, key) stale in O(1), retires any in-flight stale fetch, and
+// triggers a background refetch if actively observed.
 func (c *Client) Invalidate[K comparable, V any](def *QueryDef[K, V], key K) {
 	c.mu.Lock()
 	if c.closed.Load() {
@@ -731,19 +837,46 @@ func (c *Client) InvalidateFamily[K comparable, V any](def *QueryDef[K, V]) {
 }
 
 // InvalidateWhere marks entries matching the typed predicate pred(K) stale.
+// Evaluates pred strictly outside Client.mu to avoid re-entrant deadlocks.
 func (c *Client) InvalidateWhere[K comparable, V any](def *QueryDef[K, V], pred func(K) bool) {
 	if pred == nil {
 		return
 	}
+	type candidate struct {
+		key   K
+		entry *entry[K, V]
+	}
+
 	c.mu.Lock()
 	if c.closed.Load() {
 		c.mu.Unlock()
 		return
 	}
 	tbl := bucketOf(c, def)
+	cands := make([]candidate, 0, len(tbl.entries))
 	for k, e := range tbl.entries {
-		if pred(k) {
-			tbl.invalidateEntryLocked(c, e)
+		cands = append(cands, candidate{key: k, entry: e})
+	}
+	c.mu.Unlock()
+
+	var matched []candidate
+	for _, cand := range cands {
+		if pred(cand.key) {
+			matched = append(matched, cand)
+		}
+	}
+	if len(matched) == 0 {
+		return
+	}
+
+	c.mu.Lock()
+	if c.closed.Load() {
+		c.mu.Unlock()
+		return
+	}
+	for _, cand := range matched {
+		if cur, ok := tbl.entries[cand.key]; ok && cur == cand.entry {
+			tbl.invalidateEntryLocked(c, cur)
 		}
 	}
 	c.unlockAndFlush()
@@ -762,24 +895,21 @@ func (c *Client) InvalidateTag(tag Tag) {
 	c.unlockAndFlush()
 }
 
-// Cancel cancels any in-flight fetch for (def, key) and advances writeGen.
+// Cancel cancels any in-flight fetch for (def, key), advances writeGen, and reschedules GC if idle.
 func (c *Client) Cancel[K comparable, V any](def *QueryDef[K, V], key K) {
 	c.mu.Lock()
 	tbl := bucketOf(c, def)
 	if e, ok := tbl.entries[key]; ok {
 		e.writeGen++
 		if f := e.activeFlight; f != nil {
-			if f.retryStop != nil {
-				f.retryStop()
-				f.retryStop = nil
-			}
-			f.cancel()
-			f.err = context.Canceled
-			f.finish()
+			f.settle(context.Canceled)
 			e.activeFlight = nil
 			e.fetching = false
 			e.paused = false
 			e.enqueueObservers(c)
+		}
+		if len(e.observers) == 0 {
+			c.scheduleGCLocked(tbl, e)
 		}
 	}
 	c.unlockAndFlush()
@@ -796,6 +926,9 @@ func (c *Client) Prefetch[K comparable, V any](ctx context.Context, def *QueryDe
 	tbl := bucketOf(c, def)
 	e := tbl.getOrCreateLocked(c, key)
 	if !e.isStale(c.clock.Now(), c.staleTimeOf(def.spec.StaleTime)) {
+		if len(e.observers) == 0 && e.activeFlight == nil {
+			c.scheduleGCLocked(tbl, e)
+		}
 		c.mu.Unlock()
 		return
 	}
@@ -853,7 +986,7 @@ func (c *Client) Ensure[K comparable, V any](ctx context.Context, def *QueryDef[
 	if f == nil {
 		c.unlockAndFlush()
 		var zero V
-		return zero, fmt.Errorf("query: offline")
+		return zero, ErrOffline
 	}
 	f.waiters++
 	c.unlockAndFlush()
