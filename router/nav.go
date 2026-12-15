@@ -311,11 +311,14 @@ func UseBlocker(rc PageContext, shouldBlock func(Transition) bool) *Blocker {
 }
 
 type pendingNav struct {
-	loc       string
-	kind      navKind
-	delta     int
-	preloadFn func(context.Context)
-	blockerID uint64
+	loc              string
+	kind             navKind
+	delta            int
+	preloadFn        func(context.Context)
+	blockerID        uint64
+	approvedBlockers map[uint64]struct{}
+	approvedLoc      string
+	redirectCount    int
 }
 
 // NavigatorOption configures a Navigator instance.
@@ -544,10 +547,6 @@ func (n *Navigator) navigateRaw(loc string, defaultKind navKind, preloadFn func(
 }
 
 func (n *Navigator) dispatch(p pendingNav) {
-	n.dispatchWithRedirects(p, 0, "", 0)
-}
-
-func (n *Navigator) dispatchWithRedirects(p pendingNav, confirmedBlockerID uint64, confirmedLoc string, initialRedirects int) {
 	fromLoc := ui.Untrack(n.uiRouter.Location)
 	if fromLoc == "" {
 		fromLoc = "/"
@@ -557,7 +556,7 @@ func (n *Navigator) dispatchWithRedirects(p pendingNav, confirmedBlockerID uint6
 		return
 	}
 	if p.kind != navGo && normLoc == fromLoc {
-		if initialRedirects > 0 {
+		if p.redirectCount > 0 {
 			n.phaseSig.Set(NavIdle)
 		}
 		return
@@ -573,9 +572,15 @@ func (n *Navigator) dispatchWithRedirects(p pendingNav, confirmedBlockerID uint6
 	n.navGen++
 	myGen := n.navGen
 
-	if confirmedBlockerID == 0 && n.pending != nil {
+	if n.pending != nil {
 		n.clearBlockedSignals()
 		n.pending = nil
+	}
+
+	if p.redirectCount > maxRedirects {
+		n.lastErrSig.Set(ErrTooManyRedirects)
+		n.phaseSig.Set(NavIdle)
+		return
 	}
 
 	fromPath := pathOfLocation(fromLoc)
@@ -590,8 +595,10 @@ func (n *Navigator) dispatchWithRedirects(p pendingNav, confirmedBlockerID uint6
 		IsReplace:    p.kind == navReplace || p.kind == navReplaceForward,
 	}
 	for _, entry := range n.blockers {
-		if entry.id == confirmedBlockerID && p.loc == confirmedLoc {
-			continue
+		if p.approvedLoc == p.loc && p.approvedBlockers != nil {
+			if _, ok := p.approvedBlockers[entry.id]; ok {
+				continue
+			}
 		}
 		if entry.active != nil && !entry.active.Peek() {
 			continue
@@ -609,12 +616,6 @@ func (n *Navigator) dispatchWithRedirects(p pendingNav, confirmedBlockerID uint6
 		if n.navGen != myGen {
 			return
 		}
-	}
-
-	if initialRedirects > maxRedirects {
-		n.lastErrSig.Set(ErrTooManyRedirects)
-		n.phaseSig.Set(NavIdle)
-		return
 	}
 
 	n.phaseSig.Set(NavCheckingGuards)
@@ -638,7 +639,7 @@ func (n *Navigator) dispatchWithRedirects(p pendingNav, confirmedBlockerID uint6
 		RouteID:      m.route.id,
 		Values:       make(map[any]any),
 	}
-	n.evalStepsFrom(myGen, 0, p, m, gc, initialRedirects)
+	n.evalStepsFrom(myGen, 0, p, m, gc)
 }
 
 func (n *Navigator) evalStepsFrom(
@@ -647,7 +648,6 @@ func (n *Navigator) evalStepsFrom(
 	p pendingNav,
 	m *routeMatch,
 	gc *GuardContext,
-	redirects int,
 ) {
 	for ; stepIdx < len(m.route.steps); stepIdx++ {
 		if n.navGen != myGen {
@@ -662,7 +662,7 @@ func (n *Navigator) evalStepsFrom(
 				return
 			}
 			if res.Action != GuardAllow {
-				n.handleGuardOutcome(myGen, res, p, redirects)
+				n.handleGuardOutcome(myGen, res, p)
 				return
 			}
 		}
@@ -694,10 +694,10 @@ func (n *Navigator) evalStepsFrom(
 						}
 						n.guardCan = nil
 						if finalRes.Action != GuardAllow {
-							n.handleGuardOutcome(myGen, finalRes, p, redirects)
+							n.handleGuardOutcome(myGen, finalRes, p)
 							return
 						}
-						n.evalStepsFrom(myGen, nextStep, p, m, gc, redirects)
+						n.evalStepsFrom(myGen, nextStep, p, m, gc)
 					})
 				}()
 				return
@@ -709,7 +709,7 @@ func (n *Navigator) evalStepsFrom(
 					return
 				}
 				if res.Action != GuardAllow {
-					n.handleGuardOutcome(myGen, res, p, redirects)
+					n.handleGuardOutcome(myGen, res, p)
 					return
 				}
 			}
@@ -722,7 +722,7 @@ func (n *Navigator) evalStepsFrom(
 	n.commitNavigation(myGen, p.loc, p.kind, p.delta, p.preloadFn, m)
 }
 
-func (n *Navigator) handleGuardOutcome(myGen uint64, res GuardResult, p pendingNav, redirects int) {
+func (n *Navigator) handleGuardOutcome(myGen uint64, res GuardResult, p pendingNav) {
 	if n.navGen != myGen {
 		return
 	}
@@ -743,11 +743,12 @@ func (n *Navigator) handleGuardOutcome(myGen uint64, res GuardResult, p pendingN
 				nextKind = c.kind
 			}
 		}
-		n.dispatchWithRedirects(pendingNav{
-			loc:       res.Target.Location(),
-			kind:      nextKind,
-			preloadFn: res.Target.preload,
-		}, 0, "", redirects+1)
+		n.dispatch(pendingNav{
+			loc:           res.Target.Location(),
+			kind:          nextKind,
+			preloadFn:     res.Target.preload,
+			redirectCount: p.redirectCount + 1,
+		})
 	}
 }
 
@@ -836,7 +837,12 @@ func (n *Navigator) proceedBlocked(blockerID uint64) {
 	p := *n.pending
 	n.pending = nil
 	n.clearBlockedSignals()
-	n.dispatchWithRedirects(p, blockerID, p.loc, 0)
+	if p.approvedLoc != p.loc || p.approvedBlockers == nil {
+		p.approvedBlockers = make(map[uint64]struct{})
+		p.approvedLoc = p.loc
+	}
+	p.approvedBlockers[blockerID] = struct{}{}
+	n.dispatch(p)
 }
 
 func (n *Navigator) resetBlocked(blockerID uint64) {

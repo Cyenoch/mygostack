@@ -1085,6 +1085,84 @@ func TestRound2RouterRegressions(t *testing.T) {
 	})
 }
 
+func TestRound3RouterRegressions(t *testing.T) {
+	t.Run("TwoBlockersCanBothProceedWithoutLoop", func(t *testing.T) {
+		var first, second *router.Blocker
+		home := router.Route("home", router.Path[router.NoParams]())
+		dest := router.Route("dest", router.Path[router.NoParams]().Lit("dest"))
+		tree, err := router.NewTree(
+			router.Node(home, func(rc *router.Context[router.NoParams, router.NoSearch]) {
+				first = router.UseBlocker(rc, func(router.Transition) bool { return true })
+				second = router.UseBlocker(rc, func(router.Transition) bool { return true })
+				ui.Text("two")
+			}),
+			router.Node(dest, func(_ *router.Context[router.NoParams, router.NoSearch]) { ui.Text("dest") }),
+		)
+		if err != nil {
+			t.Fatalf("NewTree failed: %v", err)
+		}
+		nav := router.NewNavigator(tree)
+		tt := ui.NewTester(func() { nav.View() }, 300, 200)
+		defer assertTesterClean(t, tt)
+
+		nav.Push(dest.To(router.NoParams{}))
+		tt.Frame()
+		if !first.IsBlocked() {
+			t.Fatal("expected first blocker to pause navigation")
+		}
+		first.Proceed()
+		tt.Frame()
+		if !second.IsBlocked() || first.IsBlocked() {
+			t.Fatalf("expected second blocker next without looping back to first: first=%v second=%v", first.IsBlocked(), second.IsBlocked())
+		}
+		second.Proceed()
+		tt.Frame()
+		if ui.Untrack(nav.UIRouter().Location) != "/dest" || nav.Phase() != router.NavIdle {
+			t.Fatalf("expected commit to /dest after both Proceeds, got loc=%q phase=%v", ui.Untrack(nav.UIRouter().Location), nav.Phase())
+		}
+	})
+
+	t.Run("RedirectCapEnforcedAcrossProceed", func(t *testing.T) {
+		var blocker *router.Blocker
+		var routeA, routeB *router.RouteDef[router.NoParams, router.NoSearch]
+		home := router.Route("home", router.Path[router.NoParams]())
+		routeA = router.Route("a", router.Path[router.NoParams]().Lit("a")).
+			WithGuard(func(_ context.Context, _ *router.GuardContext) router.GuardResult {
+				return router.Redirect(routeB.To(router.NoParams{}))
+			})
+		routeB = router.Route("b", router.Path[router.NoParams]().Lit("b")).
+			WithGuard(func(_ context.Context, _ *router.GuardContext) router.GuardResult {
+				return router.Redirect(routeA.To(router.NoParams{}))
+			})
+		tree, err := router.NewTree(
+			router.Node(home, func(rc *router.Context[router.NoParams, router.NoSearch]) {
+				blocker = router.UseBlocker(rc, func(router.Transition) bool { return true })
+				ui.Text("dirty")
+			}),
+			router.Node(routeA, func(_ *router.Context[router.NoParams, router.NoSearch]) { ui.Text("A") }),
+			router.Node(routeB, func(_ *router.Context[router.NoParams, router.NoSearch]) { ui.Text("B") }),
+		)
+		if err != nil {
+			t.Fatalf("NewTree failed: %v", err)
+		}
+		nav := router.NewNavigator(tree)
+		tt := ui.NewTester(func() { nav.View() }, 300, 200)
+		defer assertTesterClean(t, tt)
+
+		nav.Push(routeA.To(router.NoParams{}))
+		for range 12 {
+			if !blocker.IsBlocked() {
+				break
+			}
+			blocker.Proceed()
+			tt.Frame()
+		}
+		if !errors.Is(nav.LastError(), router.ErrTooManyRedirects) || nav.Phase() != router.NavIdle {
+			t.Fatalf("expected ErrTooManyRedirects & NavIdle across Proceed redirects, got err=%v phase=%v", nav.LastError(), nav.Phase())
+		}
+	})
+}
+
 func BenchmarkTrieMatch(b *testing.B) {
 	orgLayout := router.Layout("org",
 		router.Path[orgParams]().Lit("orgs").Str("org",
