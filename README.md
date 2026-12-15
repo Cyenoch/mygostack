@@ -18,7 +18,7 @@ Thin typed orchestration over `ui.Router` and `ui.Route.View` (preserving 10-pag
 
 #### Pure-Userland Boundaries (`mygo@v1.0.0-beta.13`)
 - `Navigator` intercepts all programmatic calls (`Push`/`Replace`/`Go`) and `router.Link`. Direct `ui.Router` calls, native `ui.Link`, `ui.BackButton`, `Cmd+[/Alt+Left`, browser `popstate`, Android `SystemStack` back, and iOS `SystemStack` edge-swipe bypass pure-userland guards until an upstream `BeforeNavigate` hook lands.
-- Per-page search parsing subscribes only to `r.Query("")` and reads `ui.Untrack(uiRouter.Location)` to preserve multi-value parameters (`?tag=a&tag=b`) without subscribing hidden Keep-Alive pages to global `Router.Location()`.
+- Per-page search parsing reads a per-page location snapshot updated only when that `(routeID, matchPath)` page is active, preserving multi-value parameters (`?tag=a&tag=b`) and isolating hidden Keep-Alive pages from both global `Router.Location()` and active pages' search updates.
 - `rc.Active()` distinguishes pages by `(routeID, matchPath)`. If the identical path is pushed multiple times into history simultaneously, pure userland cannot distinguish duplicate `routePage` instances without upstream `ui.Route.Active()`.
 
 ### `query` (`github.com/Cyenoch/mygostack/query`)
