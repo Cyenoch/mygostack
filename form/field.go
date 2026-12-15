@@ -280,6 +280,20 @@ func (f *Field[T]) WithListenTo(deps ...FieldHandle) *Field[T] {
 	return f
 }
 
+// WithMatch appends a synchronous equality check against other using this field's
+// equality predicate and listens for changes on other. Nil or self targets are ignored.
+func (f *Field[T]) WithMatch(other *Field[T], msg string) *Field[T] {
+	if other == nil || other == f {
+		return f
+	}
+	return f.WithListenTo(other).WithValidate(func(v T) string {
+		if !f.equal(v, other.Peek()) {
+			return msg
+		}
+		return ""
+	})
+}
+
 // WithInitialMode overrides the initial mode. Zero inherits the form mode.
 func (f *Field[T]) WithInitialMode(m ValidateMode) *Field[T] {
 	old := f.effectiveInitialMode()

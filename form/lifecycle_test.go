@@ -485,3 +485,64 @@ func TestHostClosedIgnoresLateCompletion(t *testing.T) {
 		}
 	})
 }
+
+func TestFieldWithMatchResetRebaseAndArrayCleanup(t *testing.T) {
+	f := form.New()
+	src := form.NewField(f, 1)
+	target := form.NewField(f, 1).WithMatch(src, "mismatch")
+	target.Blur()
+
+	// Reset on source clears mismatch.
+	src.Set(2)
+	if target.Error() != "mismatch" {
+		t.Fatalf("expected mismatch after src edit, got %+v", target.PeekStatus())
+	}
+	src.Reset()
+	if target.Phase() != form.FieldValid || target.Error() != "" {
+		t.Fatalf("expected Reset on src to clear target error, got %+v", target.PeekStatus())
+	}
+
+	// ResetTo on source triggers revalidation.
+	src.ResetTo(3)
+	if target.Error() != "mismatch" {
+		t.Fatalf("expected ResetTo on src to flag mismatch, got %+v", target.PeekStatus())
+	}
+	target.Set(3)
+	if target.Phase() != form.FieldValid {
+		t.Fatalf("expected valid after matching target, got %+v", target.PeekStatus())
+	}
+	f.Rebase()
+	if f.PeekDirty() || target.Phase() != form.FieldIdle || target.Touched() {
+		t.Fatalf("expected clean Idle/untouched after Rebase, dirty=%v status=%+v touched=%v", f.PeekDirty(), target.PeekStatus(), target.Touched())
+	}
+
+	// Re-blur after Rebase, then Form.Reset returns target to Idle even when source diverged.
+	target.Blur()
+	src.Set(4)
+	if target.Error() != "mismatch" {
+		t.Fatalf("expected mismatch before Form.Reset, got %+v", target.PeekStatus())
+	}
+	f.Reset()
+	if target.Phase() != form.FieldIdle || target.Touched() || target.PeekDirty() {
+		t.Fatalf("expected target Idle/untouched/clean after Form.Reset, got %+v touched=%v dirty=%v", target.PeekStatus(), target.Touched(), target.PeekDirty())
+	}
+
+	// Array row removal detaches listener; re-append restores it; removed row stays collectible.
+	rows := form.NewArrayField(f, []int{3}, newRegRow)
+	row := rows.PeekItems()[0]
+	row.V.WithMatch(src, "row mismatch").Blur()
+	rows.Remove(row.Key())
+	src.Set(5)
+	if row.V.Phase() == form.FieldInvalid {
+		t.Fatalf("detached row validated on src change: %+v", row.V.PeekStatus())
+	}
+	rows.Append(row)
+	row.V.Blur()
+	if row.V.Error() != "row mismatch" {
+		t.Fatalf("expected re-appended row mismatch, got %+v", row.V.PeekStatus())
+	}
+	src.Set(3)
+	if row.V.Phase() != form.FieldValid {
+		t.Fatalf("expected re-appended row to revalidate on src edit, got %+v", row.V.PeekStatus())
+	}
+}

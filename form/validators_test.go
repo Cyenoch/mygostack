@@ -77,3 +77,110 @@ func TestSliceEquality(t *testing.T) {
 		t.Fatal("slice reset failed")
 	}
 }
+
+func TestFieldWithMatchValidationAndSubmit(t *testing.T) {
+	f := form.New()
+	password := form.NewField(f, "").WithName("password")
+	confirm := form.NewField(f, "").
+		WithValidate(form.Required("confirm required")).
+		WithMatch(password, "passwords must match").
+		WithValidate(form.MinLen(4, "too short")).
+		WithName("confirm")
+
+	// Untouched target stays Idle when dependency changes.
+	password.Set("abc")
+	if confirm.PeekStatus().Phase != form.FieldIdle || confirm.Touched() || confirm.PeekDirty() {
+		t.Fatalf("expected untouched confirm Idle/clean, got %+v touched=%v dirty=%v", confirm.PeekStatus(), confirm.Touched(), confirm.PeekDirty())
+	}
+
+	// Submit validates untouched field and respects validator order: Required -> WithMatch.
+	if f.Submit(nil) || f.PeekPhase() != form.FormIdle {
+		t.Fatalf("expected Submit blocked on empty confirm, phase=%v", f.PeekPhase())
+	}
+	if st := confirm.PeekStatus(); st.Phase != form.FieldInvalid || st.Source != form.ErrorSync || st.Msg != "confirm required" {
+		t.Fatalf("expected Required before WithMatch, got %+v", st)
+	}
+
+	// Passing Required hits WithMatch.
+	confirm.Set("ab")
+	if st := confirm.PeekStatus(); st.Phase != form.FieldInvalid || st.Source != form.ErrorSync || st.Msg != "passwords must match" {
+		t.Fatalf("expected WithMatch error, got %+v", st)
+	}
+
+	// Changing other to match runs next validator (MinLen) in order.
+	password.Set("ab")
+	if st := confirm.PeekStatus(); st.Phase != form.FieldInvalid || st.Source != form.ErrorSync || st.Msg != "too short" {
+		t.Fatalf("expected MinLen after WithMatch passes, got %+v", st)
+	}
+
+	// Fixing both clears error and allows Submit.
+	confirm.Set("abcd")
+	if confirm.Error() != "passwords must match" {
+		t.Fatalf("expected mismatch before updating password, got %+v", confirm.PeekStatus())
+	}
+	password.Set("abcd")
+	if st := confirm.PeekStatus(); st.Phase != form.FieldValid || st.Msg != "" {
+		t.Fatalf("expected live revalidation to clear mismatch, got %+v", st)
+	}
+	if !f.Submit(nil) || f.PeekPhase() != form.FormSubmitted {
+		t.Fatalf("expected Submit to succeed, phase=%v", f.PeekPhase())
+	}
+
+	// Post-submit edit on other still revalidates target.
+	password.Set("abcd!")
+	if st := confirm.PeekStatus(); st.Phase != form.FieldInvalid || st.Source != form.ErrorSync || st.Msg != "passwords must match" {
+		t.Fatalf("expected post-submit mismatch, got %+v", st)
+	}
+	if f.Submit(nil) {
+		t.Fatal("expected Submit blocked after password diverged")
+	}
+
+	// Works for non-comparable slice fields via Field.equal.
+	sf := form.New()
+	tagsA := form.NewSliceField(sf, []string{"go"})
+	tagsB := form.NewSliceField(sf, []string{"rust"}).WithMatch(tagsA, "tags differ")
+	tagsB.Blur()
+	if tagsB.Error() != "tags differ" {
+		t.Fatalf("expected slice WithMatch error, got %+v", tagsB.PeekStatus())
+	}
+	tagsA.Set([]string{"rust"})
+	if tagsB.Phase() != form.FieldValid {
+		t.Fatalf("expected slice WithMatch valid after source change, got %+v", tagsB.PeekStatus())
+	}
+}
+
+func TestFieldWithMatchDefensiveAndCrossError(t *testing.T) {
+	f := form.New()
+	a := form.NewField(f, "v")
+	if got := a.WithMatch(nil, "nil mismatch"); got != a {
+		t.Fatal("WithMatch(nil) did not return receiver")
+	}
+	if got := a.WithMatch(a, "self mismatch"); got != a {
+		t.Fatal("WithMatch(self) did not return receiver")
+	}
+	a.Set("v2")
+	a.Blur()
+	if a.Phase() != form.FieldValid || !f.Submit(nil) {
+		t.Fatalf("nil/self WithMatch blocked valid field: %+v phase=%v", a.PeekStatus(), f.PeekPhase())
+	}
+
+	// ErrorSync from WithMatch takes precedence over ErrorCross; ErrorCross runs once WithMatch passes.
+	f2 := form.New()
+	src := form.NewField(f2, "a")
+	dst := form.NewField(f2, "b").WithMatch(src, "mismatch")
+	crossCalls := 0
+	f2.AddValidator(func(s *form.ErrorSink) {
+		crossCalls++
+		if dst.Peek() == "reserved" {
+			s.Set(dst, "cross error")
+		}
+	})
+	if f2.Submit(nil) || dst.PeekStatus().Source != form.ErrorSync || crossCalls != 0 {
+		t.Fatalf("expected ErrorSync to short-circuit ErrorCross, status=%+v crossCalls=%d", dst.PeekStatus(), crossCalls)
+	}
+	src.Set("reserved")
+	dst.Set("reserved")
+	if f2.Submit(nil) || dst.PeekStatus().Source != form.ErrorCross || dst.Error() != "cross error" || crossCalls != 1 {
+		t.Fatalf("expected ErrorCross after WithMatch passed, status=%+v crossCalls=%d", dst.PeekStatus(), crossCalls)
+	}
+}

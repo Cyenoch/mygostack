@@ -120,7 +120,8 @@ func URL(msg string) SyncValidator[string] {
 	}
 }
 
-// MatchField compares against other at validation time. Use WithListenTo for live updates.
+// MatchField compares against other at validation time. Use WithListenTo for live updates,
+// or Field.WithMatch to attach both the equality rule and dependency listener together.
 func MatchField[T comparable](other *Field[T], msg string) SyncValidator[T] {
 	return func(v T) string {
 		if v != other.Peek() {
