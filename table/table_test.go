@@ -1,0 +1,121 @@
+package table_test
+
+import (
+	"maps"
+	"math"
+	"slices"
+	"strconv"
+	"testing"
+
+	"github.com/Cyenoch/mygostack/table"
+	"github.com/egoist/mygo/ui"
+)
+
+type item struct {
+	id, team string
+	cost     int
+}
+
+func (r item) key() string { return r.id }
+
+func TestFacets(t *testing.T) {
+	rows := []item{{"Anna", "A", 1}, {"Ben", "B", 2}, {"Amy", "B", 3}, {"Anna2", "A", 4}}
+	name := table.Ordered("name", item.key)
+	g := table.New(func() []item { return rows }, item.key, append(columns, table.Searchable(name)), table.Filtering(), table.GlobalFilter(), table.Faceting(), table.Pagination(1))
+	g.SetGlobalFilter(" A ")
+	g.SetFilters(table.Contains(team, "A"), cost.Range(1, 3))
+	facet := table.Facet(g, team)
+	if values := facet.FacetedValues(); !maps.Equal(values, map[string]int{"A": 1, "B": 1}) {
+		t.Fatal(values)
+	}
+	lo, hi, ok := table.Facet(g, cost).MinMax()
+	if !ok || lo != 1 || hi != 4 {
+		t.Fatal(lo, hi, ok)
+	}
+	if g.Total() != 1 || g.Rows()[0].ID() != "Anna" {
+		t.Fatal(g.Rows())
+	}
+	g.SetFilters(team.Equals("B"))
+	if !maps.Equal(facet.FacetedValues(), map[string]int{"A": 2, "B": 1}) {
+		t.Fatal("stale facet")
+	}
+}
+
+func TestManualAndSearch(t *testing.T) {
+	rows := []item{{"a", "B", 1}, {"b", "A", 2}}
+	g := table.New(func() []item { return rows }, item.key, columns, table.ManualFiltering(), table.ManualSorting(), table.ManualPagination(2, func() int { return math.MaxInt }))
+	specs := []string{"-cost", "team"}
+	orders, err := table.ParseSortSpecs(specs, []string{"cost", "team"})
+	if got := table.FormatSortSpecs(append(orders, ui.SortOrder{Column: "cost"})); !slices.Equal(got, specs) {
+		t.Fatal("duplicate priority", got)
+	}
+	if err != nil || !orders[0].Descending || !slices.Equal(table.FormatSortSpecs(orders), specs) {
+		t.Fatal(orders, err)
+	}
+	for _, bad := range [][]string{{"--team"}, {"team", "-team"}, {"private"}, {""}} {
+		if _, err := table.ParseSortSpecs(bad, []string{"team"}); err == nil {
+			t.Fatal("accepted", bad)
+		}
+	}
+	g.SortBy().Set(orders)
+	g.SetFilters(team.Equals("C"))
+	g.SetGlobalFilter("unmatched")
+	g.SetPageIndex(math.MaxInt)
+	if g.PageIndex() != math.MaxInt/2 || len(g.Rows()) != 2 || g.Rows()[0].ID() != "a" {
+		t.Fatal("manual page processed twice")
+	}
+	g.SetGlobalFilter("new")
+	if g.PageIndex() != 0 {
+		t.Fatal("manual query page not reset")
+	}
+}
+
+var team = table.Ordered("team", func(r item) string { return r.team })
+var cost = table.Ordered("cost", func(r item) int { return r.cost })
+var columns = []table.Column[item]{team.Column(), cost.Column()}
+
+func records(n int) []item {
+	rows := make([]item, n)
+	for i := range rows {
+		rows[i] = item{strconv.Itoa(i), string(rune('A' + i%10)), i % 101}
+	}
+	return rows
+}
+
+func TestPipeline(t *testing.T) {
+	data := ui.NewSignalFunc(records(10_000), nil)
+	g := table.New(data.Get, item.key, columns, table.Filtering(), table.Sorting(), table.Pagination(2))
+	g.SetFilters(cost.Range(50, 100), team.In("A", "B"))
+	g.SortBy().Set([]ui.SortOrder{{Column: "team"}, {Column: "cost", Descending: true}})
+	first := g.Rows()
+	if len(first) != 2 || first[0].ID() != "100" || first[1].ID() != "1110" {
+		t.Fatal("unstable two-column sort", first)
+	}
+	g.SetPageIndex(math.MaxInt)
+	if g.PageIndex() != g.PageCount()-1 || len(g.Rows()) == 0 {
+		t.Fatal("last page", g.PageIndex())
+	}
+	g.SortBy().Set([]ui.SortOrder{{Column: "cost"}})
+	if g.PageIndex() != 0 || g.Rows()[0].ID() != "50" {
+		t.Fatal("native sort did not reset page")
+	}
+	g.SetPageIndex(3)
+	g.SetFilters(team.Equals("A"))
+	if g.PageIndex() != 0 {
+		t.Fatal("filter did not reset page")
+	}
+	g.SetPageIndex(3)
+	g.SetPageSize(10)
+	if g.PageIndex() != 0 {
+		t.Fatal("size did not reset page")
+	}
+	g.SetPageIndex(4)
+	data.Set([]item{{"100", "A", 22}})
+	r, ok := g.Rows()[0].Original()
+	if g.PageIndex() != 0 || !ok || r.cost != 22 {
+		t.Fatal("stale snapshot", r)
+	}
+	if old, _ := first[0].Original(); old.cost != 100 {
+		t.Fatal("old page mutated")
+	}
+}

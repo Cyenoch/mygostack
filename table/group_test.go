@@ -1,0 +1,93 @@
+package table_test
+
+import (
+	"testing"
+
+	"github.com/Cyenoch/mygostack/table"
+	"github.com/egoist/mygo/ui"
+)
+
+func TestGroupOrderAndExpansion(t *testing.T) {
+	data := []item{{"1", "A", 100}, {"2", "B", 3}, {"3", "B", 2}, {"4", "A", 1}}
+	sum := table.Sum(cost)
+	cols := []table.Column[item]{table.GroupKey(team, func(v string) string { return v }), sum.Column()}
+	features := []table.Feature{table.Grouping("team"), table.Sorting(), table.Expanding(), table.Pagination(3)}
+	for _, aggregateFirst := range []bool{false, true} {
+		if aggregateFirst {
+			features = append(features, table.GroupThenSort())
+		}
+		g := table.New(func() []item { return data }, item.key, cols, features...)
+		g.SortBy().Set([]ui.SortOrder{{Column: "cost"}})
+		groups := g.Rows()
+		if len(groups) != 2 || (groups[0].GroupKey() == "B") != aggregateFirst {
+			t.Fatal("group order", groups)
+		}
+		a := groups[0]
+		if aggregateFirst {
+			a = groups[1]
+		}
+		if _, ok := a.Original(); ok {
+			t.Fatal("synthetic group reported an original")
+		}
+		s, ok := sum.Value(a)
+		avg, _ := table.Avg(cost).Value(a)
+		lo, _ := table.Min(cost).Value(a)
+		hi, _ := table.Max(cost).Value(a)
+		n, _ := table.Count(cost).Value(a)
+		if !ok || s != 101 || avg != 50.5 || lo != 1 || hi != 100 || n != 2 {
+			t.Fatal(s, avg, lo, hi, n)
+		}
+		g.Expanded().Add(a.ID())
+		page := g.Rows()
+		if len(page) != 3 || g.Total() != 4 || g.PageCount() != 2 {
+			t.Fatal("pagination before expansion")
+		}
+		i := 1
+		if aggregateFirst {
+			i = 2
+		}
+		if page[i].ID() != "4" || page[i].Depth() != 1 {
+			t.Fatal("child order", page)
+		}
+	}
+}
+
+func TestTree(t *testing.T) {
+	data := []item{{"leaf", "mid", 3}, {"mid", "root", 2}, {"root", "", 1}, {"other", "", 4}}
+	g := table.New(func() []item { return data }, item.key, columns, table.Expanding(), table.Tree(func(id string) string {
+		return map[string]string{"leaf": "mid", "mid": "root"}[id]
+	}), table.Filtering())
+	g.SetFilters(cost.Equals(3))
+	if len(g.Rows()) != 1 || g.Rows()[0].ID() != "root" || !g.Rows()[0].CanExpand() {
+		t.Fatal(g.Rows())
+	}
+	g.Expanded().Add("root")
+	g.Expanded().Add("mid")
+	if rows := g.Rows(); len(rows) != 3 || rows[2].ID() != "leaf" || rows[2].Depth() != 2 {
+		t.Fatal(rows)
+	}
+}
+
+func TestTreeSortsSiblingsByParentValue(t *testing.T) {
+	data := []item{{"child", "", 1}, {"parent", "", 9}, {"other", "", 5}}
+	g := table.New(func() []item { return data }, item.key, columns, table.Sorting(), table.Tree(func(id string) string {
+		if id == "child" {
+			return "parent"
+		}
+		return ""
+	}))
+	g.SortBy().Set([]ui.SortOrder{{Column: "cost"}})
+	rows := g.Rows()
+	if rows[0].ID() != "other" || rows[1].ID() != "parent" || rows[2].ID() != "child" {
+		t.Fatal("child value reordered parents", rows)
+	}
+}
+
+func TestSearchWithinGroups(t *testing.T) {
+	data := []item{{"1", "North:East", 1}, {"2", "South", 2}, {"3", "North", 3}}
+	g := table.New(func() []item { return data }, item.key, []table.Column[item]{table.Searchable(team)}, table.GlobalFilter(), table.Grouping("team"), table.Expanding())
+	g.SetGlobalFilter("north")
+	if rows := g.Rows(); len(rows) != 2 || rows[0].GroupKey() != "North:East" || rows[1].GroupKey() != "North" {
+		t.Fatal(rows)
+	}
+}
