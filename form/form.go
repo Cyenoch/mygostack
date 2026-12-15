@@ -84,12 +84,13 @@ func (f *Form) isScopeActive() bool         { return true }
 func (f *Form) isScopeActiveReactive() bool { return true }
 func (f *Form) registerNode(n fieldNode)    { f.nodes = append(f.nodes, n) }
 
-func (f *Form) activeLeaves() []fieldNode {
-	var out []fieldNode
+func (f *Form) visitActiveLeaves(fn func(fieldNode) bool) bool {
 	for _, n := range f.nodes {
-		out = n.collectActiveLeaves(out)
+		if !n.visitActiveLeaves(fn) {
+			return false
+		}
 	}
-	return out
+	return true
 }
 
 // Phase returns the current FormPhase reactively.
@@ -174,25 +175,29 @@ func (f *Form) ApplyFieldErrors(errs map[string]string) {
 	if len(errs) == 0 {
 		return
 	}
-	for _, leaf := range f.activeLeaves() {
+	f.visitActiveLeaves(func(leaf fieldNode) bool {
 		if msg, ok := errs[leaf.fullName()]; ok && msg != "" {
 			leaf.applyServerError(msg)
 		}
-	}
+		return true
+	})
 }
 
 // FocusFirstError invokes OnInvalid (if set) and scrolls+focuses the first invalid active leaf field.
 func (f *Form) FocusFirstError() bool {
-	for _, leaf := range f.activeLeaves() {
+	focused := false
+	f.visitActiveLeaves(func(leaf fieldNode) bool {
 		st := leaf.statusValue()
 		if st.Phase == FieldInvalid {
 			if f.opts.OnInvalid != nil {
 				f.opts.OnInvalid(FieldInfo{Name: leaf.fullName(), Status: st})
 			}
-			return leaf.focusIfBound()
+			focused = leaf.focusIfBound()
+			return false
 		}
-	}
-	return false
+		return true
+	})
+	return focused
 }
 
 // CancelSubmit cancels any in-progress validation wait or submission context and returns to FormIdle.
@@ -229,35 +234,42 @@ func (f *Form) Submit(fn func(ctx context.Context) error) bool {
 	f.submitCount.Set(f.submitCount.Peek() + 1)
 	f.formError.Set("")
 
-	for _, leaf := range f.activeLeaves() {
+	f.visitActiveLeaves(func(leaf fieldNode) bool {
 		leaf.validateSyncAndFlush(true)
-	}
+		return true
+	})
 	f.runCrossValidators()
 
-	anyInvalid, anyValidating := f.aggregateActivePhases()
+	anyInvalid, anyValidating, anyIdle := f.aggregateActivePhases()
 	if anyValidating {
 		f.pendingFn = fn
 		f.phase.Set(FormValidating)
 		return true
 	}
-	if anyInvalid {
+	if anyInvalid || anyIdle {
 		f.phase.Set(FormIdle)
-		f.FocusFirstError()
+		if anyInvalid {
+			f.FocusFirstError()
+		}
 		return false
 	}
 	return f.beginSubmit(fn)
 }
 
-func (f *Form) aggregateActivePhases() (anyInvalid, anyValidating bool) {
-	for _, leaf := range f.activeLeaves() {
+func (f *Form) aggregateActivePhases() (anyInvalid, anyValidating, anyIdle bool) {
+	f.visitActiveLeaves(func(leaf fieldNode) bool {
 		switch leaf.statusValue().Phase {
+		case FieldValid:
 		case FieldInvalid:
 			anyInvalid = true
 		case FieldValidating, FieldDebouncing:
 			anyValidating = true
+		default:
+			anyIdle = true
 		}
-	}
-	return anyInvalid, anyValidating
+		return true
+	})
+	return anyInvalid, anyValidating, anyIdle
 }
 
 func (f *Form) runCrossValidators() bool {
@@ -283,17 +295,32 @@ func (f *Form) onFieldSettled() {
 	if f.phase.Peek() != FormValidating {
 		return
 	}
-	anyInvalid, anyValidating := f.aggregateActivePhases()
+	anyInvalid, anyValidating, anyIdle := f.aggregateActivePhases()
 	if anyValidating {
 		return
+	}
+	if anyIdle && !anyInvalid {
+		// Revalidate newly appended or unblurred idle leaves before accepting submission.
+		f.visitActiveLeaves(func(leaf fieldNode) bool {
+			if leaf.statusValue().Phase == FieldIdle {
+				leaf.validateSyncAndFlush(true)
+			}
+			return true
+		})
+		anyInvalid, anyValidating, anyIdle = f.aggregateActivePhases()
+		if anyValidating {
+			return
+		}
 	}
 	if !f.runCrossValidators() {
 		anyInvalid = true
 	}
-	if anyInvalid {
+	if anyInvalid || anyIdle {
 		f.pendingFn = nil
 		f.phase.Set(FormIdle)
-		f.FocusFirstError()
+		if anyInvalid {
+			f.FocusFirstError()
+		}
 		return
 	}
 	fn := f.pendingFn
@@ -320,6 +347,14 @@ func (f *Form) rebaseToSnapshots(snaps []any) {
 	f.formError.Set("")
 }
 
+func (f *Form) captureSubmitNameMap() map[string]fieldNode {
+	var m map[string]fieldNode
+	for _, n := range f.nodes {
+		m = n.collectArrayNameMap(m)
+	}
+	return m
+}
+
 func (f *Form) beginSubmit(fn func(ctx context.Context) error) bool {
 	var snaps []any
 	if f.opts.AutoRebase {
@@ -333,6 +368,7 @@ func (f *Form) beginSubmit(fn func(ctx context.Context) error) bool {
 		return true
 	}
 
+	nameMap := f.captureSubmitNameMap()
 	f.submitGen++
 	myGen := f.submitGen
 	ctx, cancel := context.WithCancel(context.Background())
@@ -358,7 +394,7 @@ func (f *Form) beginSubmit(fn func(ctx context.Context) error) bool {
 			return false
 		}
 		f.submitCancel = nil
-		f.finishSubmit(err, snaps)
+		f.finishSubmit(err, snaps, nameMap)
 		settled = true
 		return err == nil
 	}
@@ -379,13 +415,13 @@ func (f *Form) beginSubmit(fn func(ctx context.Context) error) bool {
 				return
 			}
 			f.submitCancel = nil
-			f.finishSubmit(err, snaps)
+			f.finishSubmit(err, snaps, nameMap)
 		})
 	}()
 	return true
 }
 
-func (f *Form) finishSubmit(err error, snaps []any) {
+func (f *Form) finishSubmit(err error, snaps []any, nameMap map[string]fieldNode) {
 	if err == nil {
 		f.phase.Set(FormSubmitted)
 		if f.opts.AutoRebase {
@@ -395,7 +431,7 @@ func (f *Form) finishSubmit(err error, snaps []any) {
 	}
 	var fe FieldErrors
 	if errors.As(err, &fe) {
-		f.ApplyFieldErrors(fe.FieldErrors())
+		f.applySubmitFieldErrors(fe.FieldErrors(), nameMap)
 		f.FocusFirstError()
 	} else {
 		f.formError.Set(err.Error())
@@ -403,18 +439,50 @@ func (f *Form) finishSubmit(err error, snaps []any) {
 	f.phase.Set(FormSubmitFailed)
 }
 
+func (f *Form) applySubmitFieldErrors(errs map[string]string, nameMap map[string]fieldNode) {
+	if len(errs) == 0 {
+		return
+	}
+	if len(nameMap) == 0 {
+		f.ApplyFieldErrors(errs)
+		return
+	}
+	var remaining map[string]string
+	for name, msg := range errs {
+		if msg == "" {
+			continue
+		}
+		if leaf, ok := nameMap[name]; ok {
+			if !leaf.isDisposed() && leaf.isActive() {
+				leaf.applyServerError(msg)
+			}
+			continue
+		}
+		if remaining == nil {
+			remaining = make(map[string]string)
+		}
+		remaining[name] = msg
+	}
+	if len(remaining) > 0 {
+		f.ApplyFieldErrors(remaining)
+	}
+}
+
 func (f *Form) findBoundWindow() viewHost {
 	if f.submitWin != nil {
 		return f.submitWin
 	}
-	for _, leaf := range f.activeLeaves() {
+	var win viewHost
+	f.visitActiveLeaves(func(leaf fieldNode) bool {
 		if fb, ok := leaf.(interface{ boundWindow() viewHost }); ok {
 			if w := fb.boundWindow(); w != nil {
-				return w
+				win = w
+				return false
 			}
 		}
-	}
-	return nil
+		return true
+	})
+	return win
 }
 
 // Scope provides a named namespace and optional dynamic activation gate for sub-forms.

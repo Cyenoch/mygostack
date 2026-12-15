@@ -99,14 +99,51 @@ func (af *ArrayField[R]) initRow(row R, idx int) R {
 	meta.form = af.form
 	meta.prefix = fmt.Sprintf("%s[%d]", af.fullName(), idx)
 	for _, n := range meta.nodes {
-		if setter, ok := n.(interface{ setForm(*Form) }); ok {
-			setter.setForm(af.form)
-		}
+		n.setRootForm(af.form)
+		n.refreshPrefix()
 	}
 	return row
 }
 
-func (f *Field[T]) setForm(fm *Form) { f.form = fm }
+func (af *ArrayField[R]) setRootForm(fm *Form) {
+	af.form = fm
+	for _, r := range af.items.Peek() {
+		meta := r.rowMeta()
+		meta.form = fm
+		for _, n := range meta.nodes {
+			n.setRootForm(fm)
+		}
+	}
+	for _, r := range af.initRowsSig.Peek() {
+		meta := r.rowMeta()
+		meta.form = fm
+		for _, n := range meta.nodes {
+			n.setRootForm(fm)
+		}
+	}
+}
+
+func (af *ArrayField[R]) refreshPrefix() {
+	af.reprefixRows(af.items.Peek())
+}
+
+func (af *ArrayField[R]) isDisposed() bool { return false }
+
+func (af *ArrayField[R]) collectArrayNameMap(dst map[string]fieldNode) map[string]fieldNode {
+	if !af.isActive() {
+		return dst
+	}
+	if dst == nil {
+		dst = make(map[string]fieldNode)
+	}
+	af.visitActiveLeaves(func(leaf fieldNode) bool {
+		if name := leaf.fullName(); name != "" {
+			dst[name] = leaf
+		}
+		return true
+	})
+	return dst
+}
 
 // WithName assigns a field prefix name (e.g. "addresses" -> "addresses[0].city").
 func (af *ArrayField[R]) WithName(name string) *ArrayField[R] {
@@ -183,7 +220,11 @@ func (af *ArrayField[R]) IndexOf(row R) *ui.Memo[int] {
 func (af *ArrayField[R]) reprefixRows(rows []R) {
 	p := af.fullName()
 	for i, r := range rows {
-		r.rowMeta().prefix = fmt.Sprintf("%s[%d]", p, i)
+		meta := r.rowMeta()
+		meta.prefix = fmt.Sprintf("%s[%d]", p, i)
+		for _, n := range meta.nodes {
+			n.refreshPrefix()
+		}
 	}
 }
 
@@ -201,16 +242,18 @@ func (af *ArrayField[R]) fullName() string {
 func (af *ArrayField[R]) isActive() bool         { return af.reg.isScopeActive() }
 func (af *ArrayField[R]) isActiveReactive() bool { return af.reg.isScopeActiveReactive() }
 
-func (af *ArrayField[R]) collectActiveLeaves(dst []fieldNode) []fieldNode {
+func (af *ArrayField[R]) visitActiveLeaves(fn func(fieldNode) bool) bool {
 	if !af.isActive() {
-		return dst
+		return true
 	}
 	for _, r := range af.items.Peek() {
 		for _, n := range r.rowMeta().nodes {
-			dst = n.collectActiveLeaves(dst)
+			if !n.visitActiveLeaves(fn) {
+				return false
+			}
 		}
 	}
-	return dst
+	return true
 }
 
 func (af *ArrayField[R]) peekDirty() bool {

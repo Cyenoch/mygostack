@@ -153,7 +153,11 @@ type fieldNode interface {
 	fullName() string
 	isActive() bool
 	isActiveReactive() bool
-	collectActiveLeaves(dst []fieldNode) []fieldNode
+	visitActiveLeaves(fn func(fieldNode) bool) bool
+	collectArrayNameMap(dst map[string]fieldNode) map[string]fieldNode
+	setRootForm(fm *Form)
+	refreshPrefix()
+	isDisposed() bool
 	peekDirty() bool
 	dirtyReactive() bool
 	statusValue() FieldStatus

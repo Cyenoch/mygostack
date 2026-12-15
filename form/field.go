@@ -3,6 +3,7 @@ package form
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -240,8 +241,12 @@ func (f *Field[T]) Reset() {
 	f.touched.Set(false)
 	f.blurred.Set(false)
 	f.status.Set(FieldStatus{Phase: FieldIdle})
-	if wasPending && f.form != nil {
-		f.form.onFieldSettled()
+	if f.form != nil && f.form.phase.Peek() == FormValidating {
+		if wasPending {
+			f.form.CancelSubmit()
+		} else {
+			f.form.onFieldSettled()
+		}
 	}
 }
 
@@ -259,8 +264,12 @@ func (f *Field[T]) ResetTo(val T) {
 	f.touched.Set(false)
 	f.blurred.Set(false)
 	f.status.Set(FieldStatus{Phase: FieldIdle})
-	if wasPending && f.form != nil {
-		f.form.onFieldSettled()
+	if f.form != nil && f.form.phase.Peek() == FormValidating {
+		if wasPending {
+			f.form.CancelSubmit()
+		} else {
+			f.form.onFieldSettled()
+		}
 	}
 }
 
@@ -363,12 +372,19 @@ func (f *Field[T]) fullName() string {
 func (f *Field[T]) isActive() bool         { return f.reg.isScopeActive() }
 func (f *Field[T]) isActiveReactive() bool { return f.reg.isScopeActiveReactive() }
 
-func (f *Field[T]) collectActiveLeaves(dst []fieldNode) []fieldNode {
-	if f.isActive() {
-		return append(dst, f)
+func (f *Field[T]) visitActiveLeaves(fn func(fieldNode) bool) bool {
+	if !f.isActive() {
+		return true
 	}
+	return fn(f)
+}
+
+func (f *Field[T]) setRootForm(fm *Form) { f.form = fm }
+func (f *Field[T]) collectArrayNameMap(dst map[string]fieldNode) map[string]fieldNode {
 	return dst
 }
+func (f *Field[T]) refreshPrefix()   {}
+func (f *Field[T]) isDisposed() bool { return f.disposed }
 
 func (f *Field[T]) peekDirty() bool     { return f.PeekDirty() }
 func (f *Field[T]) dirtyReactive() bool { return f.Dirty() }
@@ -437,7 +453,12 @@ func (f *Field[T]) handleValueChanged(v T) {
 		f.validateInternal(false)
 	}
 	if f.form != nil && f.form.phase.Peek() == FormValidating && !f.isPendingStatus() {
-		f.form.onFieldSettled()
+		if wasPending && f.status.Peek().Phase == FieldIdle {
+			// Editing while awaiting async validation under OnBlur aborted this field's pending validation.
+			f.form.CancelSubmit()
+		} else {
+			f.form.onFieldSettled()
+		}
 	}
 
 	deps := append([]depEntry(nil), f.dependents...)
@@ -461,7 +482,7 @@ func (f *Field[T]) addDependent(fn func()) func() {
 	return func() {
 		for i, d := range f.dependents {
 			if d.id == id {
-				f.dependents = append(f.dependents[:i], f.dependents[i+1:]...)
+				f.dependents = slices.Delete(f.dependents, i, i+1)
 				return
 			}
 		}
@@ -685,8 +706,9 @@ func (f *Field[T]) detachView(token uint64) {
 	f.ctrl = nil
 	if wasPending {
 		f.status.Set(FieldStatus{Phase: FieldIdle})
-		if f.form != nil {
-			f.form.onFieldSettled()
+		// Cleanup callbacks must never trigger submission; cancel any pending validation round.
+		if f.form != nil && f.form.phase.Peek() == FormValidating {
+			f.form.CancelSubmit()
 		}
 	}
 }

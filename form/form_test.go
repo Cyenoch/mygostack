@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/Cyenoch/mygostack/form"
 	"github.com/egoist/mygo/ui"
@@ -723,6 +725,206 @@ func TestRound1FormRegressions(t *testing.T) {
 		}
 		if fm2.PeekPhase() != form.FormSubmitFailed || fm2.FormError() == "" {
 			t.Fatalf("expected FormSubmitFailed on background panic, phase=%v err=%q", fm2.PeekPhase(), fm2.FormError())
+		}
+	})
+}
+
+func TestRound2FormRegressions(t *testing.T) {
+	pendingAsync := func(ctx context.Context, _ string) (string, error) {
+		<-ctx.Done()
+		return "", ctx.Err()
+	}
+
+	t.Run("CanceledValidationDoesNotSubmit", func(t *testing.T) {
+		for _, action := range []string{"Unmount", "ResetTo", "OnBlurEdit"} {
+			t.Run(action, func(t *testing.T) {
+				fm := form.New(form.FormOptions{RevalidateMode: form.ValidateOnBlur})
+				x := form.NewField(fm, "a",
+					form.WithAsyncValidate(pendingAsync, 0),
+					form.WithValidate(func(s string) string {
+						if s == "" {
+							return "required"
+						}
+						return ""
+					}),
+				)
+				show := ui.NewSignal(true)
+				tt := ui.NewTester(func() {
+					ui.Show(show.Get, func() {
+						form.BindField(x)
+						ui.Text("field")
+					})
+				}, 300, 200)
+				defer assertTesterClean(t, tt)
+
+				var sent atomic.Bool
+				fm.Submit(func(context.Context) error { sent.Store(true); return nil })
+				if fm.PeekPhase() != form.FormValidating {
+					t.Fatalf("expected FormValidating, got %v", fm.PeekPhase())
+				}
+
+				switch action {
+				case "Unmount":
+					show.Set(false)
+				case "ResetTo":
+					x.ResetTo("")
+				case "OnBlurEdit":
+					x.Set("")
+				}
+				tt.Advance(20 * time.Millisecond)
+				if sent.Load() {
+					t.Fatalf("submitted after %s (field=%v, form=%v)", action, x.PeekStatus().Phase, fm.PeekPhase())
+				}
+			})
+		}
+	})
+
+	t.Run("NewRowDuringValidation", func(t *testing.T) {
+		type itemRow struct {
+			form.RowScope
+			v *form.Field[int]
+		}
+		makeItem := func(v int) *itemRow {
+			r := &itemRow{}
+			r.v = form.NewField(&r.RowScope, v, form.WithValidate(func(n int) string {
+				if n == 0 {
+					return "required"
+				}
+				return ""
+			})).WithName("v")
+			return r
+		}
+
+		fm := form.New()
+		release := make(chan struct{})
+		x := form.NewField(fm, "ok", form.WithAsyncValidate(func(context.Context, string) (string, error) {
+			<-release
+			return "", nil
+		}, 0))
+		arr := form.NewArrayField(fm, []int{1}, makeItem)
+		tt := ui.NewTester(func() { form.BindField(x); ui.Text("row-wait") }, 300, 200)
+		defer assertTesterClean(t, tt)
+
+		var sent atomic.Bool
+		fm.Submit(func(context.Context) error { sent.Store(true); return nil })
+		y := arr.Append(makeItem(0))
+		close(release)
+		deadline := time.Now().Add(500 * time.Millisecond)
+		for fm.PeekPhase() == form.FormValidating && time.Now().Before(deadline) {
+			tt.Frame()
+			time.Sleep(time.Millisecond)
+		}
+		if sent.Load() || fm.PeekPhase() != form.FormIdle || y.v.PeekStatus().Phase != form.FieldInvalid {
+			t.Fatalf("submitted with invalid newly-appended row: sent=%v y=%v form=%v", sent.Load(), y.v.PeekStatus(), fm.PeekPhase())
+		}
+	})
+
+	t.Run("RowErrorAfterReorder", func(t *testing.T) {
+		type itemRow struct {
+			form.RowScope
+			v *form.Field[int]
+		}
+		makeItem := func(v int) *itemRow {
+			r := &itemRow{}
+			r.v = form.NewField(&r.RowScope, v).WithName("v")
+			return r
+		}
+		fm := form.New()
+		arr := form.NewArrayField(fm, []int{1, 2}, makeItem).WithName("items")
+		first, second := arr.PeekItems()[0], arr.PeekItems()[1]
+		release := make(chan struct{})
+		tt := ui.NewTester(func() {
+			form.BindField(first.v)
+			form.BindField(second.v)
+			ui.Text("reorder")
+		}, 300, 200)
+		defer assertTesterClean(t, tt)
+
+		fm.Submit(func(context.Context) error {
+			<-release
+			return validationErr{fields: map[string]string{"items[0].v": "bad 1"}}
+		})
+		arr.MoveMany(func(rows []*itemRow) []*itemRow { rows[0], rows[1] = rows[1], rows[0]; return rows })
+		close(release)
+		deadline := time.Now().Add(300 * time.Millisecond)
+		for fm.PeekPhase() != form.FormSubmitFailed && time.Now().Before(deadline) {
+			tt.Frame()
+			time.Sleep(time.Millisecond)
+		}
+		if fm.PeekPhase() != form.FormSubmitFailed {
+			t.Fatalf("expected FormSubmitFailed, got %v", fm.PeekPhase())
+		}
+		if first.v.PeekStatus().Msg != "bad 1" || second.v.PeekStatus().Msg != "" {
+			t.Fatalf("misrouted reordered error: first=%q second=%q", first.v.PeekStatus().Msg, second.v.PeekStatus().Msg)
+		}
+	})
+
+	t.Run("RemovedDependencyCollectible", func(t *testing.T) {
+		type itemRow struct {
+			form.RowScope
+			v *form.Field[int]
+		}
+		fm := form.New()
+		src := form.NewField(fm, 1)
+		arr := form.NewArrayField(fm, []int{}, func(i int) *itemRow {
+			r := &itemRow{}
+			r.v = form.NewField(&r.RowScope, i)
+			return r
+		})
+		createRemoved := func() weak.Pointer[itemRow] {
+			r := arr.Append(&itemRow{v: nil})
+			r.v = form.NewField(&r.RowScope, 1).WithListenTo(src)
+			arr.Remove(r.Key())
+			return weak.Make(r)
+		}
+		wp := createRemoved()
+		runtime.GC()
+		runtime.GC()
+		if wp.Value() != nil {
+			t.Fatal("removed array row closure retained by source field dependents tail slot")
+		}
+		runtime.KeepAlive(src)
+		runtime.KeepAlive(fm)
+	})
+
+	t.Run("NestedArraySettlesAndPrefix", func(t *testing.T) {
+		type innerRow struct {
+			form.RowScope
+			v *form.Field[int]
+		}
+		type outerRow struct {
+			form.RowScope
+			sub *form.ArrayField[*innerRow]
+		}
+		makeInner := func(i int) *innerRow {
+			r := &innerRow{}
+			r.v = form.NewField(&r.RowScope, i).WithName("v")
+			return r
+		}
+		fm := form.New()
+		parent := form.NewArrayField(fm, []int{1}, func(i int) *outerRow {
+			o := &outerRow{}
+			o.sub = form.NewArrayField(&o.RowScope, []int{i}, makeInner).WithName("inner")
+			return o
+		}).WithName("outer")
+		leaf := parent.PeekItems()[0].sub.PeekItems()[0].v
+		leaf.WithAsyncValidate(func(context.Context, int) (string, error) { return "", nil }, 0)
+
+		tt := ui.NewTester(func() { form.BindField(leaf); ui.Text("nested") }, 300, 200)
+		defer assertTesterClean(t, tt)
+
+		fm.Submit(nil)
+		deadline := time.Now().Add(300 * time.Millisecond)
+		for fm.PeekPhase() == form.FormValidating && time.Now().Before(deadline) {
+			tt.Frame()
+			time.Sleep(time.Millisecond)
+		}
+		if fm.PeekPhase() != form.FormSubmitted {
+			t.Fatalf("nested field=%s form=%s", leaf.PeekStatus().Phase, fm.PeekPhase())
+		}
+		fm.ApplyFieldErrors(map[string]string{"outer[0].inner[0].v": "nested err"})
+		if leaf.PeekStatus().Msg != "nested err" {
+			t.Fatalf("expected nested prefix error outer[0].inner[0].v, got %+v", leaf.PeekStatus())
 		}
 	})
 }
