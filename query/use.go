@@ -1,0 +1,576 @@
+package query
+
+import (
+	"sync/atomic"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+)
+
+// UseOption configures a reactive query subscription created by Use or UseConditional.
+type UseOption[V any] func(*useConfig[V])
+
+type useConfig[V any] struct {
+	keepPreviousData bool
+	placeholder      func() (V, bool)
+	refetchInterval  time.Duration
+	refetchOnFocus   bool
+	refetchReconnect bool
+	pauseOnMetered   bool
+	hasFocusOpt      bool
+	hasReconnectOpt  bool
+}
+
+// KeepPreviousData retains the previous key's data as placeholder data while a new key loads,
+// transitioning Phase to PhasePlaceholder instead of PhaseLoading.
+func KeepPreviousData[V any]() UseOption[V] {
+	return func(c *useConfig[V]) {
+		c.keepPreviousData = true
+	}
+}
+
+// WithPlaceholder provides fallback placeholder data while a key has no cached value yet.
+func WithPlaceholder[V any](fn func() (V, bool)) UseOption[V] {
+	return func(c *useConfig[V]) {
+		c.placeholder = fn
+	}
+}
+
+// WithRefetchInterval enables recursive polling every d while the subscription is active
+// and the window is visible.
+func WithRefetchInterval[V any](d time.Duration) UseOption[V] {
+	return func(c *useConfig[V]) {
+		c.refetchInterval = d
+	}
+}
+
+// WithRefetchOnFocus enables/disables refetching stale entries when the window becomes active.
+func WithRefetchOnFocus[V any](on bool) UseOption[V] {
+	return func(c *useConfig[V]) {
+		c.refetchOnFocus = on
+		c.hasFocusOpt = true
+	}
+}
+
+// WithRefetchOnReconnect enables/disables refetching when network connectivity returns.
+func WithRefetchOnReconnect[V any](on bool) UseOption[V] {
+	return func(c *useConfig[V]) {
+		c.refetchReconnect = on
+		c.hasReconnectOpt = true
+	}
+}
+
+// WithPauseOnMetered pauses interval polling when the OS reports a metered connection.
+func WithPauseOnMetered[V any](on bool) UseOption[V] {
+	return func(c *useConfig[V]) {
+		c.pauseOnMetered = on
+	}
+}
+
+// Result exposes fine-grained reactive signals and explicit lifecycle states for a query.
+type Result[V any] struct {
+	dataSig        *ui.Signal[V]
+	hasDataSig     *ui.Signal[bool]
+	statusSig      *ui.Signal[Status]
+	fetchSig       *ui.Signal[FetchStatus]
+	errSig         *ui.Signal[error]
+	placeholderSig *ui.Signal[bool]
+	phaseSig       *ui.Signal[Phase]
+
+	refetchFn func()
+}
+
+// Data returns the cached (or placeholder) value reactively.
+func (r *Result[V]) Data() V { return r.dataSig.Get() }
+
+// PeekData returns the cached value without subscribing.
+func (r *Result[V]) PeekData() V { return r.dataSig.Peek() }
+
+// DataOk returns (data, hasData) reactively, ideal for Go comma-ok dependent queries.
+func (r *Result[V]) DataOk() (V, bool) {
+	if !r.hasDataSig.Get() {
+		var zero V
+		return zero, false
+	}
+	return r.dataSig.Get(), true
+}
+
+// HasData reports whether data (real or placeholder) is available.
+func (r *Result[V]) HasData() bool { return r.hasDataSig.Get() }
+
+// Status returns the coarse Status axis reactively.
+func (r *Result[V]) Status() Status { return r.statusSig.Get() }
+
+// FetchStatus returns the background FetchStatus axis reactively.
+func (r *Result[V]) FetchStatus() FetchStatus { return r.fetchSig.Get() }
+
+// Err returns the latest error reactively.
+func (r *Result[V]) Err() error { return r.errSig.Get() }
+
+// PeekErr returns the latest error without subscribing.
+func (r *Result[V]) PeekErr() error { return r.errSig.Peek() }
+
+// IsPlaceholder reports whether Data currently reflects previous/placeholder data.
+func (r *Result[V]) IsPlaceholder() bool { return r.placeholderSig.Get() }
+
+// Phase returns the exhaustive 6-state lifecycle Phase reactively.
+func (r *Result[V]) Phase() Phase { return r.phaseSig.Get() }
+
+// Refetch forces a background refresh of the currently bound key.
+func (r *Result[V]) Refetch() {
+	if r.refetchFn != nil {
+		r.refetchFn()
+	}
+}
+
+type observer[K comparable, V any] struct {
+	client *Client
+	def    *QueryDef[K, V]
+	table  *table[K, V]
+	cfg    useConfig[V]
+	win    *ui.Context
+	result *Result[V]
+
+	keyTick       *ui.Signal[uint64]
+	activeGate    ui.Reader[bool]
+	winHidden     ui.Reader[bool]
+	winActive     ui.Reader[bool]
+	effectiveAct  atomic.Bool
+	lastFocusAt   time.Time
+	pollCancel    func()
+	disposed      atomic.Bool
+	syncScheduled atomic.Bool
+
+	// Owned under client.mu
+	bound        bool
+	curKey       K
+	curEntry     *entry[K, V]
+	curFlight    *flight[V]
+	hasPrev      bool
+	prevData     V
+	isPlacehold  bool
+}
+
+func (o *observer[K, V]) isActiveObserver() bool {
+	return !o.disposed.Load() && o.effectiveAct.Load()
+}
+
+func (o *observer[K, V]) scheduleSync() {
+	if o.disposed.Load() {
+		return
+	}
+	if !o.syncScheduled.CompareAndSwap(false, true) {
+		return
+	}
+	o.client.dispatchUI(func() {
+		o.syncScheduled.Store(false)
+		if o.disposed.Load() {
+			return
+		}
+		o.syncFromEntry()
+	})
+}
+
+func (o *observer[K, V]) syncFromEntry() {
+	o.client.mu.Lock()
+	var (
+		hasData       bool
+		data          V
+		err           error
+		fetching      bool
+		paused        bool
+		isPlaceholder bool
+	)
+	if o.bound && o.curEntry != nil {
+		e := o.curEntry
+		if e.hasData {
+			hasData = true
+			data = e.data
+			o.hasPrev = true
+			o.prevData = e.data
+			o.isPlacehold = false
+		} else if o.cfg.keepPreviousData && o.hasPrev {
+			hasData = true
+			data = o.prevData
+			isPlaceholder = true
+			o.isPlacehold = true
+		} else if o.cfg.placeholder != nil {
+			if pv, ok := o.cfg.placeholder(); ok {
+				hasData = true
+				data = pv
+				isPlaceholder = true
+				o.isPlacehold = true
+			}
+		}
+		err = e.err
+		fetching = e.fetching
+		paused = e.paused
+	}
+	o.client.mu.Unlock()
+
+	o.applySignals(hasData, isPlaceholder, data, err, fetching, paused)
+}
+
+func (o *observer[K, V]) applySignals(hasData, isPlaceholder bool, data V, err error, fetching, paused bool) {
+	fetch := FetchIdle
+	if fetching {
+		fetch = FetchFetching
+	} else if paused {
+		fetch = FetchPaused
+	}
+
+	status := StatusPending
+	if hasData && !isPlaceholder {
+		status = StatusSuccess
+	} else if err != nil && !fetching && !paused {
+		status = StatusError
+	}
+
+	phase := computePhase(hasData, isPlaceholder, fetch, err)
+
+	o.result.dataSig.Set(data)
+	o.result.hasDataSig.Set(hasData)
+	o.result.errSig.Set(err)
+	o.result.placeholderSig.Set(isPlaceholder)
+	o.result.fetchSig.Set(fetch)
+	o.result.statusSig.Set(status)
+	o.result.phaseSig.Set(phase)
+}
+
+func (o *observer[K, V]) rebindKey(key K, enabled bool) {
+	c := o.client
+	c.mu.Lock()
+	if o.disposed.Load() {
+		c.mu.Unlock()
+		return
+	}
+	if o.bound && o.curEntry != nil && enabled && o.curKey == key {
+		// Same key; check if entry became stale while active.
+		if o.effectiveAct.Load() && o.curEntry.isStale(c.clock.Now(), c.staleTimeOf(o.def.spec.StaleTime)) {
+			f := c.startOrJoinFlightLocked(o.table, o.curEntry, false)
+			if f != nil && o.curFlight != f {
+				f.waiters++
+				o.curFlight = f
+			}
+		}
+		c.unlockAndFlush()
+		o.syncFromEntry()
+		return
+	}
+
+	// Detach previous entry if any.
+	o.detachLocked()
+
+	if !enabled {
+		o.bound = false
+		o.hasPrev = false
+		var zero V
+		o.prevData = zero
+		c.unlockAndFlush()
+		o.applySignals(false, false, zero, nil, false, false)
+		return
+	}
+
+	e := o.table.getOrCreateLocked(c, key)
+	c.cancelGCLocked(e)
+	o.bound = true
+	o.curKey = key
+	o.curEntry = e
+	e.observers[o] = struct{}{}
+
+	if f := e.activeFlight; f != nil {
+		f.waiters++
+		o.curFlight = f
+	} else if o.effectiveAct.Load() && e.isStale(c.clock.Now(), c.staleTimeOf(o.def.spec.StaleTime)) {
+		f := c.startOrJoinFlightLocked(o.table, e, false)
+		if f != nil {
+			f.waiters++
+			o.curFlight = f
+		}
+	}
+	c.unlockAndFlush()
+	o.syncFromEntry()
+}
+
+func (o *observer[K, V]) detachLocked() {
+	if !o.bound || o.curEntry == nil {
+		return
+	}
+	e := o.curEntry
+	delete(e.observers, o)
+	if o.curFlight != nil {
+		o.client.releaseWaiterLocked(o.table, e, o.curFlight)
+		o.curFlight = nil
+	}
+	if len(e.observers) == 0 && e.activeFlight == nil {
+		o.client.scheduleGCLocked(o.table, e)
+	}
+	o.curEntry = nil
+	o.bound = false
+}
+
+func (o *observer[K, V]) forceRefetch() {
+	c := o.client
+	c.mu.Lock()
+	if o.disposed.Load() || !o.bound || o.curEntry == nil {
+		c.mu.Unlock()
+		return
+	}
+	e := o.curEntry
+	e.invalidated = true
+	f := c.startOrJoinFlightLocked(o.table, e, false)
+	if f != nil && o.curFlight != f {
+		f.waiters++
+		o.curFlight = f
+	}
+	c.unlockAndFlush()
+	o.syncFromEntry()
+}
+
+func (o *observer[K, V]) stopPoll() {
+	if o.pollCancel != nil {
+		o.pollCancel()
+		o.pollCancel = nil
+	}
+}
+
+func (o *observer[K, V]) startPoll() {
+	o.stopPoll()
+	if o.disposed.Load() || o.cfg.refetchInterval <= 0 || !o.effectiveAct.Load() || o.win == nil {
+		return
+	}
+	o.pollCancel = o.win.After(o.cfg.refetchInterval, func() {
+		o.pollCancel = nil
+		if o.disposed.Load() || !o.effectiveAct.Load() {
+			return
+		}
+		o.client.mu.Lock()
+		meteredPause := o.cfg.pauseOnMetered && o.client.metered
+		o.client.mu.Unlock()
+		if !meteredPause {
+			o.forceRefetch()
+		}
+		o.startPoll()
+	})
+}
+
+// Use subscribes the current component Owner to (def, keyFn()) with fine-grained signals
+// and synchronous cache hit initialization (zero loading flash on hot cache).
+func Use[K comparable, V any](h Handle, def *QueryDef[K, V], keyFn func() K, opts ...UseOption[V]) *Result[V] {
+	return UseConditional(h, def, func() (K, bool) {
+		if keyFn == nil {
+			var zero K
+			return zero, true
+		}
+		return keyFn(), true
+	}, opts...)
+}
+
+// UseConditional subscribes to (def, k) when keyFn() returns (k, true), and pauses/clears
+// without errors or goroutines when keyFn() returns (_, false) (replacing JS skipToken).
+func UseConditional[K comparable, V any](h Handle, def *QueryDef[K, V], keyFn func() (K, bool), opts ...UseOption[V]) *Result[V] {
+	client, activeGate := h.resolveHandle()
+	var cfg useConfig[V]
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	if !cfg.hasFocusOpt {
+		cfg.refetchOnFocus = true
+	}
+	if !cfg.hasReconnectOpt {
+		cfg.refetchReconnect = true
+	}
+
+	win := ui.Current()
+	client.registerWindow(win)
+
+	// Read initial key untracked so cached hits render synchronously on frame 1 without UntrackedRead.
+	type initRes struct {
+		k  K
+		ok bool
+	}
+	initPair := ui.Untrack(func() initRes {
+		if keyFn == nil {
+			return initRes{}
+		}
+		k, ok := keyFn()
+		return initRes{k: k, ok: ok}
+	})
+	initKey, initOK := initPair.k, initPair.ok
+
+	var (
+		initHasData bool
+		initData    V
+		initErr     error
+		initFetch   = FetchIdle
+		initStatus  = StatusPending
+		initPhase   = PhaseLoading
+	)
+
+	client.mu.Lock()
+	tbl := bucketOf(client, def)
+	if initOK {
+		if e, ok := tbl.entries[initKey]; ok {
+			if e.hasData {
+				initHasData = true
+				initData = e.data
+				initStatus = StatusSuccess
+			}
+			initErr = e.err
+			if e.fetching {
+				initFetch = FetchFetching
+			} else if e.paused {
+				initFetch = FetchPaused
+			}
+		}
+	}
+	client.mu.Unlock()
+
+	if initHasData {
+		initPhase = computePhase(true, false, initFetch, initErr)
+	} else if !initOK {
+		initPhase = PhaseLoading
+	} else {
+		initPhase = computePhase(false, false, FetchFetching, initErr)
+	}
+
+	res := &Result[V]{
+		dataSig:        ui.NewSignalFunc(initData, def.equal),
+		hasDataSig:     ui.NewSignal(initHasData),
+		statusSig:      ui.NewSignal(initStatus),
+		fetchSig:       ui.NewSignal(initFetch),
+		errSig:         ui.NewSignalFunc[error](initErr, func(a, b error) bool { return a == b }),
+		placeholderSig: ui.NewSignal(false),
+		phaseSig:       ui.NewSignal(initPhase),
+	}
+
+	obs := &observer[K, V]{
+		client:     client,
+		def:        def,
+		table:      tbl,
+		cfg:        cfg,
+		win:        win,
+		result:     res,
+		keyTick:    ui.NewSignal[uint64](0),
+		activeGate: activeGate,
+		winHidden:  win.WindowHidden(),
+		winActive:  win.WindowActive(),
+	}
+	res.refetchFn = obs.forceRefetch
+
+	initActive := ui.Untrack(func() bool {
+		if win.WindowHidden().Get() {
+			return false
+		}
+		return activeGate == nil || activeGate.Get()
+	})
+	obs.effectiveAct.Store(initActive)
+
+	type keySnap struct {
+		key     K
+		enabled bool
+		tick    uint64
+	}
+
+	// Watch key changes & manual refetch ticks; keyTick guarantees Watch is never static.
+	ui.WatchFunc(
+		func() keySnap {
+			tick := obs.keyTick.Get()
+			if keyFn == nil {
+				var zero K
+				return keySnap{key: zero, enabled: false, tick: tick}
+			}
+			k, ok := keyFn()
+			return keySnap{key: k, enabled: ok, tick: tick}
+		},
+		func(cur, _ keySnap) {
+			obs.rebindKey(cur.key, cur.enabled)
+		},
+		func(a, b keySnap) bool {
+			return a.enabled == b.enabled && a.key == b.key && a.tick == b.tick
+		},
+	)
+
+	// Watch visibility gate (!WindowHidden && activeGate) to pause/resume Keep-Alive polling & SWR.
+	visMounted := false
+	ui.Watch(
+		func() bool {
+			hidden := obs.winHidden.Get()
+			act := true
+			if obs.activeGate != nil {
+				act = obs.activeGate.Get()
+			}
+			return !hidden && act
+		},
+		func(active, prev bool) {
+			obs.effectiveAct.Store(active)
+			if !visMounted {
+				visMounted = true
+				if active {
+					obs.startPoll()
+				}
+				return
+			}
+			if active {
+				if !prev {
+					obs.client.mu.Lock()
+					if obs.bound && obs.curEntry != nil && obs.curEntry.isStale(obs.client.clock.Now(), obs.client.staleTimeOf(obs.def.spec.StaleTime)) {
+						f := obs.client.startOrJoinFlightLocked(obs.table, obs.curEntry, false)
+						if f != nil && obs.curFlight != f {
+							f.waiters++
+							obs.curFlight = f
+						}
+					}
+					obs.client.unlockAndFlush()
+					obs.syncFromEntry()
+				}
+				obs.startPoll()
+			} else {
+				obs.stopPoll()
+			}
+		},
+	)
+
+	// Watch window focus for RefetchOnFocus (gated by activeGate and FocusThrottle).
+	focusMounted := false
+	ui.Watch(
+		func() bool { return obs.winActive.Get() },
+		func(focused, prev bool) {
+			if !focusMounted {
+				focusMounted = true
+				return
+			}
+			if !focused || prev || !obs.cfg.refetchOnFocus || !obs.effectiveAct.Load() {
+				return
+			}
+			now := obs.client.clock.Now()
+			if !obs.lastFocusAt.IsZero() && now.Sub(obs.lastFocusAt) < obs.client.opts.FocusThrottle {
+				return
+			}
+			obs.lastFocusAt = now
+			obs.client.mu.Lock()
+			if obs.bound && obs.curEntry != nil && obs.curEntry.isStale(now, obs.client.staleTimeOf(obs.def.spec.StaleTime)) {
+				f := obs.client.startOrJoinFlightLocked(obs.table, obs.curEntry, false)
+				if f != nil && obs.curFlight != f {
+					f.waiters++
+					obs.curFlight = f
+				}
+			}
+			obs.client.unlockAndFlush()
+			obs.syncFromEntry()
+		},
+	)
+
+	ui.OnCleanup(func() {
+		obs.disposed.Store(true)
+		obs.stopPoll()
+		client.mu.Lock()
+		obs.detachLocked()
+		client.mu.Unlock()
+		client.unregisterWindow(win)
+	})
+
+	return res
+}
