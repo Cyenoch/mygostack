@@ -1,8 +1,8 @@
-# mygostack
+# MyGo Stack
 
 Headless, zero-reflection application primitives for [MyGo](https://github.com/egoist/mygo) (`v1.0.0-beta.13+`) and Go `1.27+`.
 
-`mygostack` depends solely on `github.com/egoist/mygo` (zero styles, zero icons, zero reflection validation dependencies), and its three P0 packages (`router`, `query`, `form`) have **zero imports between one another**.
+MyGo Stack (`github.com/Cyenoch/mygostack`) depends solely on `github.com/egoist/mygo` (zero styles, zero icons, zero reflection validation dependencies), and its three core packages (`router`, `query`, `form`) have **zero imports between one another**.
 
 ## Packages
 
