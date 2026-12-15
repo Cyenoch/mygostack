@@ -1,0 +1,595 @@
+package form_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Cyenoch/mygostack/form"
+	"github.com/egoist/mygo/ui"
+)
+
+type validationErr struct {
+	fields map[string]string
+}
+
+func (e validationErr) Error() string                  { return "validation failed" }
+func (e validationErr) FieldErrors() map[string]string { return e.fields }
+
+func assertTesterClean(t *testing.T, tt *ui.Tester) {
+	t.Helper()
+	if got := tt.OwnedWrites(); len(got) > 0 {
+		t.Fatalf("unexpected OwnedWrites: %v", got)
+	}
+	if got := tt.Untracked(); len(got) > 0 {
+		t.Fatalf("unexpected Untracked reads: %v", got)
+	}
+	if got := tt.StaticEffects(); len(got) > 0 {
+		t.Fatalf("unexpected StaticEffects: %v", got)
+	}
+}
+
+func TestWindowlessFormFSMScopeLinkedAndFieldErrors(t *testing.T) {
+	// Pure Go test without any ui.Tester / window!
+	f := form.New()
+
+	username := form.NewField(f, "",
+		form.WithValidate(func(s string) string {
+			if len(s) < 3 {
+				return "min 3 chars"
+			}
+			return ""
+		}),
+	).WithName("username")
+	tags := form.NewFieldFunc(f, []string{"go"}, slices.Equal,
+		form.WithValidate(func(v []string) string {
+			if len(v) == 0 {
+				return "pick at least one tag"
+			}
+			return ""
+		}),
+	).WithName("tags")
+	password := form.NewField(f, "").WithName("password")
+	confirm := form.NewField(f, "",
+		form.WithValidate(func(v string) string {
+			if v != password.Peek() {
+				return "mismatch"
+			}
+			return ""
+		}),
+	).WithName("confirm").WithListenTo(password)
+
+	shipping := f.Scope("shipping")
+	shipCity := form.NewField(shipping, "",
+		form.WithValidate(func(s string) string {
+			if s == "" {
+				return "city required"
+			}
+			return ""
+		}),
+	).WithName("city")
+	billingEnabled := true
+	billing := f.Scope("billing")
+	billing.ActiveWhen(func() bool { return billingEnabled })
+	billCity := form.NewField(billing, "",
+		form.WithValidate(func(s string) string {
+			if s == "" {
+				return "billing city required"
+			}
+			return ""
+		}),
+	).WithName("city")
+
+	// InitialMode is ValidateOnBlur: editing username doesn't error until Blur.
+	username.Set("ab")
+	if username.PeekStatus().Phase != form.FieldIdle || !username.PeekDirty() {
+		t.Fatalf("expected Idle+Dirty before blur, got %+v dirty=%v", username.PeekStatus(), username.PeekDirty())
+	}
+	// Editing back to baseline resets Dirty() on the fly.
+	username.Set("")
+	if username.PeekDirty() {
+		t.Fatal("expected Dirty() to return false when value equals baseline")
+	}
+
+	// Blur triggers validation -> Invalid(ErrorSync); RevalidateMode=OnChange fixes immediately on edit.
+	username.Set("ab")
+	username.Blur()
+	if st := username.PeekStatus(); st.Phase != form.FieldInvalid || st.Source != form.ErrorSync || st.Msg != "min 3 chars" {
+		t.Fatalf("expected sync error after blur, got %+v", st)
+	}
+	username.Set("alice")
+	if st := username.PeekStatus(); st.Phase != form.FieldValid || st.Msg != "" {
+		t.Fatalf("expected OnChange revalidation to clear error, got %+v", st)
+	}
+
+	// WithListenTo: untouched confirm does NOT complain while typing password; once touched, it updates!
+	password.Set("secret123")
+	if confirm.PeekStatus().Phase != form.FieldIdle {
+		t.Fatalf("untouched confirm should stay Idle, got %+v", confirm.PeekStatus())
+	}
+	confirm.Set("wrong")
+	confirm.Blur()
+	if confirm.PeekStatus().Phase != form.FieldInvalid {
+		t.Fatalf("expected confirm mismatch, got %+v", confirm.PeekStatus())
+	}
+	password.Set("wrong")
+	if confirm.PeekStatus().Phase != form.FieldValid {
+		t.Fatalf("expected linked revalidation to clear mismatch, got %+v", confirm.PeekStatus())
+	}
+
+	// Non-comparable []string field via NewFieldFunc.
+	tags.Set(nil)
+	tags.Blur()
+	if tags.PeekStatus().Phase != form.FieldInvalid {
+		t.Fatalf("expected empty []string tags invalid, got %+v", tags.PeekStatus())
+	}
+	tags.Set([]string{"go", "mygo"})
+	if tags.PeekStatus().Phase != form.FieldValid {
+		t.Fatalf("expected tags valid, got %+v", tags.PeekStatus())
+	}
+
+	// Inactive scope must be skipped on Submit!
+	shipCity.Set("Seattle")
+	billingEnabled = false // billCity is empty, but inactive!
+	var submitReentry bool
+	ok := f.Submit(func(ctx context.Context) error {
+		// Inside Submit, Phase is FormSubmitting and re-entrant Submit is locked.
+		if f.PeekPhase() != form.FormSubmitting {
+			return fmt.Errorf("expected FormSubmitting, got %v", f.PeekPhase())
+		}
+		submitReentry = f.Submit(func(context.Context) error { return nil })
+		// Edits during FormSubmitting do NOT cancel ctx when CancelOnEdit=false.
+		username.Set("alice2")
+		if ctx.Err() != nil {
+			return errors.New("unexpected ctx cancellation")
+		}
+		return fmt.Errorf("wrap: %w", validationErr{fields: map[string]string{
+			"shipping.city": "unsupported zip",
+		}})
+	})
+	if ok || submitReentry {
+		t.Fatalf("expected server FieldErrors failure and re-entrancy lock, ok=%v reentry=%v", ok, submitReentry)
+	}
+	// Crucial Red Team Bug #7 check: FieldErrors MUST stay FormSubmitFailed, NEVER FormSubmitted!
+	if f.PeekPhase() != form.FormSubmitFailed {
+		t.Fatalf("expected FormSubmitFailed on FieldErrors, got %v", f.PeekPhase())
+	}
+	if st := shipCity.PeekStatus(); st.Phase != form.FieldInvalid || st.Source != form.ErrorServer || st.Msg != "unsupported zip" {
+		t.Fatalf("expected shipping.city ErrorServer, got %+v", st)
+	}
+
+	// Editing shipCity clears ErrorServer, then successful submit + Rebase cleans Dirty().
+	shipCity.Set("Portland")
+	if shipCity.PeekStatus().Source == form.ErrorServer {
+		t.Fatal("expected editing field to clear ErrorServer")
+	}
+	if !f.Submit(func(context.Context) error { return nil }) {
+		t.Fatal("expected submit success")
+	}
+	if f.PeekPhase() != form.FormSubmitted {
+		t.Fatalf("expected FormSubmitted, got %v", f.PeekPhase())
+	}
+	f.Rebase()
+	if f.PeekDirty() {
+		t.Fatal("expected Dirty() == false after Rebase")
+	}
+
+	// ResetTo updates baseline and clears dirty.
+	username.ResetTo("bob")
+	if username.Peek() != "bob" || username.PeekDirty() || username.PeekStatus().Phase != form.FieldIdle {
+		t.Fatalf("unexpected ResetTo state: val=%q dirty=%v status=%+v", username.Peek(), username.PeekDirty(), username.PeekStatus())
+	}
+	_ = billCity
+}
+
+func TestTesterDebounceRaceFlushAndFocusFirstError(t *testing.T) {
+	f := form.New()
+
+	var asyncCalls atomic.Int32
+	gate := make(chan struct{})
+	releaseOld := make(chan struct{})
+
+	username := form.NewField(f, "",
+		form.WithValidate(func(s string) string {
+			if len(s) < 3 {
+				return "too short"
+			}
+			return ""
+		}),
+		form.WithAsyncValidate(func(ctx context.Context, v string) (string, error) {
+			n := asyncCalls.Add(1)
+			if n == 1 {
+				close(gate)
+				// Ignore ctx to test gen monotonic guard!
+				<-releaseOld
+				return "stale error", nil
+			}
+			if v == "taken" {
+				return "already taken", nil
+			}
+			if v == "neterr" {
+				return "", errors.New("503 unavailable")
+			}
+			return "", nil
+		}, 300*time.Millisecond),
+	).WithName("username")
+	email := form.NewField(f, "",
+		form.WithValidate(func(s string) string {
+			if s == "" {
+				return "email required"
+			}
+			return ""
+		}),
+	).WithName("email")
+
+	var onInvalidName string
+	f = form.New(form.FormOptions{
+		OnInvalid: func(info form.FieldInfo) { onInvalidName = info.Name },
+	})
+	// Rebind onto f cleanly for OnInvalid test:
+	f.Reset()
+
+	// Use standalone f2 for the Tester run so OnInvalid is wired from creation.
+	f2 := form.New(form.FormOptions{
+		OnInvalid: func(info form.FieldInfo) { onInvalidName = info.Name },
+	})
+	u2 := form.NewField(f2, "",
+		form.WithValidate(func(s string) string {
+			if len(s) < 3 {
+				return "too short"
+			}
+			return ""
+		}),
+		form.WithAsyncValidate(func(ctx context.Context, v string) (string, error) {
+			n := asyncCalls.Add(1)
+			if n == 1 {
+				close(gate)
+				<-releaseOld
+				return "stale error", nil
+			}
+			if v == "taken" {
+				return "already taken", nil
+			}
+			if v == "neterr" {
+				return "", errors.New("503 unavailable")
+			}
+			return "", nil
+		}, 300*time.Millisecond),
+	).WithName("username")
+	e2 := form.NewField(f2, "",
+		form.WithValidate(func(s string) string {
+			if s == "" {
+				return "email required"
+			}
+			return ""
+		}),
+	).WithName("email")
+	_ = username
+	_ = email
+
+	var focusedEmail bool
+	showForm := ui.NewSignal(true)
+	tt := ui.NewTester(func() {
+		ui.Show(showForm.Get, func() {
+			ui.Form(func() {
+				form.FormField(u2, "Username", func() {
+					ui.TextInput(u2.Signal())
+				})
+				fe := form.FormField(e2, "Email", func() {
+					ui.TextInput(e2.Signal())
+				})
+				fe.Control().OnFocus(func(in bool) {
+					if in {
+						focusedEmail = true
+					}
+				})
+			})
+		})
+	}, 400, 300)
+	defer assertTesterClean(t, tt)
+
+	// 1. Short sync error must short-circuit without starting debounce timer or async fetch!
+	u2.Set("ab")
+	u2.Blur()
+	if u2.PeekStatus().Phase != form.FieldInvalid || tt.Timers() != 0 || asyncCalls.Load() != 0 {
+		t.Fatalf("expected sync short-circuit with 0 timers, status=%+v timers=%d async=%d", u2.PeekStatus(), tt.Timers(), asyncCalls.Load())
+	}
+
+	// 2. Valid sync -> enters FieldDebouncing (1 c.After timer); edit again before 300ms -> resets debounce.
+	u2.Set("alice")
+	if u2.PeekStatus().Phase != form.FieldDebouncing || tt.Timers() != 1 {
+		t.Fatalf("expected FieldDebouncing + 1 timer, status=%+v timers=%d", u2.PeekStatus(), tt.Timers())
+	}
+	tt.Advance(200 * time.Millisecond)
+	if asyncCalls.Load() != 0 {
+		t.Fatalf("debounce should not fire before 300ms, calls=%d", asyncCalls.Load())
+	}
+	u2.Set("bob1") // resets 300ms debounce!
+	tt.Advance(150 * time.Millisecond)
+	if asyncCalls.Load() != 0 {
+		t.Fatalf("debounce should reset on edit, calls=%d", asyncCalls.Load())
+	}
+	tt.Advance(200 * time.Millisecond)
+	<-gate // async call #1 ("bob1") is in flight!
+
+	// 3. Supersede with "taken" while call #1 is in flight, then let call #1 return stale error!
+	u2.Set("taken")
+	tt.Advance(320 * time.Millisecond)
+	deadline := time.Now().Add(300 * time.Millisecond)
+	for u2.PeekStatus().Phase != form.FieldInvalid && time.Now().Before(deadline) {
+		tt.Frame()
+		time.Sleep(2 * time.Millisecond)
+	}
+	close(releaseOld) // call #1 returns "stale error", MUST be ignored due to gen mismatch!
+	tt.Frame()
+	if st := u2.PeekStatus(); st.Msg != "already taken" || st.Source != form.ErrorAsync {
+		t.Fatalf("expected gen guard to preserve 'already taken' (ErrorAsync), got %+v", st)
+	}
+
+	// 4. Transport error distinction (err != nil -> ErrorTransport).
+	u2.Set("neterr")
+	tt.Advance(320 * time.Millisecond)
+	deadline = time.Now().Add(300 * time.Millisecond)
+	for u2.PeekStatus().Source != form.ErrorTransport && time.Now().Before(deadline) {
+		tt.Frame()
+		time.Sleep(2 * time.Millisecond)
+	}
+	if st := u2.PeekStatus(); st.Phase != form.FieldInvalid || st.Source != form.ErrorTransport {
+		t.Fatalf("expected ErrorTransport, got %+v", st)
+	}
+
+	// 5. Fix username (enters debounce) and immediately Submit with invalid email ->
+	// Submit flushes debounce immediately, transitions FormValidating -> FormIdle, and focuses email!
+	u2.Set("validuser")
+	if u2.PeekStatus().Phase != form.FieldDebouncing {
+		t.Fatalf("expected FieldDebouncing, got %+v", u2.PeekStatus())
+	}
+	f2.Submit(func(context.Context) error { return nil })
+	deadline = time.Now().Add(300 * time.Millisecond)
+	for f2.PeekPhase() != form.FormIdle && time.Now().Before(deadline) {
+		tt.Frame()
+		time.Sleep(2 * time.Millisecond)
+	}
+	tt.Frame()
+	if onInvalidName != "email" || !focusedEmail {
+		t.Fatalf("expected FocusFirstError to focus email, onInvalid=%q focused=%v", onInvalidName, focusedEmail)
+	}
+	// Unmounting the form cleans up all field debounce timers (and after 1 blink cycle, TextInput's caret timer).
+	showForm.Set(false)
+	tt.Frame()
+	tt.Advance(600 * time.Millisecond)
+	if tt.Timers() != 0 {
+		t.Fatalf("expected 0 timers remaining after form unmount, got %d", tt.Timers())
+	}
+}
+
+type itemRow struct {
+	form.RowScope
+	Sku *form.Field[string]
+}
+
+func TestArrayFieldDynamicAddRemoveZeroWatchAndTimerLeaks(t *testing.T) {
+	f := form.New()
+	var rows *form.ArrayField[*itemRow]
+	makeRow := func(sku string) *itemRow {
+		r := &itemRow{}
+		r.Sku = form.NewField(&r.RowScope, sku,
+			form.WithValidate(func(s string) string {
+				if s == "" {
+					return "required"
+				}
+				return ""
+			}),
+			form.WithAsyncValidate(func(_ context.Context, s string) (string, error) {
+				return "", nil
+			}, 250*time.Millisecond),
+		).WithName("sku")
+		return r
+	}
+	rows = form.NewArrayField(f, []string{"A"}, makeRow).WithName("items")
+
+	tt := ui.NewTester(func() {
+		ui.Column().Children(func() {
+			ui.Button("Add").OnClick(func() {
+				// Creating fields inside OnClick MUST NOT leak Watch/Current!
+				rows.Append(makeRow("B"))
+			})
+			ui.For(rows.Items(), (*itemRow).Key, func(row *itemRow) {
+				ui.Row().Children(func() {
+					ui.Textf("#%d", rows.IndexOf(row))
+					form.FormField(row.Sku, "SKU", func() {
+						ui.TextInput(row.Sku.Signal())
+					})
+					ui.Button("Del-"+row.Sku.Peek()).OnClick(func() {
+						rows.Remove(row.Key())
+					})
+				})
+			})
+		})
+	}, 500, 400)
+	defer assertTesterClean(t, tt)
+
+	for range 3 {
+		if err := tt.Click("Add"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cur := rows.PeekItems()
+	if len(cur) != 4 {
+		t.Fatalf("expected 4 rows, got %d", len(cur))
+	}
+
+	// Blur & edit rows 1..3 via Signal() directly (proving Watch is live while mounted),
+	// then Remove rows 1..3 and verify both Watches and c.After timers are 100% disposed!
+	for i := 1; i < len(cur); i++ {
+		cur[i].Sku.Blur()
+		cur[i].Sku.Signal().Set("B-edited")
+	}
+	if tt.Timers() != 3 {
+		t.Fatalf("expected 3 active row debounce timers, got %d", tt.Timers())
+	}
+	removed := slices.Clone(cur[1:])
+	for _, r := range removed {
+		rows.Remove(r.Key())
+	}
+	tt.Frame()
+
+	if tt.Timers() != 0 {
+		t.Fatalf("Timer leak detected after row removal! timers=%d", tt.Timers())
+	}
+
+	// Mutating removed rows' Signals directly must NOT fire any leaked Watch or start timers.
+	for _, r := range removed {
+		prevStatus := r.Sku.PeekStatus()
+		r.Sku.Signal().Set("after-remove")
+		if r.Sku.PeekStatus() != prevStatus || tt.Timers() != 0 {
+			t.Fatalf("Watch leak detected on removed row! status=%+v timers=%d", r.Sku.PeekStatus(), tt.Timers())
+		}
+	}
+
+	// Verify array server field error mapping items[0].sku.
+	f.ApplyFieldErrors(map[string]string{"items[0].sku": "duplicate sku"})
+	if st := rows.PeekItems()[0].Sku.PeekStatus(); st.Source != form.ErrorServer || st.Msg != "duplicate sku" {
+		t.Fatalf("expected items[0].sku server error, got %+v", st)
+	}
+}
+
+func TestTesterSubmitLockAndCancelOnEdit(t *testing.T) {
+	// 1. Default FormSubmitting locks against re-entry and does NOT cancel POST on keystroke.
+	f1 := form.New()
+	name1 := form.NewField(f1, "alice").WithName("name")
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var ctxCancelled atomic.Bool
+
+	tt1 := ui.NewTester(func() {
+		form.FormField(name1, "Name", func() {
+			ui.TextInput(name1.Signal())
+		})
+	}, 300, 200)
+	defer assertTesterClean(t, tt1)
+
+	ok := f1.Submit(func(ctx context.Context) error {
+		close(started)
+		<-release
+		ctxCancelled.Store(ctx.Err() != nil)
+		return validationErr{fields: map[string]string{"name": "taken"}}
+	})
+	if !ok {
+		t.Fatal("expected Submit to start")
+	}
+	<-started
+	if f1.PeekPhase() != form.FormSubmitting {
+		t.Fatalf("expected FormSubmitting, got %v", f1.PeekPhase())
+	}
+	// Re-entry blocked and edit does NOT cancel non-idempotent POST!
+	if f1.Submit(func(context.Context) error { return nil }) {
+		t.Fatal("expected re-entrant Submit blocked")
+	}
+	name1.Set("alice2")
+	close(release)
+	deadline := time.Now().Add(300 * time.Millisecond)
+	for f1.PeekPhase() == form.FormSubmitting && time.Now().Before(deadline) {
+		tt1.Frame()
+		time.Sleep(2 * time.Millisecond)
+	}
+	tt1.Frame()
+	if ctxCancelled.Load() {
+		t.Fatal("default FormSubmitting must NOT cancel POST on keystroke")
+	}
+	if f1.PeekPhase() != form.FormSubmitFailed || name1.PeekStatus().Source != form.ErrorServer {
+		t.Fatalf("expected FormSubmitFailed + ErrorServer, phase=%v status=%+v", f1.PeekPhase(), name1.PeekStatus())
+	}
+
+	// 2. Explicit CancelOnEdit: true cancels in-flight submit when edited.
+	f2 := form.New(form.FormOptions{CancelOnEdit: true})
+	name2 := form.NewField(f2, "bob").WithName("name")
+	started2 := make(chan struct{})
+	var cancelled2 atomic.Bool
+	tt2 := ui.NewTester(func() {
+		form.FormField(name2, "Name", func() {
+			ui.TextInput(name2.Signal())
+		})
+	}, 300, 200)
+	defer assertTesterClean(t, tt2)
+
+	f2.Submit(func(ctx context.Context) error {
+		close(started2)
+		<-ctx.Done()
+		cancelled2.Store(true)
+		return ctx.Err()
+	})
+	<-started2
+	name2.Set("bob2")
+	deadline = time.Now().Add(300 * time.Millisecond)
+	for !cancelled2.Load() && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if !cancelled2.Load() || f2.PeekPhase() != form.FormIdle {
+		t.Fatalf("expected CancelOnEdit to cancel ctx and return FormIdle, cancelled=%v phase=%v", cancelled2.Load(), f2.PeekPhase())
+	}
+}
+
+func BenchmarkFormFieldSetAndValidate(b *testing.B) {
+	f := form.New(form.FormOptions{
+		InitialMode:    form.ValidateOnChange,
+		RevalidateMode: form.ValidateOnChange,
+	})
+	email := form.NewField(f, "a@b.com",
+		form.WithValidate(func(s string) string {
+			if len(s) < 3 {
+				return "short"
+			}
+			return ""
+		}),
+	).WithName("email")
+	b.ReportAllocs()
+	b.ResetTimer()
+	i := 0
+	for b.Loop() {
+		i++
+		if i&1 == 0 {
+			email.Set("alice@example.com")
+		} else {
+			email.Set("bob@example.com")
+		}
+	}
+}
+
+func BenchmarkFormDirty50Fields(b *testing.B) {
+	f := form.New()
+	fields := make([]*form.Field[string], 50)
+	for i := range fields {
+		fields[i] = form.NewField(f, "init").WithName(fmt.Sprintf("f%d", i))
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if f.PeekDirty() {
+			b.Fatal("expected clean")
+		}
+	}
+}
+
+func BenchmarkFormSubmitSync(b *testing.B) {
+	f := form.New()
+	for i := range 10 {
+		form.NewField(f, "value", form.WithValidate(func(s string) string {
+			if s == "" {
+				return "required"
+			}
+			return ""
+		})).WithName(fmt.Sprintf("f%d", i))
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if !f.Submit(func(context.Context) error { return nil }) {
+			b.Fatal("expected submit success")
+		}
+	}
+}
