@@ -1019,6 +1019,74 @@ func TestRound3FormRegressions(t *testing.T) {
 	})
 }
 
+func TestRound4FormRegressions(t *testing.T) {
+	t.Run("RevalidationPanicReleasesSubmitLockAndAllowsRetry", func(t *testing.T) {
+		type itemRow struct {
+			form.RowScope
+			value *form.Field[int]
+		}
+		fm := form.New()
+		rows := form.NewArrayField(fm, []int{}, func(int) *itemRow { return &itemRow{} })
+		gate := make(chan struct{})
+		other := form.NewField(fm, "initial", form.WithAsyncValidate(func(context.Context, string) (string, error) {
+			<-gate
+			return "", nil
+		}, 0))
+		tt := ui.NewTester(func() {
+			form.BindField(other)
+			ui.Text("virtual-rows")
+		}, 300, 200)
+		defer assertTesterClean(t, tt)
+
+		var shouldPanic atomic.Bool
+		shouldPanic.Store(true)
+		fm.Submit(nil)
+		r := &itemRow{}
+		r.value = form.NewField(&r.RowScope, 1, form.WithAsyncValidate(func(context.Context, int) (string, error) {
+			if shouldPanic.Load() {
+				panic("validator failed")
+			}
+			return "", nil
+		}, 0))
+		rows.Append(r)
+		close(gate)
+
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			deadline := time.Now().Add(time.Second)
+			for fm.IsSubmitting() && time.Now().Before(deadline) {
+				tt.Frame()
+				time.Sleep(time.Millisecond)
+			}
+		}()
+
+		if caught != "validator failed" {
+			t.Fatalf("expected original panic propagated, got %v", caught)
+		}
+		if st := r.value.PeekStatus(); st.Phase != form.FieldInvalid || st.Source != form.ErrorTransport {
+			t.Fatalf("expected Invalid/Transport error preserved on field, got %+v", st)
+		}
+		if fm.IsSubmitting() || fm.PeekPhase() != form.FormIdle {
+			t.Fatalf("expected FormIdle unlocked after revalidation panic, got phase=%v", fm.PeekPhase())
+		}
+
+		// Retry Submit after fixing validator condition must succeed cleanly.
+		shouldPanic.Store(false)
+		if !fm.Submit(nil) {
+			t.Fatal("expected retry Submit to be accepted after panic recovery")
+		}
+		deadline := time.Now().Add(time.Second)
+		for fm.PeekPhase() == form.FormValidating && time.Now().Before(deadline) {
+			tt.Frame()
+			time.Sleep(time.Millisecond)
+		}
+		if fm.PeekPhase() != form.FormSubmitted {
+			t.Fatalf("expected retry Submit to reach FormSubmitted, got %v", fm.PeekPhase())
+		}
+	})
+}
+
 func BenchmarkFormFieldSetAndValidate(b *testing.B) {
 	f := form.New(form.FormOptions{
 		InitialMode:    form.ValidateOnChange,

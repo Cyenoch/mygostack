@@ -307,9 +307,15 @@ func (f *Form) onFieldSettled() {
 	if anyIdle && !anyInvalid {
 		// Revalidate newly appended or unblurred idle leaves; suppress re-entrant settle
 		// so a synchronous unbound async validator cannot consume pendingFn prematurely.
+		completed := false
 		func() {
 			f.settlingIdle = true
-			defer func() { f.settlingIdle = false }()
+			defer func() {
+				f.settlingIdle = false
+				if !completed && f.validateGen == myValGen && f.phase.Peek() == FormValidating {
+					f.CancelSubmit()
+				}
+			}()
 			f.visitActiveLeaves(func(leaf fieldNode) bool {
 				if f.phase.Peek() != FormValidating || f.validateGen != myValGen {
 					return false
@@ -319,6 +325,7 @@ func (f *Form) onFieldSettled() {
 				}
 				return true
 			})
+			completed = true
 		}()
 		if f.phase.Peek() != FormValidating || f.validateGen != myValGen {
 			return
