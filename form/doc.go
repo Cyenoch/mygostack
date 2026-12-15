@@ -5,7 +5,7 @@
 //   - *Form, *Field[T], Scope, and ArrayField[R] never call ui.Current() or mount
 //     ui.Watch during construction or event callbacks (OnClick), making them safe
 //     in headless Go unit tests and free of Watch leaks on dynamic add/remove.
-//   - View-side binding helpers (BindField / Field) attach ui.Watch and lazily
+//   - View-side binding helpers (BindField / FormField) attach ui.Watch and lazily
 //     capture ui.Current() inside the component or ui.For row reactive.Owner,
 //     automatically cleaning up timers, async contexts, and watches on unmount.
 //   - Field lifecycle and error state are packed into a single comparable signal

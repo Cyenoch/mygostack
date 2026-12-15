@@ -42,6 +42,7 @@ const (
 	ErrorAsync
 	ErrorServer
 	ErrorTransport
+	ErrorCross
 )
 
 func (s ErrorSource) String() string {
@@ -52,6 +53,8 @@ func (s ErrorSource) String() string {
 		return "Sync"
 	case ErrorAsync:
 		return "Async"
+	case ErrorCross:
+		return "Cross"
 	case ErrorServer:
 		return "Server"
 	case ErrorTransport:
@@ -117,7 +120,7 @@ type FieldErrors interface {
 }
 
 // TimerClock abstracts debounce timers for headless unit tests without a UI window.
-// When bound to a view via BindField/Field, fields automatically use ui.Context.After.
+// When bound to a view via BindField/FormField, fields automatically use ui.Context.After.
 type TimerClock interface {
 	AfterFunc(d time.Duration, fn func()) (stop func() bool)
 }
@@ -128,62 +131,47 @@ type FieldInfo struct {
 	Status FieldStatus
 }
 
-// FieldHandle is a non-generic handle implemented by *Field[T] for typed WithListenTo wiring.
-type FieldHandle interface {
-	fieldNodeRef() fieldNode
-}
+// FieldHandle identifies a typed field for WithListenTo and ErrorSink.Set.
+type FieldHandle interface{ fieldNodeRef() leaf }
 
-// FieldBinding is the non-generic contract used by view binding helpers (BindField / Field).
-type FieldBinding interface {
-	fieldNodeRef() fieldNode
-	Blur()
-	Error() string
-}
+// FieldBinding is the owner-scoped binding shared by BindField and FormField.
+type FieldBinding interface{ bindViewInOwner(*binding) }
 
-// Registrar receives fields, scopes, and arrays (*Form, *Scope, *RowScope).
+// Registrar receives fields and arrays.
 type Registrar interface {
 	rootForm() *Form
 	namePrefix() string
 	isScopeActive() bool
 	isScopeActiveReactive() bool
-	registerNode(n fieldNode)
+	registerNode(fieldNode)
 }
 
 type fieldNode interface {
-	fullName() string
 	isActive() bool
 	isActiveReactive() bool
-	visitActiveLeaves(fn func(fieldNode) bool) bool
-	collectArrayNameMap(dst map[string]fieldNode) map[string]fieldNode
-	setRootForm(fm *Form)
+	visitLeaves(func(leaf) bool) bool
+	setRootForm(*Form)
 	refreshPrefix()
-	isDisposed() bool
 	peekDirty() bool
 	dirtyReactive() bool
-	statusValue() FieldStatus
-	validateSyncAndFlush(immediate bool) FieldPhase
-	applyServerError(msg string)
-	clearIfValidOrReset()
 	resetToBaseline()
 	rebaseBaseline()
 	captureSnapshot() any
-	rebaseToSnapshot(snap any)
-	disposePending()
+	rebaseToSnapshot(any)
+}
+
+type leaf interface {
+	FullName() string
+	isActive() bool
+	PeekStatus() FieldStatus
+	syncSignalEdit() bool
+	validateInternal(validationTrigger, *binding)
+	applyError(ErrorSource, string)
+	stopPending()
+	invalidate()
 	focusIfBound() bool
-	addDependent(fn func()) (unbind func())
-	attachView(win viewHost, ctrl elementRef) uint64
-	detachView(token uint64)
-}
-
-type viewHost interface {
-	After(d time.Duration, fn func()) (cancel func())
-	Post(fn func())
-}
-
-type elementRef interface {
-	Valid() bool
-	Focus()
-	ScrollIntoView()
+	boundWindow() *binding
+	dependencies() *links
 }
 
 type asyncValidator[T any] func(ctx context.Context, val T) (string, error)

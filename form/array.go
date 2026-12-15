@@ -10,7 +10,7 @@ import (
 
 var nextRowKey atomic.Uint64
 
-// ArrayRow is satisfied by any row struct embedding RowScope.
+// ArrayRow is typically a pointer to a struct embedding RowScope.
 type ArrayRow interface {
 	comparable
 	rowMeta() *RowScope
@@ -20,7 +20,7 @@ type ArrayRow interface {
 // and automatic cleanup when removed from an ArrayField.
 type RowScope struct {
 	key    uint64
-	form   *Form
+	parent Registrar
 	prefix string
 	nodes  []fieldNode
 }
@@ -28,28 +28,28 @@ type RowScope struct {
 // Key returns the stable monotonic identifier for this row (for ui.For / ReorderableList).
 func (r *RowScope) Key() uint64 { return r.key }
 
-func (r *RowScope) rowMeta() *RowScope          { return r }
-func (r *RowScope) rootForm() *Form             { return r.form }
-func (r *RowScope) namePrefix() string          { return r.prefix }
-func (r *RowScope) isScopeActive() bool         { return true }
-func (r *RowScope) isScopeActiveReactive() bool { return true }
+func (r *RowScope) rowMeta() *RowScope { return r }
+func (r *RowScope) rootForm() *Form {
+	if r.parent == nil {
+		return nil
+	}
+	return r.parent.rootForm()
+}
+func (r *RowScope) namePrefix() string  { return r.prefix }
+func (r *RowScope) isScopeActive() bool { return r.parent != nil && r.parent.isScopeActive() }
+func (r *RowScope) isScopeActiveReactive() bool {
+	return r.parent != nil && r.parent.isScopeActiveReactive()
+}
 
 func (r *RowScope) registerNode(n fieldNode) {
 	r.nodes = append(r.nodes, n)
 }
 
 func (r *RowScope) dispose() {
+	r.parent = nil
 	for _, n := range r.nodes {
-		n.disposePending()
+		n.setRootForm(nil)
 	}
-}
-
-// ArrayOption configures an ArrayField.
-type ArrayOption[R ArrayRow] func(*ArrayField[R])
-
-// WithArrayName assigns a field prefix name (e.g. "addresses" -> "addresses[0].city").
-func WithArrayName[R ArrayRow](name string) ArrayOption[R] {
-	return func(af *ArrayField[R]) { af.name = name }
 }
 
 // ArrayField manages a dynamic slice of row pointers with stable keys, structural+content
@@ -68,25 +68,17 @@ func NewArrayField[Item any, R ArrayRow](
 	reg Registrar,
 	initItems []Item,
 	buildRow func(Item) R,
-	opts ...ArrayOption[R],
 ) *ArrayField[R] {
-	af := &ArrayField[R]{
-		reg:         reg,
-		form:        reg.rootForm(),
-		items:       ui.NewSignalFunc([]R(nil), slices.Equal),
-		initRowsSig: ui.NewSignalFunc([]R(nil), slices.Equal),
-	}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(af)
-		}
-	}
+	af := &ArrayField[R]{reg: reg, form: reg.rootForm()}
 	rows := make([]R, len(initItems))
 	for i, item := range initItems {
 		rows[i] = af.initRow(buildRow(item), i)
 	}
-	af.initRowsSig.Set(slices.Clone(rows))
-	af.items.Set(rows)
+	af.initRowsSig = ui.NewSignalFunc(slices.Clone(rows), slices.Equal)
+	af.items = ui.NewSignalFunc(rows, slices.Equal)
+	if af.form != nil {
+		af.form.dynamicPaths = true
+	}
 	reg.registerNode(af)
 	return af
 }
@@ -96,7 +88,7 @@ func (af *ArrayField[R]) initRow(row R, idx int) R {
 	if meta.key == 0 {
 		meta.key = nextRowKey.Add(1)
 	}
-	meta.form = af.form
+	meta.parent = af.reg
 	meta.prefix = fmt.Sprintf("%s[%d]", af.fullName(), idx)
 	for _, n := range meta.nodes {
 		n.setRootForm(af.form)
@@ -106,18 +98,12 @@ func (af *ArrayField[R]) initRow(row R, idx int) R {
 }
 
 func (af *ArrayField[R]) setRootForm(fm *Form) {
+	if af.form == fm {
+		return
+	}
 	af.form = fm
 	for _, r := range af.items.Peek() {
-		meta := r.rowMeta()
-		meta.form = fm
-		for _, n := range meta.nodes {
-			n.setRootForm(fm)
-		}
-	}
-	for _, r := range af.initRowsSig.Peek() {
-		meta := r.rowMeta()
-		meta.form = fm
-		for _, n := range meta.nodes {
+		for _, n := range r.rowMeta().nodes {
 			n.setRootForm(fm)
 		}
 	}
@@ -125,24 +111,6 @@ func (af *ArrayField[R]) setRootForm(fm *Form) {
 
 func (af *ArrayField[R]) refreshPrefix() {
 	af.reprefixRows(af.items.Peek())
-}
-
-func (af *ArrayField[R]) isDisposed() bool { return false }
-
-func (af *ArrayField[R]) collectArrayNameMap(dst map[string]fieldNode) map[string]fieldNode {
-	if !af.isActive() {
-		return dst
-	}
-	if dst == nil {
-		dst = make(map[string]fieldNode)
-	}
-	af.visitActiveLeaves(func(leaf fieldNode) bool {
-		if name := leaf.fullName(); name != "" {
-			dst[name] = leaf
-		}
-		return true
-	})
-	return dst
 }
 
 // WithName assigns a field prefix name (e.g. "addresses" -> "addresses[0].city").
@@ -166,6 +134,7 @@ func (af *ArrayField[R]) Append(row R) R {
 	af.items.Set(cur)
 	if af.form != nil {
 		af.form.onFieldEdited()
+		af.form.onFieldSettled()
 	}
 	return r
 }
@@ -181,8 +150,8 @@ func (af *ArrayField[R]) Remove(key uint64) {
 	removed := cur[idx]
 	next := slices.Delete(slices.Clone(cur), idx, idx+1)
 	af.reprefixRows(next)
-	af.items.Set(next)
 	removed.rowMeta().dispose()
+	af.items.Set(next)
 	if af.form != nil {
 		af.form.onFieldEdited()
 		af.form.onFieldSettled()
@@ -229,26 +198,16 @@ func (af *ArrayField[R]) reprefixRows(rows []R) {
 }
 
 func (af *ArrayField[R]) fullName() string {
-	p := af.reg.namePrefix()
-	if p == "" {
-		return af.name
-	}
-	if af.name == "" {
-		return p
-	}
-	return p + "." + af.name
+	return joinName(af.reg.namePrefix(), af.name)
 }
 
 func (af *ArrayField[R]) isActive() bool         { return af.reg.isScopeActive() }
 func (af *ArrayField[R]) isActiveReactive() bool { return af.reg.isScopeActiveReactive() }
 
-func (af *ArrayField[R]) visitActiveLeaves(fn func(fieldNode) bool) bool {
-	if !af.isActive() {
-		return true
-	}
+func (af *ArrayField[R]) visitLeaves(fn func(leaf) bool) bool {
 	for _, r := range af.items.Peek() {
 		for _, n := range r.rowMeta().nodes {
-			if !n.visitActiveLeaves(fn) {
+			if !n.visitLeaves(fn) {
 				return false
 			}
 		}
@@ -294,35 +253,6 @@ func (af *ArrayField[R]) dirtyReactive() bool {
 	return dirty
 }
 
-func (af *ArrayField[R]) statusValue() FieldStatus {
-	for _, r := range af.items.Peek() {
-		for _, n := range r.rowMeta().nodes {
-			if st := n.statusValue(); st.Phase == FieldInvalid {
-				return st
-			}
-		}
-	}
-	return FieldStatus{Phase: FieldIdle}
-}
-
-func (af *ArrayField[R]) validateSyncAndFlush(immediate bool) FieldPhase {
-	worst := FieldValid
-	for _, r := range af.items.Peek() {
-		for _, n := range r.rowMeta().nodes {
-			ph := n.validateSyncAndFlush(immediate)
-			if ph == FieldInvalid {
-				worst = FieldInvalid
-			} else if (ph == FieldValidating || ph == FieldDebouncing) && worst != FieldInvalid {
-				worst = ph
-			}
-		}
-	}
-	return worst
-}
-
-func (af *ArrayField[R]) applyServerError(_ string) {}
-func (af *ArrayField[R]) clearIfValidOrReset()     {}
-
 func (af *ArrayField[R]) resetToBaseline() {
 	initRows := slices.Clone(af.initRowsSig.Peek())
 	for _, r := range af.items.Peek() {
@@ -330,13 +260,13 @@ func (af *ArrayField[R]) resetToBaseline() {
 			r.rowMeta().dispose()
 		}
 	}
-	af.reprefixRows(initRows)
-	af.items.Set(initRows)
-	for _, r := range initRows {
+	for i, r := range initRows {
+		af.initRow(r, i)
 		for _, n := range r.rowMeta().nodes {
 			n.resetToBaseline()
 		}
 	}
+	af.items.Set(initRows)
 }
 
 type arraySnapshot[R ArrayRow] struct {
@@ -376,25 +306,3 @@ func (af *ArrayField[R]) rebaseToSnapshot(raw any) {
 func (af *ArrayField[R]) rebaseBaseline() {
 	af.rebaseToSnapshot(af.captureSnapshot())
 }
-
-func (af *ArrayField[R]) disposePending() {
-	for _, r := range af.items.Peek() {
-		r.rowMeta().dispose()
-	}
-}
-
-func (af *ArrayField[R]) focusIfBound() bool {
-	for _, r := range af.items.Peek() {
-		for _, n := range r.rowMeta().nodes {
-			if n.statusValue().Phase == FieldInvalid && n.focusIfBound() {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func (af *ArrayField[R]) addDependent(_ func()) func() { return func() {} }
-
-func (af *ArrayField[R]) attachView(_ viewHost, _ elementRef) uint64 { return 0 }
-func (af *ArrayField[R]) detachView(_ uint64)                          {}

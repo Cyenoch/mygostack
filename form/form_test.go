@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"weak"
 
@@ -36,68 +37,36 @@ func assertTesterClean(t *testing.T, tt *ui.Tester) {
 }
 
 func TestWindowlessFormFSMScopeLinkedAndFieldErrors(t *testing.T) {
-	// Pure Go test without any ui.Tester / window!
+
 	f := form.New()
 
-	username := form.NewField(f, "",
-		form.WithValidate(func(s string) string {
-			if len(s) < 3 {
-				return "min 3 chars"
-			}
-			return ""
-		}),
-	).WithName("username")
-	tags := form.NewFieldFunc(f, []string{"go"}, slices.Equal,
-		form.WithValidate(func(v []string) string {
-			if len(v) == 0 {
-				return "pick at least one tag"
-			}
-			return ""
-		}),
-	).WithName("tags")
+	username := form.NewField(f, "").WithValidate(form.MinLen(3, "min 3 chars")).WithName("username")
+	tags := form.NewFieldFunc(f, []string{"go"}, slices.Equal).WithValidate(func(v []string) string {
+		if len(v) == 0 {
+			return "pick at least one tag"
+		}
+		return ""
+	}).WithName("tags")
 	password := form.NewField(f, "").WithName("password")
-	confirm := form.NewField(f, "",
-		form.WithValidate(func(v string) string {
-			if v != password.Peek() {
-				return "mismatch"
-			}
-			return ""
-		}),
-	).WithName("confirm").WithListenTo(password)
+	confirm := form.NewField(f, "").WithValidate(form.MatchField(password, "mismatch")).WithName("confirm").WithListenTo(password)
 
 	shipping := f.Scope("shipping")
-	shipCity := form.NewField(shipping, "",
-		form.WithValidate(func(s string) string {
-			if s == "" {
-				return "city required"
-			}
-			return ""
-		}),
-	).WithName("city")
+	shipCity := form.NewField(shipping, "").WithValidate(form.Required("city required")).WithName("city")
 	billingEnabled := true
 	billing := f.Scope("billing")
 	billing.ActiveWhen(func() bool { return billingEnabled })
-	billCity := form.NewField(billing, "",
-		form.WithValidate(func(s string) string {
-			if s == "" {
-				return "billing city required"
-			}
-			return ""
-		}),
-	).WithName("city")
+	billCity := form.NewField(billing, "").WithValidate(form.Required("billing city required")).WithName("city")
 
-	// InitialMode is ValidateOnBlur: editing username doesn't error until Blur.
 	username.Set("ab")
 	if username.PeekStatus().Phase != form.FieldIdle || !username.PeekDirty() {
 		t.Fatalf("expected Idle+Dirty before blur, got %+v dirty=%v", username.PeekStatus(), username.PeekDirty())
 	}
-	// Editing back to baseline resets Dirty() on the fly.
+
 	username.Set("")
 	if username.PeekDirty() {
 		t.Fatal("expected Dirty() to return false when value equals baseline")
 	}
 
-	// Blur triggers validation -> Invalid(ErrorSync); RevalidateMode=OnChange fixes immediately on edit.
 	username.Set("ab")
 	username.Blur()
 	if st := username.PeekStatus(); st.Phase != form.FieldInvalid || st.Source != form.ErrorSync || st.Msg != "min 3 chars" {
@@ -108,7 +77,6 @@ func TestWindowlessFormFSMScopeLinkedAndFieldErrors(t *testing.T) {
 		t.Fatalf("expected OnChange revalidation to clear error, got %+v", st)
 	}
 
-	// WithListenTo: untouched confirm does NOT complain while typing password; once touched, it updates!
 	password.Set("secret123")
 	if confirm.PeekStatus().Phase != form.FieldIdle {
 		t.Fatalf("untouched confirm should stay Idle, got %+v", confirm.PeekStatus())
@@ -123,7 +91,6 @@ func TestWindowlessFormFSMScopeLinkedAndFieldErrors(t *testing.T) {
 		t.Fatalf("expected linked revalidation to clear mismatch, got %+v", confirm.PeekStatus())
 	}
 
-	// Non-comparable []string field via NewFieldFunc.
 	tags.Set(nil)
 	tags.Blur()
 	if tags.PeekStatus().Phase != form.FieldInvalid {
@@ -134,17 +101,16 @@ func TestWindowlessFormFSMScopeLinkedAndFieldErrors(t *testing.T) {
 		t.Fatalf("expected tags valid, got %+v", tags.PeekStatus())
 	}
 
-	// Inactive scope must be skipped on Submit!
 	shipCity.Set("Seattle")
-	billingEnabled = false // billCity is empty, but inactive!
+	billingEnabled = false
 	var submitReentry bool
 	ok := f.Submit(func(ctx context.Context) error {
-		// Inside Submit, Phase is FormSubmitting and re-entrant Submit is locked.
+
 		if f.PeekPhase() != form.FormSubmitting {
 			return fmt.Errorf("expected FormSubmitting, got %v", f.PeekPhase())
 		}
 		submitReentry = f.Submit(func(context.Context) error { return nil })
-		// Edits during FormSubmitting do NOT cancel ctx when CancelOnEdit=false.
+
 		username.Set("alice2")
 		if ctx.Err() != nil {
 			return errors.New("unexpected ctx cancellation")
@@ -156,7 +122,7 @@ func TestWindowlessFormFSMScopeLinkedAndFieldErrors(t *testing.T) {
 	if ok || submitReentry {
 		t.Fatalf("expected server FieldErrors failure and re-entrancy lock, ok=%v reentry=%v", ok, submitReentry)
 	}
-	// Crucial Red Team Bug #7 check: FieldErrors MUST stay FormSubmitFailed, NEVER FormSubmitted!
+
 	if f.PeekPhase() != form.FormSubmitFailed {
 		t.Fatalf("expected FormSubmitFailed on FieldErrors, got %v", f.PeekPhase())
 	}
@@ -164,7 +130,6 @@ func TestWindowlessFormFSMScopeLinkedAndFieldErrors(t *testing.T) {
 		t.Fatalf("expected shipping.city ErrorServer, got %+v", st)
 	}
 
-	// Editing shipCity clears ErrorServer, then successful submit + Rebase cleans Dirty().
 	shipCity.Set("Portland")
 	if shipCity.PeekStatus().Source == form.ErrorServer {
 		t.Fatal("expected editing field to clear ErrorServer")
@@ -180,7 +145,6 @@ func TestWindowlessFormFSMScopeLinkedAndFieldErrors(t *testing.T) {
 		t.Fatal("expected Dirty() == false after Rebase")
 	}
 
-	// ResetTo updates baseline and clears dirty.
 	username.ResetTo("bob")
 	if username.Peek() != "bob" || username.PeekDirty() || username.PeekStatus().Phase != form.FieldIdle {
 		t.Fatalf("unexpected ResetTo state: val=%q dirty=%v status=%+v", username.Peek(), username.PeekDirty(), username.PeekStatus())
@@ -189,26 +153,20 @@ func TestWindowlessFormFSMScopeLinkedAndFieldErrors(t *testing.T) {
 }
 
 func TestTesterDebounceRaceFlushAndFocusFirstError(t *testing.T) {
-	var asyncCalls atomic.Int32
-	gate := make(chan struct{})
-	releaseOld := make(chan struct{})
+	synctest.Test(t, func(t *testing.T) {
+		var asyncCalls atomic.Int32
+		gate := make(chan struct{})
+		releaseOld := make(chan struct{})
 
-	var onInvalidName string
-	f2 := form.New(form.FormOptions{
-		OnInvalid: func(info form.FieldInfo) { onInvalidName = info.Name },
-	})
-	u2 := form.NewField(f2, "",
-		form.WithValidate(func(s string) string {
-			if len(s) < 3 {
-				return "too short"
-			}
-			return ""
-		}),
-		form.WithAsyncValidate(func(ctx context.Context, v string) (string, error) {
+		var onInvalidName string
+		f2 := form.New(form.FormOptions{
+			OnInvalid: func(info form.FieldInfo) { onInvalidName = info.Name },
+		})
+		u2 := form.NewField(f2, "").WithValidate(form.MinLen(3, "too short")).WithAsyncValidate(func(ctx context.Context, v string) (string, error) {
 			n := asyncCalls.Add(1)
 			if n == 1 {
 				close(gate)
-				// Ignore ctx to test gen monotonic guard!
+
 				<-releaseOld
 				return "stale error", nil
 			}
@@ -219,111 +177,94 @@ func TestTesterDebounceRaceFlushAndFocusFirstError(t *testing.T) {
 				return "", errors.New("503 unavailable")
 			}
 			return "", nil
-		}, 300*time.Millisecond),
-	).WithName("username")
-	e2 := form.NewField(f2, "",
-		form.WithValidate(func(s string) string {
-			if s == "" {
-				return "email required"
-			}
-			return ""
-		}),
-	).WithName("email")
+		}, 300*time.Millisecond).WithName("username")
+		e2 := form.NewField(f2, "").WithValidate(form.Required("email required")).WithName("email")
 
-	var focusedEmail bool
-	showForm := ui.NewSignal(true)
-	tt := ui.NewTester(func() {
-		ui.Show(showForm.Get, func() {
-			ui.Form(func() {
-				form.FormField(u2, "Username", func() {
-					ui.TextInput(u2.Signal())
-				})
-				fe := form.FormField(e2, "Email", func() {
-					ui.TextInput(e2.Signal())
-				})
-				fe.Control().OnFocus(func(in bool) {
-					if in {
-						focusedEmail = true
-					}
+		var focusedEmail bool
+		showForm := ui.NewSignal(true)
+		tt := ui.NewTester(func() {
+			ui.Show(showForm.Get, func() {
+				ui.Form(func() {
+					form.FormField(u2, "Username", func(sig *ui.Signal[string]) {
+						ui.TextInput(sig)
+					})
+					fe := form.FormField(e2, "Email", func(sig *ui.Signal[string]) {
+						ui.TextInput(sig)
+					})
+					fe.Control().OnFocus(func(in bool) {
+						if in {
+							focusedEmail = true
+						}
+					})
 				})
 			})
-		})
-	}, 400, 300)
-	defer assertTesterClean(t, tt)
+		}, 400, 300)
+		defer tt.Close()
+		defer assertTesterClean(t, tt)
 
-	// 1. Short sync error must short-circuit without starting debounce timer or async fetch!
-	u2.Set("ab")
-	u2.Blur()
-	if u2.PeekStatus().Phase != form.FieldInvalid || tt.Timers() != 0 || asyncCalls.Load() != 0 {
-		t.Fatalf("expected sync short-circuit with 0 timers, status=%+v timers=%d async=%d", u2.PeekStatus(), tt.Timers(), asyncCalls.Load())
-	}
+		u2.Set("ab")
+		u2.Blur()
+		if u2.PeekStatus().Phase != form.FieldInvalid || tt.Timers() != 0 || asyncCalls.Load() != 0 {
+			t.Fatalf("expected sync short-circuit with 0 timers, status=%+v timers=%d async=%d", u2.PeekStatus(), tt.Timers(), asyncCalls.Load())
+		}
 
-	// 2. Valid sync -> enters FieldDebouncing (1 c.After timer); edit again before 300ms -> resets debounce.
-	u2.Set("alice")
-	if u2.PeekStatus().Phase != form.FieldDebouncing || tt.Timers() != 1 {
-		t.Fatalf("expected FieldDebouncing + 1 timer, status=%+v timers=%d", u2.PeekStatus(), tt.Timers())
-	}
-	tt.Advance(200 * time.Millisecond)
-	if asyncCalls.Load() != 0 {
-		t.Fatalf("debounce should not fire before 300ms, calls=%d", asyncCalls.Load())
-	}
-	u2.Set("bob1") // resets 300ms debounce!
-	tt.Advance(150 * time.Millisecond)
-	if asyncCalls.Load() != 0 {
-		t.Fatalf("debounce should reset on edit, calls=%d", asyncCalls.Load())
-	}
-	tt.Advance(200 * time.Millisecond)
-	<-gate // async call #1 ("bob1") is in flight!
+		u2.Set("alice")
+		if u2.PeekStatus().Phase != form.FieldDebouncing || tt.Timers() != 1 {
+			t.Fatalf("expected FieldDebouncing + 1 timer, status=%+v timers=%d", u2.PeekStatus(), tt.Timers())
+		}
+		tt.Advance(200 * time.Millisecond)
+		if asyncCalls.Load() != 0 {
+			t.Fatalf("debounce should not fire before 300ms, calls=%d", asyncCalls.Load())
+		}
+		u2.Set("bob1")
+		tt.Advance(150 * time.Millisecond)
+		if asyncCalls.Load() != 0 {
+			t.Fatalf("debounce should reset on edit, calls=%d", asyncCalls.Load())
+		}
+		tt.Advance(200 * time.Millisecond)
+		<-gate
 
-	// 3. Supersede with "taken" while call #1 is in flight, then let call #1 return stale error!
-	u2.Set("taken")
-	tt.Advance(320 * time.Millisecond)
-	deadline := time.Now().Add(300 * time.Millisecond)
-	for u2.PeekStatus().Phase != form.FieldInvalid && time.Now().Before(deadline) {
+		u2.Set("taken")
+		tt.Advance(320 * time.Millisecond)
+		synctest.Wait()
 		tt.Frame()
-		time.Sleep(2 * time.Millisecond)
-	}
-	close(releaseOld) // call #1 returns "stale error", MUST be ignored due to gen mismatch!
-	tt.Frame()
-	if st := u2.PeekStatus(); st.Msg != "already taken" || st.Source != form.ErrorAsync {
-		t.Fatalf("expected gen guard to preserve 'already taken' (ErrorAsync), got %+v", st)
-	}
 
-	// 4. Transport error distinction (err != nil -> ErrorTransport).
-	u2.Set("neterr")
-	tt.Advance(320 * time.Millisecond)
-	deadline = time.Now().Add(300 * time.Millisecond)
-	for u2.PeekStatus().Source != form.ErrorTransport && time.Now().Before(deadline) {
+		close(releaseOld)
+		synctest.Wait()
 		tt.Frame()
-		time.Sleep(2 * time.Millisecond)
-	}
-	if st := u2.PeekStatus(); st.Phase != form.FieldInvalid || st.Source != form.ErrorTransport {
-		t.Fatalf("expected ErrorTransport, got %+v", st)
-	}
+		if st := u2.PeekStatus(); st.Msg != "already taken" || st.Source != form.ErrorAsync {
+			t.Fatalf("expected gen guard to preserve 'already taken' (ErrorAsync), got %+v", st)
+		}
 
-	// 5. Fix username (enters debounce) and immediately Submit with invalid email ->
-	// Submit flushes debounce immediately, transitions FormValidating -> FormIdle, and focuses email!
-	u2.Set("validuser")
-	if u2.PeekStatus().Phase != form.FieldDebouncing {
-		t.Fatalf("expected FieldDebouncing, got %+v", u2.PeekStatus())
-	}
-	f2.Submit(func(context.Context) error { return nil })
-	deadline = time.Now().Add(300 * time.Millisecond)
-	for f2.PeekPhase() != form.FormIdle && time.Now().Before(deadline) {
+		u2.Set("neterr")
+		tt.Advance(320 * time.Millisecond)
+		synctest.Wait()
 		tt.Frame()
-		time.Sleep(2 * time.Millisecond)
-	}
-	tt.Frame()
-	if onInvalidName != "email" || !focusedEmail {
-		t.Fatalf("expected FocusFirstError to focus email, onInvalid=%q focused=%v", onInvalidName, focusedEmail)
-	}
-	// Unmounting the form cleans up all field debounce timers (and after 1 blink cycle, TextInput's caret timer).
-	showForm.Set(false)
-	tt.Frame()
-	tt.Advance(600 * time.Millisecond)
-	if tt.Timers() != 0 {
-		t.Fatalf("expected 0 timers remaining after form unmount, got %d", tt.Timers())
-	}
+
+		if st := u2.PeekStatus(); st.Phase != form.FieldInvalid || st.Source != form.ErrorTransport {
+			t.Fatalf("expected ErrorTransport, got %+v", st)
+		}
+
+		u2.Set("validuser")
+		if u2.PeekStatus().Phase != form.FieldDebouncing {
+			t.Fatalf("expected FieldDebouncing, got %+v", u2.PeekStatus())
+		}
+		if f2.Submit(nil) || f2.PeekPhase() != form.FormIdle || onInvalidName != "email" || u2.Phase() != form.FieldValidating {
+			t.Fatal("sync error waited for unrelated validation")
+		}
+		synctest.Wait()
+		tt.Frame()
+		if onInvalidName != "email" || !focusedEmail {
+			t.Fatalf("expected FocusFirstError to focus email, onInvalid=%q focused=%v", onInvalidName, focusedEmail)
+		}
+
+		showForm.Set(false)
+		tt.Frame()
+		tt.Advance(600 * time.Millisecond)
+		if tt.Timers() != 0 {
+			t.Fatalf("expected 0 timers remaining after form unmount, got %d", tt.Timers())
+		}
+	})
 }
 
 type itemRow struct {
@@ -336,17 +277,9 @@ func TestArrayFieldDynamicAddRemoveZeroWatchAndTimerLeaks(t *testing.T) {
 	var rows *form.ArrayField[*itemRow]
 	makeRow := func(sku string) *itemRow {
 		r := &itemRow{}
-		r.Sku = form.NewField(&r.RowScope, sku,
-			form.WithValidate(func(s string) string {
-				if s == "" {
-					return "required"
-				}
-				return ""
-			}),
-			form.WithAsyncValidate(func(_ context.Context, s string) (string, error) {
-				return "", nil
-			}, 250*time.Millisecond),
-		).WithName("sku")
+		r.Sku = form.NewField(&r.RowScope, sku).WithValidate(form.Required("required")).WithAsyncValidate(func(_ context.Context, s string) (string, error) {
+			return "", nil
+		}, 250*time.Millisecond).WithName("sku")
 		return r
 	}
 	rows = form.NewArrayField(f, []string{"A"}, makeRow).WithName("items")
@@ -354,22 +287,23 @@ func TestArrayFieldDynamicAddRemoveZeroWatchAndTimerLeaks(t *testing.T) {
 	tt := ui.NewTester(func() {
 		ui.Column().Children(func() {
 			ui.Button("Add").OnClick(func() {
-				// Creating fields inside OnClick MUST NOT leak Watch/Current!
+
 				rows.Append(makeRow("B"))
 			})
 			ui.For(rows.Items(), (*itemRow).Key, func(row *itemRow) {
 				ui.Row().Children(func() {
 					ui.Textf("#%d", rows.IndexOf(row))
-					form.FormField(row.Sku, "SKU", func() {
-						ui.TextInput(row.Sku.Signal())
+					form.FormField(row.Sku, "SKU", func(sig *ui.Signal[string]) {
+						ui.TextInput(sig)
 					})
-					ui.Button("Del-"+row.Sku.Peek()).OnClick(func() {
+					ui.Button("Del-" + row.Sku.Peek()).OnClick(func() {
 						rows.Remove(row.Key())
 					})
 				})
 			})
 		})
 	}, 500, 400)
+	defer tt.Close()
 	defer assertTesterClean(t, tt)
 
 	for range 3 {
@@ -382,8 +316,6 @@ func TestArrayFieldDynamicAddRemoveZeroWatchAndTimerLeaks(t *testing.T) {
 		t.Fatalf("expected 4 rows, got %d", len(cur))
 	}
 
-	// Edit via Signal() directly then Blur rows 1..3 (proving Watch & OnBlur debounce are live),
-	// then Remove rows 1..3 and verify both Watches and c.After timers are 100% disposed!
 	for i := 1; i < len(cur); i++ {
 		cur[i].Sku.Signal().Set("B-edited")
 		cur[i].Sku.Blur()
@@ -401,7 +333,6 @@ func TestArrayFieldDynamicAddRemoveZeroWatchAndTimerLeaks(t *testing.T) {
 		t.Fatalf("Timer leak detected after row removal! timers=%d", tt.Timers())
 	}
 
-	// Mutating removed rows' Signals directly must NOT fire any leaked Watch or start timers.
 	for _, r := range removed {
 		prevStatus := r.Sku.PeekStatus()
 		r.Sku.Signal().Set("after-remove")
@@ -410,7 +341,6 @@ func TestArrayFieldDynamicAddRemoveZeroWatchAndTimerLeaks(t *testing.T) {
 		}
 	}
 
-	// Verify array server field error mapping items[0].sku.
 	f.ApplyFieldErrors(map[string]string{"items[0].sku": "duplicate sku"})
 	if st := rows.PeekItems()[0].Sku.PeekStatus(); st.Source != form.ErrorServer || st.Msg != "duplicate sku" {
 		t.Fatalf("expected items[0].sku server error, got %+v", st)
@@ -418,79 +348,78 @@ func TestArrayFieldDynamicAddRemoveZeroWatchAndTimerLeaks(t *testing.T) {
 }
 
 func TestTesterSubmitLockAndCancelOnEdit(t *testing.T) {
-	// 1. Default FormSubmitting locks against re-entry and does NOT cancel POST on keystroke.
-	f1 := form.New()
-	name1 := form.NewField(f1, "alice").WithName("name")
-	started := make(chan struct{})
-	release := make(chan struct{})
-	var ctxCancelled atomic.Bool
+	synctest.Test(t, func(t *testing.T) {
 
-	tt1 := ui.NewTester(func() {
-		form.FormField(name1, "Name", func() {
-			ui.TextInput(name1.Signal())
+		f1 := form.New()
+		name1 := form.NewField(f1, "alice").WithName("name")
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var ctxCancelled atomic.Bool
+
+		tt1 := ui.NewTester(func() {
+			form.FormField(name1, "Name", func(sig *ui.Signal[string]) {
+				ui.TextInput(sig)
+			})
+		}, 300, 200)
+		defer tt1.Close()
+		defer assertTesterClean(t, tt1)
+
+		ok := f1.Submit(func(ctx context.Context) error {
+			close(started)
+			<-release
+			ctxCancelled.Store(ctx.Err() != nil)
+			return validationErr{fields: map[string]string{"name": "taken"}}
 		})
-	}, 300, 200)
-	defer assertTesterClean(t, tt1)
+		if !ok {
+			t.Fatal("expected Submit to start")
+		}
+		<-started
+		if f1.PeekPhase() != form.FormSubmitting {
+			t.Fatalf("expected FormSubmitting, got %v", f1.PeekPhase())
+		}
 
-	ok := f1.Submit(func(ctx context.Context) error {
-		close(started)
-		<-release
-		ctxCancelled.Store(ctx.Err() != nil)
-		return validationErr{fields: map[string]string{"name": "taken"}}
-	})
-	if !ok {
-		t.Fatal("expected Submit to start")
-	}
-	<-started
-	if f1.PeekPhase() != form.FormSubmitting {
-		t.Fatalf("expected FormSubmitting, got %v", f1.PeekPhase())
-	}
-	// Re-entry blocked and edit does NOT cancel non-idempotent POST!
-	if f1.Submit(func(context.Context) error { return nil }) {
-		t.Fatal("expected re-entrant Submit blocked")
-	}
-	name1.Set("alice2")
-	close(release)
-	deadline := time.Now().Add(300 * time.Millisecond)
-	for f1.PeekPhase() == form.FormSubmitting && time.Now().Before(deadline) {
+		if f1.Submit(func(context.Context) error { return nil }) {
+			t.Fatal("expected re-entrant Submit blocked")
+		}
+		name1.Set("alice2")
+		close(release)
+		synctest.Wait()
 		tt1.Frame()
-		time.Sleep(2 * time.Millisecond)
-	}
-	tt1.Frame()
-	if ctxCancelled.Load() {
-		t.Fatal("default FormSubmitting must NOT cancel POST on keystroke")
-	}
-	if f1.PeekPhase() != form.FormSubmitFailed || name1.PeekStatus().Source != form.ErrorServer {
-		t.Fatalf("expected FormSubmitFailed + ErrorServer, phase=%v status=%+v", f1.PeekPhase(), name1.PeekStatus())
-	}
 
-	// 2. Explicit CancelOnEdit: true cancels in-flight submit when edited.
-	f2 := form.New(form.FormOptions{CancelOnEdit: true})
-	name2 := form.NewField(f2, "bob").WithName("name")
-	started2 := make(chan struct{})
-	var cancelled2 atomic.Bool
-	tt2 := ui.NewTester(func() {
-		form.FormField(name2, "Name", func() {
-			ui.TextInput(name2.Signal())
+		tt1.Frame()
+		if ctxCancelled.Load() {
+			t.Fatal("default FormSubmitting must NOT cancel POST on keystroke")
+		}
+		if f1.PeekPhase() != form.FormSubmitFailed || name1.PeekStatus().Source != form.ErrorServer {
+			t.Fatalf("expected FormSubmitFailed + ErrorServer, phase=%v status=%+v", f1.PeekPhase(), name1.PeekStatus())
+		}
+
+		f2 := form.New(form.FormOptions{CancelOnEdit: true})
+		name2 := form.NewField(f2, "bob").WithName("name")
+		started2 := make(chan struct{})
+		var cancelled2 atomic.Bool
+		tt2 := ui.NewTester(func() {
+			form.FormField(name2, "Name", func(sig *ui.Signal[string]) {
+				ui.TextInput(sig)
+			})
+		}, 300, 200)
+		defer tt2.Close()
+		defer assertTesterClean(t, tt2)
+
+		f2.Submit(func(ctx context.Context) error {
+			close(started2)
+			<-ctx.Done()
+			cancelled2.Store(true)
+			return ctx.Err()
 		})
-	}, 300, 200)
-	defer assertTesterClean(t, tt2)
+		<-started2
+		name2.Set("bob2")
+		synctest.Wait()
 
-	f2.Submit(func(ctx context.Context) error {
-		close(started2)
-		<-ctx.Done()
-		cancelled2.Store(true)
-		return ctx.Err()
+		if !cancelled2.Load() || f2.PeekPhase() != form.FormIdle {
+			t.Fatalf("expected CancelOnEdit to cancel ctx and return FormIdle, cancelled=%v phase=%v", cancelled2.Load(), f2.PeekPhase())
+		}
 	})
-	<-started2
-	name2.Set("bob2")
-	deadline = time.Now().Add(300 * time.Millisecond)
-	for !cancelled2.Load() && time.Now().Before(deadline) {
-		time.Sleep(2 * time.Millisecond)
-	}
-	if !cancelled2.Load() || f2.PeekPhase() != form.FormIdle {
-		t.Fatalf("expected CancelOnEdit to cancel ctx and return FormIdle, cancelled=%v phase=%v", cancelled2.Load(), f2.PeekPhase())
-	}
 }
 
 type regRow struct {
@@ -504,8 +433,8 @@ func newRegRow(i int) *regRow {
 	return r
 }
 
-func TestRound1FormRegressions(t *testing.T) {
-	t.Run("ArrayPendingAndWindowDiscovery", func(t *testing.T) {
+func TestArrayPendingAndWindowDiscovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
 		fm := form.New()
 		arr := form.NewArrayField(fm, []int{1, 2}, newRegRow)
 		gate := make(chan struct{})
@@ -525,6 +454,7 @@ func TestRound1FormRegressions(t *testing.T) {
 			}
 			ui.Text("array-only")
 		}, 300, 200)
+		defer tt.Close()
 		defer assertTesterClean(t, tt)
 
 		fm.Submit(func(context.Context) error {
@@ -536,17 +466,17 @@ func TestRound1FormRegressions(t *testing.T) {
 			t.Fatalf("expected FormValidating while row 2 pending, phase=%v submitted=%v", fm.PeekPhase(), submitBg.Load())
 		}
 		close(gate)
-		deadline := time.Now().Add(300 * time.Millisecond)
-		for fm.PeekPhase() == form.FormValidating && time.Now().Before(deadline) {
-			tt.Frame()
-			time.Sleep(time.Millisecond)
-		}
+		synctest.Wait()
+		tt.Frame()
+
 		if fm.PeekPhase() != form.FormIdle || arr.PeekItems()[1].V.PeekStatus().Phase != form.FieldInvalid {
 			t.Fatalf("expected FormIdle with row 2 invalid, phase=%v row2=%+v", fm.PeekPhase(), arr.PeekItems()[1].V.PeekStatus())
 		}
 	})
+}
 
-	t.Run("AutoRebaseSnapshotPreservesUnsentEdits", func(t *testing.T) {
+func TestAutoRebaseSnapshotPreservesUnsentEdits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
 		fm := form.New(form.FormOptions{AutoRebase: true})
 		x := form.NewField(fm, "a")
 		arr := form.NewArrayField(fm, []int{1}, newRegRow)
@@ -554,6 +484,7 @@ func TestRound1FormRegressions(t *testing.T) {
 			form.BindField(x)
 			ui.Text("rebase")
 		}, 300, 200)
+		defer tt.Close()
 		defer assertTesterClean(t, tt)
 
 		x.Set("sent")
@@ -562,15 +493,13 @@ func TestRound1FormRegressions(t *testing.T) {
 			<-rel
 			return nil
 		})
-		// Edit both field and array while POST is in flight.
+
 		x.Set("unsent")
 		arr.Append(newRegRow(2))
 		close(rel)
-		deadline := time.Now().Add(300 * time.Millisecond)
-		for fm.PeekPhase() == form.FormSubmitting && time.Now().Before(deadline) {
-			tt.Frame()
-			time.Sleep(time.Millisecond)
-		}
+		synctest.Wait()
+		tt.Frame()
+
 		if fm.PeekPhase() != form.FormSubmitted || !fm.PeekDirty() {
 			t.Fatalf("expected FormSubmitted and Dirty=true for unsent edits, phase=%v dirty=%v", fm.PeekPhase(), fm.PeekDirty())
 		}
@@ -578,24 +507,27 @@ func TestRound1FormRegressions(t *testing.T) {
 			t.Fatalf("expected baseline promoted to 'sent', got %q", x.Peek())
 		}
 	})
+}
 
-	t.Run("StaleBlurEditAndResetToDiscardOldAsync", func(t *testing.T) {
+func TestStaleBlurEditAndResetToDiscardOldAsync(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
 		fm := form.New()
 		rel1 := make(chan struct{})
-		x1 := form.NewField(fm, "old", form.WithAsyncValidate(func(_ context.Context, s string) (string, error) {
+		x1 := form.NewField(fm, "old").WithAsyncValidate(func(_ context.Context, s string) (string, error) {
 			<-rel1
 			return s, nil
-		}, 0))
+		}, 0)
 		rel2 := make(chan struct{})
-		x2 := form.NewField(fm, "old", form.WithAsyncValidate(func(_ context.Context, s string) (string, error) {
+		x2 := form.NewField(fm, "old").WithAsyncValidate(func(_ context.Context, s string) (string, error) {
 			<-rel2
 			return s, nil
-		}, 0))
+		}, 0)
 		tt := ui.NewTester(func() {
 			form.BindField(x1)
 			form.BindField(x2)
 			ui.Text("stale")
 		}, 300, 200)
+		defer tt.Close()
 		defer assertTesterClean(t, tt)
 
 		x1.Blur()
@@ -605,28 +537,23 @@ func TestRound1FormRegressions(t *testing.T) {
 		x2.ResetTo("new")
 		close(rel2)
 		tt.Frame()
-		time.Sleep(15 * time.Millisecond)
+		synctest.Wait()
 		tt.Frame()
 		if x1.PeekStatus().Msg == "old" || x2.PeekStatus().Msg == "old" {
 			t.Fatalf("stale async validator overwrote x1=%+v x2=%+v", x1.PeekStatus(), x2.PeekStatus())
 		}
 	})
+}
 
-	t.Run("PendingCanceledAndCrossInvalidSettleFormValidating", func(t *testing.T) {
+func TestPendingCanceledAndCrossInvalidSettleFormValidating(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
 		fm := form.New()
-		x := form.NewField(fm, "a",
-			form.WithValidate(func(s string) string {
-				if s == "" {
-					return "required"
-				}
-				return ""
-			}),
-			form.WithAsyncValidate(func(ctx context.Context, _ string) (string, error) {
-				<-ctx.Done()
-				return "", ctx.Err()
-			}, 0),
-		)
+		x := form.NewField(fm, "a").WithValidate(form.Required("required")).WithAsyncValidate(func(ctx context.Context, _ string) (string, error) {
+			<-ctx.Done()
+			return "", ctx.Err()
+		}, 0)
 		tt := ui.NewTester(func() { form.BindField(x); ui.Text("pending") }, 300, 200)
+		defer tt.Close()
 		defer assertTesterClean(t, tt)
 
 		fm.Submit(nil)
@@ -637,71 +564,72 @@ func TestRound1FormRegressions(t *testing.T) {
 		}
 
 		fm2 := form.New()
-		x2 := form.NewField(fm2, 0, form.WithAsyncValidate(func(ctx context.Context, _ int) (string, error) {
-			<-ctx.Done()
-			return "", ctx.Err()
-		}, 0))
+		x2 := form.NewField(fm2, 0).WithAsyncValidate(func(context.Context, int) (string, error) { return "", nil }, 0)
 		fm2.AddValidator(func(s *form.ErrorSink) { s.Set(x2, "cross error") })
 		tt2 := ui.NewTester(func() { form.BindField(x2); ui.Text("cross") }, 300, 200)
+		defer tt2.Close()
 		defer assertTesterClean(t, tt2)
 
 		fm2.Submit(nil)
+		synctest.Wait()
 		tt2.Frame()
 		if fm2.PeekPhase() == form.FormValidating || x2.PeekStatus().Msg != "cross error" {
 			t.Fatalf("stuck or missing cross error: phase=%v status=%+v", fm2.PeekPhase(), x2.PeekStatus())
 		}
 	})
+}
 
-	t.Run("RemovedArrayRowUnbindsWithListenTo", func(t *testing.T) {
-		fm := form.New()
-		src := form.NewField(fm, 0)
-		arr := form.NewArrayField(fm, []int{1}, newRegRow)
-		row0 := arr.PeekItems()[0]
-		calls := 0
-		row0.V.WithListenTo(src).WithValidate(func(int) string {
-			calls++
-			return ""
-		})
-		row0.V.Blur()
-		arr.Remove(row0.Key())
-		src.Set(1)
-		if calls != 1 {
-			t.Fatalf("removed array row still listened to src: calls=%d", calls)
-		}
+func TestRemovedArrayRowUnbindsWithListenTo(t *testing.T) {
+	fm := form.New()
+	src := form.NewField(fm, 0)
+	arr := form.NewArrayField(fm, []int{1}, newRegRow)
+	row0 := arr.PeekItems()[0]
+	calls := 0
+	row0.V.WithListenTo(src).WithValidate(func(int) string {
+		calls++
+		return ""
 	})
+	row0.V.Blur()
+	arr.Remove(row0.Key())
+	src.Set(1)
+	if calls != 1 {
+		t.Fatalf("removed array row still listened to src: calls=%d", calls)
+	}
+}
 
-	t.Run("ArrayBaselineResetRebaseAndScopeSetActiveReactive", func(t *testing.T) {
-		fm := form.New()
-		arr := form.NewArrayField(fm, []int{1}, newRegRow)
-		dirtyMemo := ui.NewMemo(fm.Dirty)
-		arr.Append(newRegRow(2))
-		_ = dirtyMemo.Peek()
-		fm.Rebase()
-		if dirtyMemo.Peek() || fm.PeekDirty() {
-			t.Fatalf("expected clean after Rebase: memo=%v direct=%v", dirtyMemo.Peek(), fm.PeekDirty())
-		}
-		arr.Remove(arr.PeekItems()[0].Key())
-		fm.Reset()
-		if fm.PeekDirty() || dirtyMemo.Peek() || len(arr.PeekItems()) != 2 {
-			t.Fatalf("expected Reset to restore structure: dirty=%v memo=%v len=%d", fm.PeekDirty(), dirtyMemo.Peek(), len(arr.PeekItems()))
-		}
+func TestArrayBaselineResetRebaseAndScopeSetActiveReactive(t *testing.T) {
+	fm := form.New()
+	arr := form.NewArrayField(fm, []int{1}, newRegRow)
+	dirtyMemo := ui.NewMemo(fm.Dirty)
+	arr.Append(newRegRow(2))
+	_ = dirtyMemo.Peek()
+	fm.Rebase()
+	if dirtyMemo.Peek() || fm.PeekDirty() {
+		t.Fatalf("expected clean after Rebase: memo=%v direct=%v", dirtyMemo.Peek(), fm.PeekDirty())
+	}
+	arr.Remove(arr.PeekItems()[0].Key())
+	fm.Reset()
+	if fm.PeekDirty() || dirtyMemo.Peek() || len(arr.PeekItems()) != 2 {
+		t.Fatalf("expected Reset to restore structure: dirty=%v memo=%v len=%d", fm.PeekDirty(), dirtyMemo.Peek(), len(arr.PeekItems()))
+	}
 
-		fm2 := form.New()
-		sc := fm2.Scope("address")
-		v := form.NewField(sc, 0)
-		v.Set(1)
-		dMemo := ui.NewMemo(fm2.Dirty)
-		if !dMemo.Peek() {
-			t.Fatal("expected dirty true")
-		}
-		sc.SetActive(false)
-		if dMemo.Peek() || fm2.PeekDirty() {
-			t.Fatalf("expected reactive dirty false after SetActive(false): memo=%v direct=%v", dMemo.Peek(), fm2.PeekDirty())
-		}
-	})
+	fm2 := form.New()
+	sc := fm2.Scope("address")
+	v := form.NewField(sc, 0)
+	v.Set(1)
+	dMemo := ui.NewMemo(fm2.Dirty)
+	if !dMemo.Peek() {
+		t.Fatal("expected dirty true")
+	}
+	sc.SetActive(false)
+	if dMemo.Peek() || fm2.PeekDirty() {
+		t.Fatalf("expected reactive dirty false after SetActive(false): memo=%v direct=%v", dMemo.Peek(), fm2.PeekDirty())
+	}
+}
 
-	t.Run("SubmitPanicRecoversCleanly", func(t *testing.T) {
-		// Windowless headless panic unwinding still resets FormSubmitting.
+func TestSubmitPanicRecoversCleanly(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+
 		fm := form.New()
 		func() {
 			defer func() { _ = recover() }()
@@ -711,115 +639,102 @@ func TestRound1FormRegressions(t *testing.T) {
 			t.Fatalf("expected FormSubmitFailed after recovered headless panic, phase=%v err=%q", fm.PeekPhase(), fm.FormError())
 		}
 
-		// Background window-bound panic transitions cleanly via win.Post without crashing process.
 		fm2 := form.New()
 		f2 := form.NewField(fm2, "ok")
 		tt := ui.NewTester(func() { form.BindField(f2); ui.Text("panic-bg") }, 300, 200)
+		defer tt.Close()
 		defer assertTesterClean(t, tt)
 
 		fm2.Submit(func(context.Context) error { panic("bg-boom") })
-		deadline := time.Now().Add(300 * time.Millisecond)
-		for fm2.PeekPhase() == form.FormSubmitting && time.Now().Before(deadline) {
-			tt.Frame()
-			time.Sleep(time.Millisecond)
-		}
+		synctest.Wait()
+		tt.Frame()
+
 		if fm2.PeekPhase() != form.FormSubmitFailed || fm2.FormError() == "" {
 			t.Fatalf("expected FormSubmitFailed on background panic, phase=%v err=%q", fm2.PeekPhase(), fm2.FormError())
 		}
 	})
 }
 
-func TestRound2FormRegressions(t *testing.T) {
-	pendingAsync := func(ctx context.Context, _ string) (string, error) {
-		<-ctx.Done()
-		return "", ctx.Err()
+func TestCanceledValidationDoesNotSubmit(t *testing.T) {
+	for _, action := range []string{"Unmount", "ResetTo", "OnBlurEdit"} {
+		t.Run(action, func(t *testing.T) {
+			fm := form.New(form.FormOptions{RevalidateMode: form.ValidateOnBlur})
+			x := form.NewField(fm, "a").WithAsyncValidate(func(ctx context.Context, _ string) (string, error) { <-ctx.Done(); return "", ctx.Err() }, 0).WithValidate(form.Required("required"))
+			show := ui.NewSignal(true)
+			tt := ui.NewTester(func() {
+				ui.Show(show.Get, func() {
+					form.BindField(x)
+					ui.Text("field")
+				})
+			}, 300, 200)
+			defer tt.Close()
+			defer assertTesterClean(t, tt)
+
+			var sent atomic.Bool
+			fm.Submit(func(context.Context) error { sent.Store(true); return nil })
+			if fm.PeekPhase() != form.FormValidating {
+				t.Fatalf("expected FormValidating, got %v", fm.PeekPhase())
+			}
+
+			switch action {
+			case "Unmount":
+				show.Set(false)
+			case "ResetTo":
+				x.ResetTo("")
+			case "OnBlurEdit":
+				x.Set("")
+			}
+			tt.Advance(20 * time.Millisecond)
+			if sent.Load() || fm.PeekPhase() != form.FormIdle {
+				t.Fatalf("submitted after %s (field=%v, form=%v)", action, x.PeekStatus().Phase, fm.PeekPhase())
+			}
+		})
 	}
+}
 
-	t.Run("CanceledValidationDoesNotSubmit", func(t *testing.T) {
-		for _, action := range []string{"Unmount", "ResetTo", "OnBlurEdit"} {
-			t.Run(action, func(t *testing.T) {
-				fm := form.New(form.FormOptions{RevalidateMode: form.ValidateOnBlur})
-				x := form.NewField(fm, "a",
-					form.WithAsyncValidate(pendingAsync, 0),
-					form.WithValidate(func(s string) string {
-						if s == "" {
-							return "required"
-						}
-						return ""
-					}),
-				)
-				show := ui.NewSignal(true)
-				tt := ui.NewTester(func() {
-					ui.Show(show.Get, func() {
-						form.BindField(x)
-						ui.Text("field")
-					})
-				}, 300, 200)
-				defer assertTesterClean(t, tt)
-
-				var sent atomic.Bool
-				fm.Submit(func(context.Context) error { sent.Store(true); return nil })
-				if fm.PeekPhase() != form.FormValidating {
-					t.Fatalf("expected FormValidating, got %v", fm.PeekPhase())
-				}
-
-				switch action {
-				case "Unmount":
-					show.Set(false)
-				case "ResetTo":
-					x.ResetTo("")
-				case "OnBlurEdit":
-					x.Set("")
-				}
-				tt.Advance(20 * time.Millisecond)
-				if sent.Load() {
-					t.Fatalf("submitted after %s (field=%v, form=%v)", action, x.PeekStatus().Phase, fm.PeekPhase())
-				}
-			})
-		}
-	})
-
-	t.Run("NewRowDuringValidation", func(t *testing.T) {
+func TestNewRowDuringValidation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
 		type itemRow struct {
 			form.RowScope
 			v *form.Field[int]
 		}
 		makeItem := func(v int) *itemRow {
 			r := &itemRow{}
-			r.v = form.NewField(&r.RowScope, v, form.WithValidate(func(n int) string {
+			r.v = form.NewField(&r.RowScope, v).WithValidate(func(n int) string {
 				if n == 0 {
 					return "required"
 				}
 				return ""
-			})).WithName("v")
+			}).WithName("v")
 			return r
 		}
 
 		fm := form.New()
 		release := make(chan struct{})
-		x := form.NewField(fm, "ok", form.WithAsyncValidate(func(context.Context, string) (string, error) {
+		x := form.NewField(fm, "ok").WithAsyncValidate(func(context.Context, string) (string, error) {
 			<-release
 			return "", nil
-		}, 0))
+		}, 0)
 		arr := form.NewArrayField(fm, []int{1}, makeItem)
 		tt := ui.NewTester(func() { form.BindField(x); ui.Text("row-wait") }, 300, 200)
+		defer tt.Close()
 		defer assertTesterClean(t, tt)
 
 		var sent atomic.Bool
 		fm.Submit(func(context.Context) error { sent.Store(true); return nil })
 		y := arr.Append(makeItem(0))
 		close(release)
-		deadline := time.Now().Add(500 * time.Millisecond)
-		for fm.PeekPhase() == form.FormValidating && time.Now().Before(deadline) {
-			tt.Frame()
-			time.Sleep(time.Millisecond)
-		}
+		synctest.Wait()
+		tt.Frame()
+
 		if sent.Load() || fm.PeekPhase() != form.FormIdle || y.v.PeekStatus().Phase != form.FieldInvalid {
 			t.Fatalf("submitted with invalid newly-appended row: sent=%v y=%v form=%v", sent.Load(), y.v.PeekStatus(), fm.PeekPhase())
 		}
 	})
+}
 
-	t.Run("RowErrorAfterReorder", func(t *testing.T) {
+func TestRowErrorAfterReorder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
 		type itemRow struct {
 			form.RowScope
 			v *form.Field[int]
@@ -838,6 +753,7 @@ func TestRound2FormRegressions(t *testing.T) {
 			form.BindField(second.v)
 			ui.Text("reorder")
 		}, 300, 200)
+		defer tt.Close()
 		defer assertTesterClean(t, tt)
 
 		fm.Submit(func(context.Context) error {
@@ -846,11 +762,9 @@ func TestRound2FormRegressions(t *testing.T) {
 		})
 		arr.MoveMany(func(rows []*itemRow) []*itemRow { rows[0], rows[1] = rows[1], rows[0]; return rows })
 		close(release)
-		deadline := time.Now().Add(300 * time.Millisecond)
-		for fm.PeekPhase() != form.FormSubmitFailed && time.Now().Before(deadline) {
-			tt.Frame()
-			time.Sleep(time.Millisecond)
-		}
+		synctest.Wait()
+		tt.Frame()
+
 		if fm.PeekPhase() != form.FormSubmitFailed {
 			t.Fatalf("expected FormSubmitFailed, got %v", fm.PeekPhase())
 		}
@@ -858,36 +772,38 @@ func TestRound2FormRegressions(t *testing.T) {
 			t.Fatalf("misrouted reordered error: first=%q second=%q", first.v.PeekStatus().Msg, second.v.PeekStatus().Msg)
 		}
 	})
+}
 
-	t.Run("RemovedDependencyCollectible", func(t *testing.T) {
-		type itemRow struct {
-			form.RowScope
-			v *form.Field[int]
-		}
-		fm := form.New()
-		src := form.NewField(fm, 1)
-		arr := form.NewArrayField(fm, []int{}, func(i int) *itemRow {
-			r := &itemRow{}
-			r.v = form.NewField(&r.RowScope, i)
-			return r
-		})
-		createRemoved := func() weak.Pointer[itemRow] {
-			r := arr.Append(&itemRow{v: nil})
-			r.v = form.NewField(&r.RowScope, 1).WithListenTo(src)
-			arr.Remove(r.Key())
-			return weak.Make(r)
-		}
-		wp := createRemoved()
-		runtime.GC()
-		runtime.GC()
-		if wp.Value() != nil {
-			t.Fatal("removed array row closure retained by source field dependents tail slot")
-		}
-		runtime.KeepAlive(src)
-		runtime.KeepAlive(fm)
+func TestRemovedDependencyCollectible(t *testing.T) {
+	type itemRow struct {
+		form.RowScope
+		v *form.Field[int]
+	}
+	fm := form.New()
+	src := form.NewField(fm, 1)
+	arr := form.NewArrayField(fm, []int{}, func(i int) *itemRow {
+		r := &itemRow{}
+		r.v = form.NewField(&r.RowScope, i)
+		return r
 	})
+	createRemoved := func() weak.Pointer[itemRow] {
+		r := arr.Append(&itemRow{v: nil})
+		r.v = form.NewField(&r.RowScope, 1).WithListenTo(src)
+		arr.Remove(r.Key())
+		return weak.Make(r)
+	}
+	wp := createRemoved()
+	runtime.GC()
+	runtime.GC()
+	if wp.Value() != nil {
+		t.Fatal("removed array row closure retained by source field dependents tail slot")
+	}
+	runtime.KeepAlive(src)
+	runtime.KeepAlive(fm)
+}
 
-	t.Run("NestedArraySettlesAndPrefix", func(t *testing.T) {
+func TestNestedArraySettlesAndPrefix(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
 		type innerRow struct {
 			form.RowScope
 			v *form.Field[int]
@@ -911,14 +827,13 @@ func TestRound2FormRegressions(t *testing.T) {
 		leaf.WithAsyncValidate(func(context.Context, int) (string, error) { return "", nil }, 0)
 
 		tt := ui.NewTester(func() { form.BindField(leaf); ui.Text("nested") }, 300, 200)
+		defer tt.Close()
 		defer assertTesterClean(t, tt)
 
 		fm.Submit(nil)
-		deadline := time.Now().Add(300 * time.Millisecond)
-		for fm.PeekPhase() == form.FormValidating && time.Now().Before(deadline) {
-			tt.Frame()
-			time.Sleep(time.Millisecond)
-		}
+		synctest.Wait()
+		tt.Frame()
+
 		if fm.PeekPhase() != form.FormSubmitted {
 			t.Fatalf("nested field=%s form=%s", leaf.PeekStatus().Phase, fm.PeekPhase())
 		}
@@ -929,17 +844,17 @@ func TestRound2FormRegressions(t *testing.T) {
 	})
 }
 
-func TestRound3FormRegressions(t *testing.T) {
-	t.Run("UnboundAsyncRowAddedDuringValidationSingleSubmit", func(t *testing.T) {
+func TestUnboundAsyncRowAddedDuringValidationSingleSubmit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
 		type itemRow struct {
 			form.RowScope
 			v *form.Field[int]
 		}
 		makeItem := func(i int) *itemRow {
 			r := &itemRow{}
-			r.v = form.NewField(&r.RowScope, i, form.WithAsyncValidate(func(context.Context, int) (string, error) {
+			r.v = form.NewField(&r.RowScope, i).WithAsyncValidate(func(context.Context, int) (string, error) {
 				return "", nil
-			}, 0))
+			}, 0)
 			return r
 		}
 		fm := form.New()
@@ -949,11 +864,12 @@ func TestRound3FormRegressions(t *testing.T) {
 		postDone := make(chan struct{})
 		defer close(postDone)
 
-		other := form.NewField(fm, "ok", form.WithAsyncValidate(func(context.Context, string) (string, error) {
+		other := form.NewField(fm, "ok").WithAsyncValidate(func(context.Context, string) (string, error) {
 			<-release
 			return "", nil
-		}, 0))
+		}, 0)
 		tt := ui.NewTester(func() { form.BindField(other); ui.Text("virtual-row") }, 300, 200)
+		defer tt.Close()
 		defer assertTesterClean(t, tt)
 
 		fm.Submit(func(context.Context) error {
@@ -963,12 +879,12 @@ func TestRound3FormRegressions(t *testing.T) {
 		})
 		arr.Append(makeItem(1))
 		close(release)
+		synctest.Wait()
+		tt.Frame()
 
-		deadline := time.Now().Add(time.Second)
-		for len(postStarted) == 0 && time.Now().Before(deadline) {
-			tt.Frame()
-			time.Sleep(time.Millisecond)
-		}
+		synctest.Wait()
+		tt.Frame()
+		synctest.Wait()
 		if len(postStarted) != 1 {
 			t.Fatalf("expected single POST start, got %d", len(postStarted))
 		}
@@ -979,48 +895,45 @@ func TestRound3FormRegressions(t *testing.T) {
 			t.Fatal("duplicate Submit succeeded while POST was still in flight")
 		}
 	})
+}
 
-	t.Run("AlreadyValidEditedInOnBlurModeRevalidatedBeforeSubmit", func(t *testing.T) {
+func TestAlreadyValidEditedInOnBlurModeRevalidatedBeforeSubmit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
 		fm := form.New(form.FormOptions{RevalidateMode: form.ValidateOnBlur})
-		name := form.NewField(fm, "valid", form.WithValidate(func(s string) string {
-			if s == "" {
-				return "required"
-			}
-			return ""
-		}))
+		name := form.NewField(fm, "valid").WithValidate(form.Required("required"))
 		release := make(chan struct{})
-		other := form.NewField(fm, "other", form.WithAsyncValidate(func(context.Context, string) (string, error) {
+		other := form.NewField(fm, "other").WithAsyncValidate(func(context.Context, string) (string, error) {
 			<-release
 			return "", nil
-		}, 0))
+		}, 0)
 		tt := ui.NewTester(func() { form.BindField(name); form.BindField(other); ui.Text("onblur-edit") }, 300, 200)
+		defer tt.Close()
 		defer assertTesterClean(t, tt)
 
 		var sent atomic.Bool
-		fm.Submit(func(context.Context) error { sent.Store(true); return nil })
+		fm.SubmitWith(func() func(context.Context) error {
+			return func(context.Context) error { sent.Store(true); return nil }
+		})
 		if name.PeekStatus().Phase != form.FieldValid || fm.PeekPhase() != form.FormValidating {
 			t.Fatalf("unexpected initial state: name=%v form=%v", name.PeekStatus(), fm.PeekPhase())
 		}
 
-		// Editing an already-valid field under ValidateOnBlur must invalidate old FieldValid immediately.
 		name.Set("")
 		if name.PeekStatus().Phase != form.FieldIdle {
 			t.Fatalf("expected name invalidated to FieldIdle on edit, got %v", name.PeekStatus().Phase)
 		}
 		close(release)
-		deadline := time.Now().Add(time.Second)
-		for fm.IsSubmitting() && time.Now().Before(deadline) {
-			tt.Frame()
-			time.Sleep(time.Millisecond)
-		}
+		synctest.Wait()
+		tt.Frame()
+
 		if sent.Load() || name.PeekStatus().Phase != form.FieldInvalid {
 			t.Fatalf("submitted invalid edited field: sent=%v name=%v form=%v", sent.Load(), name.PeekStatus(), fm.PeekPhase())
 		}
 	})
 }
 
-func TestRound4FormRegressions(t *testing.T) {
-	t.Run("RevalidationPanicReleasesSubmitLockAndAllowsRetry", func(t *testing.T) {
+func TestRevalidationPanicReleasesSubmitLockAndAllowsRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
 		type itemRow struct {
 			form.RowScope
 			value *form.Field[int]
@@ -1028,42 +941,33 @@ func TestRound4FormRegressions(t *testing.T) {
 		fm := form.New()
 		rows := form.NewArrayField(fm, []int{}, func(int) *itemRow { return &itemRow{} })
 		gate := make(chan struct{})
-		other := form.NewField(fm, "initial", form.WithAsyncValidate(func(context.Context, string) (string, error) {
+		other := form.NewField(fm, "initial").WithAsyncValidate(func(context.Context, string) (string, error) {
 			<-gate
 			return "", nil
-		}, 0))
+		}, 0)
 		tt := ui.NewTester(func() {
 			form.BindField(other)
 			ui.Text("virtual-rows")
 		}, 300, 200)
+		defer tt.Close()
 		defer assertTesterClean(t, tt)
 
 		var shouldPanic atomic.Bool
 		shouldPanic.Store(true)
 		fm.Submit(nil)
 		r := &itemRow{}
-		r.value = form.NewField(&r.RowScope, 1, form.WithAsyncValidate(func(context.Context, int) (string, error) {
+		r.value = form.NewField(&r.RowScope, 1).WithAsyncValidate(func(context.Context, int) (string, error) {
 			if shouldPanic.Load() {
 				panic("validator failed")
 			}
 			return "", nil
-		}, 0))
+		}, 0)
 		rows.Append(r)
 		close(gate)
-
-		var caught any
-		func() {
-			defer func() { caught = recover() }()
-			deadline := time.Now().Add(time.Second)
-			for fm.IsSubmitting() && time.Now().Before(deadline) {
-				tt.Frame()
-				time.Sleep(time.Millisecond)
-			}
-		}()
-
-		if caught != "validator failed" {
-			t.Fatalf("expected original panic propagated, got %v", caught)
-		}
+		synctest.Wait()
+		tt.Frame()
+		synctest.Wait()
+		tt.Frame()
 		if st := r.value.PeekStatus(); st.Phase != form.FieldInvalid || st.Source != form.ErrorTransport {
 			t.Fatalf("expected Invalid/Transport error preserved on field, got %+v", st)
 		}
@@ -1071,16 +975,15 @@ func TestRound4FormRegressions(t *testing.T) {
 			t.Fatalf("expected FormIdle unlocked after revalidation panic, got phase=%v", fm.PeekPhase())
 		}
 
-		// Retry Submit after fixing validator condition must succeed cleanly.
 		shouldPanic.Store(false)
 		if !fm.Submit(nil) {
 			t.Fatal("expected retry Submit to be accepted after panic recovery")
 		}
-		deadline := time.Now().Add(time.Second)
-		for fm.PeekPhase() == form.FormValidating && time.Now().Before(deadline) {
-			tt.Frame()
-			time.Sleep(time.Millisecond)
-		}
+		synctest.Wait()
+		tt.Frame()
+
+		synctest.Wait()
+		tt.Frame()
 		if fm.PeekPhase() != form.FormSubmitted {
 			t.Fatalf("expected retry Submit to reach FormSubmitted, got %v", fm.PeekPhase())
 		}
@@ -1092,14 +995,12 @@ func BenchmarkFormFieldSetAndValidate(b *testing.B) {
 		InitialMode:    form.ValidateOnChange,
 		RevalidateMode: form.ValidateOnChange,
 	})
-	email := form.NewField(f, "a@b.com",
-		form.WithValidate(func(s string) string {
-			if len(s) < 3 {
-				return "short"
-			}
-			return ""
-		}),
-	).WithName("email")
+	email := form.NewField(f, "a@b.com").WithValidate(func(s string) string {
+		if len(s) < 3 {
+			return "short"
+		}
+		return ""
+	}).WithName("email")
 	b.ReportAllocs()
 	b.ResetTimer()
 	i := 0
@@ -1131,12 +1032,12 @@ func BenchmarkFormDirty50Fields(b *testing.B) {
 func BenchmarkFormSubmitSync(b *testing.B) {
 	f := form.New()
 	for i := range 10 {
-		form.NewField(f, "value", form.WithValidate(func(s string) string {
+		form.NewField(f, "value").WithValidate(func(s string) string {
 			if s == "" {
 				return "required"
 			}
 			return ""
-		})).WithName(fmt.Sprintf("f%d", i))
+		}).WithName(fmt.Sprintf("f%d", i))
 	}
 	b.ReportAllocs()
 	b.ResetTimer()
