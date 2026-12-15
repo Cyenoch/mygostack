@@ -137,6 +137,9 @@ func testGenerated(t *testing.T, dir, name string) {
 		if prev != nil && !bytes.Equal(prev, data) {
 			t.Fatal("regeneration changed output")
 		}
+		if bytes.Contains(data, []byte(`"reflect"`)) || bytes.Contains(data, []byte(`"regexp"`)) {
+			t.Fatal("generated bindings import reflect or regexp")
+		}
 		prev = data
 	}
 	cmd := exec.Command("go", "test", "-mod=mod", "-race", "-count=1", "-v", ".")
@@ -333,6 +336,31 @@ func TestDeclarationConflicts(t *testing.T) {
 		})
 	}
 	invalid(t, "type byte string\n//mygostack:form\ntype A struct{X byte}", "4:", "unsupported")
+}
+
+func TestMixedDirectives(t *testing.T) {
+	dir := module(t)
+	write(t, dir, "models.go", `package demo
+//mygostack:form
+type Edit struct{ Title string }
+//mygostack:route / search=Filters
+type Home struct{}
+//mygostack:search
+type Filters struct{ Sort []string }
+//mygostack:fsm
+type Status string
+const Ready Status = "ok"
+//mygostack:table
+type Row struct{ Status Status }
+//mygostack:actions
+type Keys struct{ Save int `+"`action:\"save\"`"+` }
+var _ = RowFields.Status
+var _ = NewEditState
+var _ = BindKeys
+var _ StatusCases[int]
+var _ = HomeRoute`)
+	testGenerated(t, dir, "models_mygostack_gen.go")
+	invalid(t, "//mygostack:fsm\ntype State int\nconst Idle State = Missing", "4:", "Missing")
 }
 
 func invalid(t *testing.T, src, line, want string) {

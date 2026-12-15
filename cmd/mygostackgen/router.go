@@ -12,7 +12,7 @@ func (o *output) router(models []*model) error {
 	byName := make(map[string]*model)
 	children := make(map[string][]*model)
 	for _, m := range models {
-		if m.kind == "form" {
+		if m.kind != "route" && m.kind != "search" {
 			continue
 		}
 		rt = o.use("github.com/Cyenoch/mygostack/router")

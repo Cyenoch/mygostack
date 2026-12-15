@@ -2,17 +2,20 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"flag"
 	"fmt"
 	"go/ast"
 	"go/build"
 	"go/format"
+	"go/importer"
 	"go/parser"
 	"go/token"
 	"go/types"
 	"io"
 	"maps"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"slices"
@@ -38,6 +41,7 @@ func main() {
 
 type output struct {
 	strings.Builder
+	pkg         *types.Package
 	imports     map[string]string
 	names       map[string]token.Position
 	fileImports map[string]token.Position
@@ -46,17 +50,39 @@ type output struct {
 func (o *output) printf(format string, args ...any) { fmt.Fprintf(o, format, args...) }
 
 func (o *output) available(name string) string {
-	for o.names[name].Line != 0 {
+	for o.names[name].Line != 0 || o.imported(name) {
 		name += "_"
 	}
 	return name
 }
 
+func (o *output) imported(name string) bool {
+	for _, alias := range o.imports {
+		if alias == name {
+			return true
+		}
+	}
+	return false
+}
+
 func (o *output) use(importPath string) string {
+	return o.useAs(importPath, path.Base(importPath))
+}
+
+func (o *output) useAs(importPath, name string) string {
 	if o.imports[importPath] == "" {
-		o.imports[importPath] = o.available(path.Base(importPath))
+		o.imports[importPath] = o.available(name)
 	}
 	return o.imports[importPath]
+}
+
+func (o *output) typeName(t types.Type) string {
+	return types.TypeString(t, func(pkg *types.Package) string {
+		if pkg == o.pkg {
+			return ""
+		}
+		return o.useAs(pkg.Path(), pkg.Name())
+	})
 }
 
 func (o *output) declare(m *model, names ...string) error {
@@ -65,6 +91,9 @@ func (o *output) declare(m *model, names ...string) error {
 			return fmt.Errorf("%s: %s conflicts with generated code for %s at %s", pos, name, m.name, m.pos)
 		}
 		if types.Universe.Lookup(name) == nil {
+			if o.imported(name) {
+				return fmt.Errorf("%s: %s conflicts with a generated import", m.pos, name)
+			}
 			if pos, ok := o.fileImports[name]; ok {
 				return fmt.Errorf("%s: import %s conflicts with generated code for %s at %s", pos, name, m.name, m.pos)
 			}
@@ -136,24 +165,62 @@ func generate(dir, out string) error {
 	if err != nil {
 		return err
 	}
-	o := &output{imports: make(map[string]string), names: p.names, fileImports: fileImports}
+	o := &output{imports: make(map[string]string), names: maps.Clone(p.names), fileImports: fileImports}
+	bindings := actionBindings{ids: make(map[string]token.Position)}
+	tables := make(map[string]relation)
 	for _, m := range p.models {
-		if err := p.readFields(m); err != nil {
+		switch m.kind {
+		case "form", "route", "search":
+			err = p.readFields(m)
+		case "table", "fsm", "db":
+			if o.pkg == nil {
+				o.pkg, err = p.check(dir)
+			}
+		}
+		if err != nil {
 			return err
 		}
 	}
 	for _, m := range p.models {
-		if m.kind == "form" {
-			if err := o.form(m); err != nil {
-				return err
-			}
+		switch m.kind {
+		case "form":
+			err = o.form(m)
+		case "table":
+			err = o.table(p, m)
+		case "fsm":
+			err = o.fsm(p, m)
+		case "actions":
+			err = o.actions(p, m, &bindings)
+		case "db":
+			err = o.database(p, m, tables)
+		}
+		if err != nil {
+			return err
 		}
 	}
 	if err := o.router(p.models); err != nil {
 		return err
 	}
+	for _, issue := range p.undefined {
+		name := strings.TrimPrefix(issue.Msg, "undefined: ")
+		if o.names[name].Line == 0 {
+			return issue
+		}
+	}
 	var src bytes.Buffer
-	fmt.Fprintf(&src, "%s\npackage %s\n\nimport (\n", header, p.name)
+	src.WriteString(header)
+	for _, m := range p.models {
+		if m.kind == "db" {
+			if p.previousSQLC != "" && p.previousSQLC != p.sqlc {
+				return fmt.Errorf("%s: sqlc sources changed, review db scopes and remove %s before regenerating", m.pos, out)
+			}
+			if p.sqlc != "" {
+				fmt.Fprintln(&src, sqlcPrefix+p.sqlc)
+			}
+			break
+		}
+	}
+	fmt.Fprintf(&src, "\npackage %s\n\nimport (\n", p.name)
 	for _, pkg := range slices.Sorted(maps.Keys(o.imports)) {
 		if name := o.imports[pkg]; name != path.Base(pkg) {
 			fmt.Fprintf(&src, "%s ", name)
@@ -185,13 +252,62 @@ func owned(data []byte) bool {
 }
 
 type sourcePackage struct {
-	name      string
-	generated string
-	fset      *token.FileSet
-	decls     map[string]*ast.TypeSpec
-	names     map[string]token.Position
-	models    []*model
-	imports   []*ast.ImportSpec
+	name               string
+	generated          string
+	sqlc, previousSQLC string
+	fset               *token.FileSet
+	decls              map[string]*ast.TypeSpec
+	names              map[string]token.Position
+	models             []*model
+	imports            []*ast.ImportSpec
+	files              []*ast.File
+	undefined          []types.Error
+}
+
+const sqlcPrefix = "// sqlc sources SHA-256: "
+
+// Resolve declared types against module-aware export data. Bodies and variable
+// initializers can already refer to bindings that are about to be generated.
+func (p *sourcePackage) check(dir string) (*types.Package, error) {
+	lookup := func(path string) (io.ReadCloser, error) {
+		cmd := exec.Command("go", "list", "-export", "-f", "{{.Export}}", "--", path)
+		cmd.Dir = dir
+		data, err := cmd.Output()
+		if err != nil {
+			return nil, fmt.Errorf("go list %q: %w", path, err)
+		}
+		return os.Open(strings.TrimSpace(string(data)))
+	}
+	var first error
+	config := types.Config{
+		Importer:         importer.ForCompiler(p.fset, "gc", lookup),
+		IgnoreFuncBodies: true, DisableUnusedImportCheck: true,
+		Error: func(err error) {
+			if issue, ok := err.(types.Error); ok && strings.HasPrefix(issue.Msg, "undefined: ") {
+				p.undefined = append(p.undefined, issue)
+			} else if first == nil {
+				first = err
+			}
+		},
+	}
+	files := p.files
+	var methods strings.Builder
+	for _, m := range p.models {
+		if m.kind == "fsm" {
+			fmt.Fprintf(&methods, "func (%s) String() string\n", m.name)
+		}
+	}
+	if methods.Len() > 0 {
+		// Check method expressions and interface assignments on the first run.
+		// Put stubs first so duplicate methods point to the handwritten source.
+		stub, err := parser.ParseFile(p.fset, "mygostackgen.go", "package "+p.name+"\n"+methods.String(), parser.SkipObjectResolution)
+		if err != nil {
+			return nil, err
+		}
+		files = append([]*ast.File{stub}, files...)
+	}
+	pkg, _ := config.Check("command-line-arguments", p.fset, files, nil)
+	return pkg, first
 }
 
 // Imports have file scope but conflict with package-level declarations.
@@ -241,6 +357,7 @@ func scan(dir string) (*sourcePackage, error) {
 		return nil, err
 	}
 	p := &sourcePackage{fset: token.NewFileSet(), decls: make(map[string]*ast.TypeSpec), names: make(map[string]token.Position)}
+	sqlc := sha256.New()
 	for _, entry := range entries {
 		name := entry.Name()
 		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
@@ -260,6 +377,11 @@ func scan(dir string) (*sourcePackage, error) {
 				return nil, fmt.Errorf("%s:1: multiple mygostackgen outputs including %s", filename, p.generated)
 			}
 			p.generated = filename
+			_, rest, _ := bytes.Cut(data, []byte("\n"))
+			line, _, _ := bytes.Cut(rest, []byte("\n"))
+			if digest, ok := strings.CutPrefix(strings.TrimSpace(string(line)), sqlcPrefix); ok {
+				p.previousSQLC = digest
+			}
 			continue
 		}
 		match, err := build.Default.MatchFile(dir, name)
@@ -274,10 +396,16 @@ func scan(dir string) (*sourcePackage, error) {
 			return nil, err
 		}
 		generated := ast.IsGenerated(file)
+		// Include the SQL constants, sqlc annotations and generated schema types.
+		if generated && bytes.Contains(data[:p.fset.PositionFor(file.Package, false).Offset], []byte("// Code generated by sqlc.")) {
+			fmt.Fprintf(sqlc, "%s\x00%x\n", name, sha256.Sum256(data))
+			p.sqlc = fmt.Sprintf("%x", sqlc.Sum(nil))
+		}
 		if p.name != "" && p.name != file.Name.Name {
 			return nil, fmt.Errorf("%s: mixed packages %s and %s", p.fset.Position(file.Pos()), p.name, file.Name)
 		}
 		p.name = file.Name.Name
+		p.files = append(p.files, file)
 		p.imports = append(p.imports, file.Imports...)
 		for _, decl := range file.Decls {
 			if fn, ok := decl.(*ast.FuncDecl); ok {
@@ -320,16 +448,13 @@ func scan(dir string) (*sourcePackage, error) {
 						continue
 					}
 					pos := p.fset.Position(c.Pos())
-					if _, ok := s.Type.(*ast.StructType); !ok || s.Assign.IsValid() || s.TypeParams != nil || s.Name.Name == "_" {
-						return nil, fmt.Errorf("%s: expected a named non-generic struct definition", pos)
-					}
 					if annotated {
 						return nil, fmt.Errorf("%s: multiple directives on %s", pos, s.Name)
 					}
 					annotated = true
 					m := &model{pos: pos, name: s.Name.Name}
 					switch args := strings.Fields(text); {
-					case len(args) == 1 && (args[0] == "form" || args[0] == "search"):
+					case len(args) == 1 && slices.Contains([]string{"form", "search", "table", "fsm", "actions", "db"}, args[0]):
 						m.kind = args[0]
 					case (len(args) == 2 || len(args) == 3) && args[0] == "route":
 						m.kind, m.pattern = args[0], args[1]
@@ -342,6 +467,12 @@ func scan(dir string) (*sourcePackage, error) {
 						}
 					default:
 						return nil, fmt.Errorf("%s: invalid directive %s", pos, c.Text)
+					}
+					if s.Assign.IsValid() || s.TypeParams != nil || s.Name.Name == "_" {
+						return nil, fmt.Errorf("%s: expected a named non-generic type definition", pos)
+					}
+					if _, ok := s.Type.(*ast.StructType); !ok && m.kind != "fsm" {
+						return nil, fmt.Errorf("%s: expected a struct definition", pos)
 					}
 					p.models = append(p.models, m)
 				}

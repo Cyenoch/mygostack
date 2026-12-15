@@ -22,7 +22,7 @@ Headless, zero-reflection application primitives for [MyGo](https://github.com/e
 | **Headless DX** | `fsm` | `github.com/Cyenoch/mygostack/fsm` | Typed enum state machine with state-scoped `context.Context`, `After`, and `Gen` guards |
 | **Headless DX** | `selection` | `github.com/Cyenoch/mygostack/selection` | Multi-selection, range anchor, 1D/2D keys, and list sync bridging `ui.Set` |
 | **Headless DX** | `fuzzy` | `github.com/Cyenoch/mygostack/fuzzy` | Zero-alloc UTF-8 subsequence matcher with `ui.Spans` and `ui.TextRange` helpers |
-| **Optional Codegen** | `cmd/mygostackgen` | `github.com/Cyenoch/mygostack/cmd/mygostackgen` | Opt-in `//go:generate` helper for `form`, `router`, and search codecs (dev-only tool) |
+| **Optional Codegen** | `cmd/mygostackgen` | `github.com/Cyenoch/mygostack/cmd/mygostackgen` | Typed forms, routes, search codecs, tables, enums, actions and sqlc repositories |
 
 ---
 
@@ -459,11 +459,32 @@ This repository registers it as a Go `tool` in `go.mod`. External modules can re
 go get -tool github.com/Cyenoch/mygostack/cmd/mygostackgen
 ```
 
-Add `//go:generate go tool mygostackgen` to a package and annotate non-generic structs with directives:
+Add `//go:generate go tool mygostackgen` once per package. Annotate named, non-generic types and run `go generate`. The command reads active non-test files in `-dir`, reuses one output (`-out` selects its initial filename), and removes it when the last directive is gone.
 
 - `//mygostack:form`: Supports built-in `string`, `bool`, integer, float, slices of those types, and same-package type aliases. Tags: `form:"name"` (`form:"-"` skips), `validate:"required,email,url,minlen=N,maxlen=N,range=lo..hi,match=Field"`. Generates `<Name>State` (`Form` + typed `*form.Field[T]`), `New<Name>State`, `Values()`, `Rebase(v)`, `ResetTo(v)`, and `Submit(func(context.Context, <Name>) error) bool`.
 - `//mygostack:route /pattern [search=SearchType]`: Supports `:param` (`string`, `int`, `int64`), trailing `*rest` (`string`), `path:"key"` tags, and one embedded parent route struct repeating its full prefix. Generates `<Name>Path`, `<Name>Route` (plus `<Name>Layout` and index leaf when child routes exist), `Handlers`, and `BindRoutes(Handlers) (*router.Tree, error)`.
 - `//mygostack:search`: Supports `string`, `int`, `int64`, `bool`, and repeated `[]string` keys with `query:"key"` and scalar `default:"val"` tags. Generates `<Name>Codec` omitting default values during encoding.
+- `//mygostack:table` generates `<Name>Fields`, `<Name>Columns()` and `<Name>SortableIDs()` for `table.ParseSortSpecs`. IDs default to lowercase field names. Use `table:"cost,sort"`, `table:"cost,nosort"` or `table:"-"`. Ordered values, booleans (false first) and `time.Time` get typed projections. Other types require an explicit display-only `nosort` column or `-`.
+- `//mygostack:fsm` on `type AuthState uint8` or a string enum collects distinct typed constants across the package. It generates `AllAuthStates()`, `AuthState.String` for `def.Mermaid(AuthState.String, nil)`, and `MatchAuthState(s, AuthStateCases[R]{...})`. Matching panics on any missing callback or unknown value.
+- `//mygostack:actions` on `Editor` maps each field (e.g. `Save struct{}` with `action:"save" label:"Save" shortcut:"Mod+S;g i" scope:"editor"`) to an `action.ID` constant (`EditorSaveID`) and a required `EditorHandlers` callback. `BindEditor(reg, h)` returns cleanup and error. Generation checks chord syntax, duplicates and prefix conflicts across the package for both Command and Control mappings of `Mod`. Empty scope is global and overlaps every scope.
+- `//mygostack:db` wraps same-package sqlc `Queries` in a desktop package. Run `sqlc generate` first. Declare the table name and row key type once, then copy each participating method's signature into the companion struct.
+
+```go
+//mygostack:db
+type Store struct {
+    Queries    *Queries
+    Todos      int64 `db:"table=todos"`
+    GetTodo    func(context.Context, int64) (Todo, error)            `db:"read,row=todos"`
+    ListTodos  func(context.Context) ([]Todo, error)                 `db:"read,table=todos"`
+    RenameTodo func(context.Context, RenameTodoParams) (int64, error) `db:"write,row=todos,key=ID"`
+    ClearTodos func(context.Context) error                           `db:"write,table=todos"`
+    Reset      func(context.Context) error                           `db:"write,all"`
+}
+```
+
+Use `repo := NewStoreRepo(pool, New(pool), hub)` with one shared `*db.Hub` per database. Every user of a Hub must use the same Go key type for a given table, including callers in other packages. Generation enforces this within each package. Use separate packages for independent databases with conflicting key types.
+
+`repo.UseGetTodo(win, selectedID.Get, active)` and `repo.UseListTodos(win)` return typed live queries. Writes such as `repo.RenameTodo(ctx, arg)` call `WithTx` inside `sqltx.Tx` and publish only after commit. Row scope uses the single argument or its `key=Field`. Choose a whole table or `write,all` when the effects are wider. Reads support one dependency and at most one comparable argument. SQL semantics remain the author's responsibility. When the recorded sqlc source digest changes, review the scopes, remove the generated bindings and regenerate.
 
 ## Examples
 

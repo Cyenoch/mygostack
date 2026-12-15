@@ -1,4 +1,4 @@
-// Command mygostackgen generates typed forms and routes from Go structs.
+// Command mygostackgen generates typed bindings from Go structs and enums.
 // Place one generate directive in a package, then run go generate.
 //
 //	//go:generate go run github.com/Cyenoch/mygostack/cmd/mygostackgen
@@ -73,4 +73,47 @@
 // building the tree. Each field is named after the parameter type and takes
 // the corresponding typed context, e.g. func(*router.Context[NoteParams,
 // Filters]). Routes without search use router.NoSearch.
+//
+// # Tables, enums and actions
+//
+//	//mygostack:table
+//	type Item struct {
+//	    Price int64 `table:"cost"`
+//	    Updated time.Time
+//	    Active bool `table:"active,nosort"`
+//	}
+//
+//	//mygostack:fsm
+//	type State uint8
+//	const (Idle State = iota; Busy)
+//
+//	//mygostack:actions
+//	type Editor struct {
+//	    Save struct{} `action:"save" label:"Save" shortcut:"Mod+S;g i" scope:"editor"`
+//	}
+//
+// ItemFields keeps typed projections for ordered fields, bool and time.Time.
+// ItemColumns and ItemSortableIDs share lowercase IDs unless overridden.
+// Use sort (default), nosort for a display column, or table:"-" to skip.
+// State.String names constants for Mermaid. AllStates returns them in source
+// order. MatchState requires every StateCases callback, even for other states.
+// BindEditor registers EditorSaveID with EditorHandlers.Save and returns
+// cleanup and error. Shortcuts must be distinct and prefix-free in overlapping
+// scopes, including global actions (empty scope).
+//
+// # Database repositories
+//
+//	//mygostack:db
+//	type Store struct {
+//	    Queries *Queries
+//	    Todos int64 `db:"table=todos"`
+//	    Get func(context.Context, int64) (Todo, error) `db:"read,row=todos"`
+//	    Edit func(context.Context, Params) error `db:"write,row=todos,key=ID"`
+//	}
+//
+// Run sqlc first. NewStoreRepo(pool, queries, hub) wraps same-package Queries.
+// UseGet(win, key, active...) tracks a comparable key. A parameterless read
+// omits key. Edit(ctx, arg) runs through WithTx and publishes after commit.
+// Use table=todos for table-wide dependencies or write,all for database-wide
+// invalidation. Review scopes whenever generated sqlc sources change.
 package main
