@@ -9,14 +9,21 @@ import (
 
 // Target represents a concrete, type-safe navigation destination produced by RouteDef.To.
 type Target struct {
+	err      error
 	routeID  string
 	path     string
 	location string
 	preload  func(ctx context.Context)
 }
 
+// Err reports a target encoding failure. Navigator rejects invalid targets.
+func (t Target) Err() error { return t.err }
+
 // Location returns the canonical path and encoded query string (e.g. "/notes/42?tab=comments").
 func (t Target) Location() string {
+	if t.err != nil {
+		return ""
+	}
 	if t.location == "" {
 		return "/"
 	}
@@ -25,6 +32,9 @@ func (t Target) Location() string {
 
 // Path returns the canonical path without query parameters.
 func (t Target) Path() string {
+	if t.err != nil {
+		return ""
+	}
 	if t.path == "" {
 		return "/"
 	}
@@ -36,12 +46,12 @@ func (t Target) RouteID() string {
 	return t.routeID
 }
 
-// WithHash appends a fragment identifier to the target location.
+// WithHash affects only the target string. MyGo strips fragments on navigation.
 func (t Target) WithHash(fragment string) Target {
+	fragment = strings.TrimPrefix(fragment, "#")
 	if fragment == "" {
 		return t
 	}
-	fragment = strings.TrimPrefix(fragment, "#")
 	if i := strings.IndexByte(t.location, '#'); i >= 0 {
 		t.location = t.location[:i]
 	}
@@ -55,11 +65,10 @@ type TargetOption[S any] func(*targetConfig[S])
 type targetConfig[S any] struct {
 	search    S
 	hasSearch bool
-	hash      string
 }
 
-// WithSearchVal attaches typed search parameters to a navigation Target.
-func WithSearchVal[S any](s S) TargetOption[S] {
+// WithSearch attaches typed search parameters to a navigation Target.
+func WithSearch[S any](s S) TargetOption[S] {
 	return func(c *targetConfig[S]) {
 		c.search = s
 		c.hasSearch = true
@@ -74,11 +83,9 @@ type anySegment struct {
 type compiledDef interface {
 	defID() string
 	defSegments() []anySegment
-	defIsLayout() bool
 	defParent() compiledDef
 	defHasParentLens() bool
 	defBuildErr() error
-	defUIPattern() string
 }
 
 // RouteDef defines a typed leaf route with path parameters P and search parameters S.
@@ -90,9 +97,11 @@ type RouteDef[P, S any] struct {
 	parentPath func(P) []string
 	mergeFrom  func(*P, any)
 	search     SearchCodec[S]
-	hasSearch  bool
 	preload    func(ctx context.Context, p P, s S)
 	title      func(p P, s S) string
+	motion     motionOverride
+	discard    bool
+	keepKey    func(P, S) string
 	hideTabs   bool
 	guards     []GuardFunc
 	asyncGuard AsyncGuardFunc
@@ -109,10 +118,8 @@ type LayoutDef[LP, LS any] struct {
 	parentPath func(LP) []string
 	mergeFrom  func(*LP, any)
 	search     SearchCodec[LS]
-	hasSearch  bool
 	preload    func(ctx context.Context, p LP, s LS)
 	title      func(p LP, s LS) string
-	hideTabs   bool
 	guards     []GuardFunc
 	asyncGuard AsyncGuardFunc
 	buildErr   error
@@ -130,11 +137,10 @@ func Route[P any](id string, path PathBuilder[P]) *RouteDef[P, NoSearch] {
 // RouteWithSearch defines a leaf route with typed search parameters S.
 func RouteWithSearch[P, S any](id string, path PathBuilder[P], codec SearchCodec[S]) *RouteDef[P, S] {
 	return &RouteDef[P, S]{
-		id:        id,
-		path:      path,
-		search:    codec,
-		hasSearch: true,
-		buildErr:  path.err,
+		id:       id,
+		path:     path,
+		search:   codec,
+		buildErr: path.err,
 	}
 }
 
@@ -150,11 +156,10 @@ func Layout[LP any](id string, path PathBuilder[LP]) *LayoutDef[LP, NoSearch] {
 // LayoutWithSearch defines a prefix layout route with typed search parameters LS.
 func LayoutWithSearch[LP, LS any](id string, path PathBuilder[LP], codec SearchCodec[LS]) *LayoutDef[LP, LS] {
 	return &LayoutDef[LP, LS]{
-		id:        id,
-		path:      path,
-		search:    codec,
-		hasSearch: true,
-		buildErr:  path.err,
+		id:       id,
+		path:     path,
+		search:   codec,
+		buildErr: path.err,
 	}
 }
 
@@ -171,12 +176,11 @@ func (l *LayoutDef[LP, LS]) Child[P any](id string, path PathBuilder[P]) *RouteD
 // ChildWithSearch creates a typed child leaf route nested under this layout with SearchCodec[S].
 func (l *LayoutDef[LP, LS]) ChildWithSearch[P, S any](id string, path PathBuilder[P], codec SearchCodec[S]) *RouteDef[P, S] {
 	return &RouteDef[P, S]{
-		id:        id,
-		path:      path,
-		parent:    l,
-		search:    codec,
-		hasSearch: true,
-		buildErr:  path.err,
+		id:       id,
+		path:     path,
+		parent:   l,
+		search:   codec,
+		buildErr: path.err,
 	}
 }
 
@@ -192,6 +196,10 @@ func (l *LayoutDef[LP, LS]) SubLayout[P any](id string, path PathBuilder[P]) *La
 
 // WithSearch attaches or replaces the SearchCodec on a RouteDef, returning the updated typed handle.
 func (d *RouteDef[P, S]) WithSearch[NewS any](codec SearchCodec[NewS]) *RouteDef[P, NewS] {
+	err := d.buildErr
+	if err == nil && (d.preload != nil || d.title != nil || d.keepKey != nil) {
+		err = fmt.Errorf("router: %q must call WithSearch before search-dependent hooks", d.id)
+	}
 	return &RouteDef[P, NewS]{
 		id:         d.id,
 		path:       d.path,
@@ -200,36 +208,27 @@ func (d *RouteDef[P, S]) WithSearch[NewS any](codec SearchCodec[NewS]) *RouteDef
 		parentPath: d.parentPath,
 		mergeFrom:  d.mergeFrom,
 		search:     codec,
-		hasSearch:  true,
-		title:      nil,
+		motion:     d.motion,
+		discard:    d.discard,
 		hideTabs:   d.hideTabs,
 		guards:     d.guards,
 		asyncGuard: d.asyncGuard,
-		buildErr:   d.buildErr,
+		buildErr:   err,
 	}
 }
 
 // WithParent connects child parameter type P to an ancestor layout parameter type LP
 // so RouteDef.To(p) encodes ancestor dynamic segments and decoding populates LP inside P.
-func (d *RouteDef[P, S]) WithParent[LP any](get func(P) LP, set func(*P, LP)) *RouteDef[P, S] {
+func (d *RouteDef[P, S]) WithParent[LP any](proj func(*P) *LP) *RouteDef[P, S] {
 	clone := *d
 	clone.hasParent = true
-	if pLayout, ok := d.parent.(interface{ encodeSegments(LP) []string }); ok {
-		clone.parentPath = func(p P) []string {
-			return pLayout.encodeSegments(get(p))
-		}
-		clone.mergeFrom = func(p *P, raw any) {
-			if lp, ok := raw.(LP); ok {
-				set(p, lp)
-			}
-		}
-	} else {
-		clone.buildErr = fmt.Errorf("router: route %q WithParent parent type mismatch", d.id)
+	if clone.buildErr == nil {
+		clone.parentPath, clone.mergeFrom, clone.buildErr = bindParent(clone.id, clone.parent, proj)
 	}
 	return &clone
 }
 
-// WithPreload registers a non-blocking data preload hook run during navigation and Link intent.
+// WithPreload registers a synchronous hook for navigation and Link intent. Return promptly.
 func (d *RouteDef[P, S]) WithPreload(fn func(ctx context.Context, p P, s S)) *RouteDef[P, S] {
 	clone := *d
 	clone.preload = fn
@@ -266,6 +265,10 @@ func (d *RouteDef[P, S]) WithAsyncGuard(g AsyncGuardFunc) *RouteDef[P, S] {
 
 // WithSearch attaches or replaces the SearchCodec on a LayoutDef.
 func (l *LayoutDef[LP, LS]) WithSearch[NewS any](codec SearchCodec[NewS]) *LayoutDef[LP, NewS] {
+	err := l.buildErr
+	if err == nil && (l.preload != nil || l.title != nil) {
+		err = fmt.Errorf("router: %q must call WithSearch before search-dependent hooks", l.id)
+	}
 	return &LayoutDef[LP, NewS]{
 		id:         l.id,
 		path:       l.path,
@@ -274,15 +277,13 @@ func (l *LayoutDef[LP, LS]) WithSearch[NewS any](codec SearchCodec[NewS]) *Layou
 		parentPath: l.parentPath,
 		mergeFrom:  l.mergeFrom,
 		search:     codec,
-		hasSearch:  true,
-		hideTabs:   l.hideTabs,
 		guards:     l.guards,
 		asyncGuard: l.asyncGuard,
-		buildErr:   l.buildErr,
+		buildErr:   err,
 	}
 }
 
-// WithPreload registers a non-blocking preload hook on the layout.
+// WithPreload registers a synchronous layout hook. Return promptly.
 func (l *LayoutDef[LP, LS]) WithPreload(fn func(ctx context.Context, p LP, s LS)) *LayoutDef[LP, LS] {
 	clone := *l
 	clone.preload = fn
@@ -311,22 +312,31 @@ func (l *LayoutDef[LP, LS]) WithAsyncGuard(g AsyncGuardFunc) *LayoutDef[LP, LS] 
 }
 
 // WithParent connects nested layout parameter type LP to its parent layout parameter type ParentP.
-func (l *LayoutDef[LP, LS]) WithParent[ParentP any](get func(LP) ParentP, set func(*LP, ParentP)) *LayoutDef[LP, LS] {
+func (l *LayoutDef[LP, LS]) WithParent[ParentP any](proj func(*LP) *ParentP) *LayoutDef[LP, LS] {
 	clone := *l
 	clone.hasParent = true
-	if pLayout, ok := l.parent.(interface{ encodeSegments(ParentP) []string }); ok {
-		clone.parentPath = func(p LP) []string {
-			return pLayout.encodeSegments(get(p))
-		}
-		clone.mergeFrom = func(p *LP, raw any) {
-			if lp, ok := raw.(ParentP); ok {
-				set(p, lp)
-			}
-		}
-	} else {
-		clone.buildErr = fmt.Errorf("router: layout %q WithParent parent type mismatch", l.id)
+	if clone.buildErr == nil {
+		clone.parentPath, clone.mergeFrom, clone.buildErr = bindParent(clone.id, clone.parent, proj)
 	}
 	return &clone
+}
+
+func bindParent[P, LP any](id string, parent compiledDef, proj func(*P) *LP) (func(P) []string, func(*P, any), error) {
+	if parent == nil {
+		return nil, nil, fmt.Errorf("router: %q WithParent requires a parent layout", id)
+	}
+	layout, ok := parent.(interface{ encodeSegments(LP) []string })
+	if !ok || !validProjection(proj) {
+		return nil, nil, fmt.Errorf("router: %q WithParent must project parameters of %q (%T), got %T", id, parent.defID(), parent, proj)
+	}
+	return func(p P) []string { return layout.encodeSegments(*proj(&p)) }, func(p *P, v any) { *proj(p) = unpack[LP](v) }, nil
+}
+
+func unpack[P any](v any) (p P) {
+	if v == nil {
+		return p
+	}
+	return v.(P)
 }
 
 func (l *LayoutDef[LP, LS]) encodeSegments(p LP) []string {
@@ -367,15 +377,32 @@ func encodeSegments[P any](specs []segmentSpec[P], p P) []string {
 			parts = append(parts, seg.encode(p))
 		case segRest:
 			if v := seg.encode(p); v != "" {
-				parts = append(parts, v)
+				parts = append(parts, strings.Split(v, "/")...)
 			}
 		}
 	}
 	return parts
 }
 
+// Target builds a destination for a NoParams route.
+func (d *RouteDef[P, S]) Target() Target { return d.noParams() }
+
+// ToSearch builds a parameterless destination with typed search values.
+func (d *RouteDef[P, S]) ToSearch(s S) Target { return d.noParams(WithSearch(s)) }
+
+func (d *RouteDef[P, S]) noParams(opts ...TargetOption[S]) Target {
+	var p P
+	if _, ok := any(p).(NoParams); !ok {
+		return Target{routeID: d.id, err: fmt.Errorf("%w: %q requires To(params)", ErrInvalidParam, d.id)}
+	}
+	return d.To(p, opts...)
+}
+
 // To constructs a type-safe navigation Target for this route.
 func (d *RouteDef[P, S]) To(p P, opts ...TargetOption[S]) Target {
+	if err := d.defBuildErr(); err != nil {
+		return Target{routeID: d.id, err: err}
+	}
 	var cfg targetConfig[S]
 	for _, opt := range opts {
 		if opt != nil {
@@ -393,17 +420,22 @@ func (d *RouteDef[P, S]) To(p P, opts ...TargetOption[S]) Target {
 	}
 	parts = append(parts, encodeSegments(d.path.segments, p)...)
 
+	for _, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return Target{routeID: d.id, err: fmt.Errorf("%w: %q contains an empty or dot segment", ErrInvalidParam, d.id)}
+		}
+	}
 	pathStr := "/" + strings.Join(parts, "/")
 	loc := pathStr
 
 	var searchVal S
 	if cfg.hasSearch {
 		searchVal = cfg.search
-	} else if d.hasSearch && d.search.Decode != nil {
+	} else if d.search.Decode != nil {
 		searchVal = d.search.Decode(NewQueryReader(nil))
 	}
 
-	if d.hasSearch && d.search.Encode != nil {
+	if d.search.Encode != nil {
 		w := NewQueryWriter()
 		d.search.Encode(searchVal, w)
 		if encoded := w.Encode(); encoded != "" {
@@ -413,10 +445,12 @@ func (d *RouteDef[P, S]) To(p P, opts ...TargetOption[S]) Target {
 
 	var preloadFn func(context.Context)
 	if d.preload != nil {
-		fn := d.preload
-		sv := searchVal
 		preloadFn = func(ctx context.Context) {
-			fn(ctx, p, sv)
+			s := searchVal
+			if d.search.Decode != nil {
+				s = decodeSearchFromLocation(loc, d.search)
+			}
+			d.preload(ctx, p, s)
 		}
 	}
 
@@ -428,31 +462,33 @@ func (d *RouteDef[P, S]) To(p P, opts ...TargetOption[S]) Target {
 	}
 }
 
-func (d *RouteDef[P, S]) ID() string { return d.id }
+func (d *RouteDef[P, S]) ID() string    { return d.id }
 func (l *LayoutDef[LP, LS]) ID() string { return l.id }
 
-func (d *RouteDef[P, S]) defID() string      { return d.id }
-func (d *RouteDef[P, S]) defIsLayout() bool  { return false }
+func (d *RouteDef[P, S]) defID() string          { return d.id }
 func (d *RouteDef[P, S]) defParent() compiledDef { return d.parent }
 func (d *RouteDef[P, S]) defHasParentLens() bool { return d.hasParent }
-func (d *RouteDef[P, S]) defBuildErr() error { return d.buildErr }
+func (d *RouteDef[P, S]) defBuildErr() error {
+	if d.buildErr != nil {
+		return d.buildErr
+	}
+	return d.search.err
+}
 func (d *RouteDef[P, S]) defSegments() []anySegment {
 	return toAnySegments(d.path.segments)
 }
-func (d *RouteDef[P, S]) defUIPattern() string {
-	return buildUIPattern(d.path.segments, false)
-}
 
-func (l *LayoutDef[LP, LS]) defID() string      { return l.id }
-func (l *LayoutDef[LP, LS]) defIsLayout() bool  { return true }
+func (l *LayoutDef[LP, LS]) defID() string          { return l.id }
 func (l *LayoutDef[LP, LS]) defParent() compiledDef { return l.parent }
 func (l *LayoutDef[LP, LS]) defHasParentLens() bool { return l.hasParent }
-func (l *LayoutDef[LP, LS]) defBuildErr() error { return l.buildErr }
+func (l *LayoutDef[LP, LS]) defBuildErr() error {
+	if l.buildErr != nil {
+		return l.buildErr
+	}
+	return l.search.err
+}
 func (l *LayoutDef[LP, LS]) defSegments() []anySegment {
 	return toAnySegments(l.path.segments)
-}
-func (l *LayoutDef[LP, LS]) defUIPattern() string {
-	return buildUIPattern(l.path.segments, true)
 }
 
 func toAnySegments[P any](specs []segmentSpec[P]) []anySegment {
@@ -463,7 +499,7 @@ func toAnySegments[P any](specs []segmentSpec[P]) []anySegment {
 	return out
 }
 
-func buildUIPattern[P any](specs []segmentSpec[P], isLayout bool) string {
+func buildUIPattern(specs []anySegment, isLayout bool) string {
 	parts := make([]string, 0, len(specs)+1)
 	for _, s := range specs {
 		switch s.kind {
@@ -492,8 +528,8 @@ func hasDynamicSegments(def compiledDef) bool {
 	return false
 }
 
-func decodeSearchFromLocation[S any](loc string, hasSearch bool, codec SearchCodec[S]) S {
-	if !hasSearch || codec.Decode == nil {
+func decodeSearchFromLocation[S any](loc string, codec SearchCodec[S]) S {
+	if codec.Decode == nil {
 		var zero S
 		return zero
 	}

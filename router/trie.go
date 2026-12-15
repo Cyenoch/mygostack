@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/egoist/mygo/ui"
@@ -27,150 +28,124 @@ func WithParamError(fn func(err error)) TreeOption {
 	}
 }
 
-// TreeNode represents a declarative node inside NewTree.
+// TreeItem is a route node or a tree option.
+type TreeItem interface{ treeItem() }
+
+func (TreeOption) treeItem() {}
+
+// TreeNode is a page, layout or guard group.
 type TreeNode interface {
-	isTreeNode()
+	TreeItem
+	spec() nodeSpec
 }
 
-type leafTreeNode struct {
-	def        compiledDef
-	guards     []GuardFunc
-	asyncGuard AsyncGuardFunc
-	decode     func(segs []string, parentVal any) (any, error)
-	preload    func(ctx context.Context, p any, loc string)
-	render     func(nav *Navigator, r *ui.Route, p any, pageID uint64, pageLocSig *ui.Signal[string], active ui.Reader[bool])
-	uiPat      string
-	routeID    string
-	titleFn    func(p any, loc string) string
-	hideTabs   bool
-}
-
-func (leafTreeNode) isTreeNode() {}
-
-type layoutTreeNode struct {
-	def        compiledDef
-	guards     []GuardFunc
-	asyncGuard AsyncGuardFunc
-	decode     func(segs []string, parentVal any) (any, error)
-	preload    func(ctx context.Context, p any, loc string)
-	render     func(nav *Navigator, r *ui.Route, p any, pageID uint64, pageLocSig *ui.Signal[string], active ui.Reader[bool], outlet func() ui.Element)
-	uiPat      string
-	routeID    string
-	children   []TreeNode
-}
-
-func (layoutTreeNode) isTreeNode() {}
-
-type guardGroupNode struct {
-	guards   []GuardFunc
+type nodeSpec struct {
+	def      compiledDef
+	step     compiledStep
 	children []TreeNode
+	group    bool
 }
 
-func (guardGroupNode) isTreeNode() {}
+func (nodeSpec) treeItem()        {}
+func (n nodeSpec) spec() nodeSpec { return n }
 
-// Node binds a typed RouteDef[P, S] to its page component func(*Context[P, S]).
-func Node[P, S any](def *RouteDef[P, S], render func(*Context[P, S])) TreeNode {
-	return leafTreeNode{
-		def:        def,
-		guards:     def.guards,
-		asyncGuard: def.asyncGuard,
-		uiPat:      def.defUIPattern(),
-		routeID: def.id,
-		decode: func(segs []string, parentVal any) (any, error) {
-			var p P
-			if def.mergeFrom != nil && parentVal != nil {
-				def.mergeFrom(&p, parentVal)
-			}
-			if err := decodeInto(&p, def.path.segments, segs); err != nil {
-				return nil, err
-			}
-			return p, nil
-		},
-		preload: func(ctx context.Context, rawP any, loc string) {
-			if def.preload == nil {
-				return
-			}
-			p := rawP.(P)
-			s := decodeSearchFromLocation(loc, def.hasSearch, def.search)
-			def.preload(ctx, p, s)
-		},
-		render: func(nav *Navigator, r *ui.Route, rawP any, pageID uint64, pageLocSig *ui.Signal[string], active ui.Reader[bool]) {
-			p := rawP.(P)
-			rc := newPageContext(nav, r, def.id, p, def.hasSearch, def.search, pageID, pageLocSig, active)
-			if def.title != nil {
-				s := rc.Search()
-				r.Title(func() string { return def.title(p, s.Get()) })
-			}
-			if def.hideTabs {
-				r.HideTabs(true)
-			}
-			render(rc)
-		},
+// BoundNode attaches runtime dependencies without changing a shared definition.
+type BoundNode[P, S any] struct {
+	nodeSpec
+	search SearchCodec[S]
+}
+
+// WithGuard appends guards after those on the definition.
+func (n BoundNode[P, S]) WithGuard(g ...GuardFunc) BoundNode[P, S] {
+	n.step.guards = append(slices.Clip(n.step.guards), g...)
+	return n
+}
+
+// WithPreload sets the hook for this binding. Hooks run synchronously and must return promptly.
+func (n BoundNode[P, S]) WithPreload(fn func(context.Context, P, S)) BoundNode[P, S] {
+	n.step.preload = nil
+	if fn != nil {
+		codec := n.search
+		n.step.preload = func(ctx context.Context, raw any, loc string) {
+			fn(ctx, unpack[P](raw), decodeSearchFromLocation(loc, codec))
+		}
 	}
+	return n
 }
 
-// Index is an alias for Node for readability when declaring a layout's index route.
-func Index[P, S any](def *RouteDef[P, S], render func(*Context[P, S])) TreeNode {
-	return Node(def, render)
-}
-
-// LayoutNode binds a typed LayoutDef[LP, LS] to its shell component and child TreeNodes.
-func LayoutNode[LP, LS any](
-	def *LayoutDef[LP, LS],
-	render func(rc *Context[LP, LS], outlet func() ui.Element),
-	children ...TreeNode,
-) TreeNode {
-	return layoutTreeNode{
-		def:        def,
-		guards:     def.guards,
-		asyncGuard: def.asyncGuard,
-		uiPat:      def.defUIPattern(),
-		routeID:  def.id,
-		children: children,
-		decode: func(segs []string, parentVal any) (any, error) {
-			var p LP
-			if def.mergeFrom != nil && parentVal != nil {
-				def.mergeFrom(&p, parentVal)
+func bindNode[P, S any](
+	def compiledDef, path PathBuilder[P], merge func(*P, any), search SearchCodec[S],
+	guards []GuardFunc, async AsyncGuardFunc, preload func(context.Context, P, S),
+	title func(P, S) string, render func(*Context[P, S], func() ui.Element),
+) BoundNode[P, S] {
+	n := BoundNode[P, S]{search: search}
+	n.def = def
+	n.step = compiledStep{routeID: def.defID(), guards: guards, asyncGuard: async,
+		decode: func(segs []string, parent any) (any, error) {
+			var p P
+			if merge != nil {
+				merge(&p, parent)
 			}
-			if err := decodeInto(&p, def.path.segments, segs); err != nil {
+			if err := decodeInto(&p, path.segments, segs); err != nil {
 				return nil, err
 			}
 			return p, nil
 		},
-		preload: func(ctx context.Context, rawP any, loc string) {
-			if def.preload == nil {
-				return
-			}
-			p := rawP.(LP)
-			s := decodeSearchFromLocation(loc, def.hasSearch, def.search)
-			def.preload(ctx, p, s)
-		},
-		render: func(nav *Navigator, r *ui.Route, rawP any, pageID uint64, pageLocSig *ui.Signal[string], active ui.Reader[bool], outlet func() ui.Element) {
-			p := rawP.(LP)
-			rc := newPageContext(nav, r, def.id, p, def.hasSearch, def.search, pageID, pageLocSig, active)
-			if def.title != nil {
-				s := rc.Search()
-				r.Title(func() string { return def.title(p, s.Get()) })
-			}
-			if def.hideTabs {
-				r.HideTabs(true)
+		render: func(nav *Navigator, r *ui.Route, raw any, mp *mountedPage, outlet func() ui.Element) {
+			p := unpack[P](raw)
+			rc := newPageContext(nav, r, p, search, mp)
+			if title != nil {
+				r.Title(func() string { return title(p, rc.Search().Get()) })
 			}
 			render(rc, outlet)
-		},
-	}
+		}}
+	return n.WithPreload(preload)
 }
 
-// GuardGroup applies guards to all descendant routes without inserting a ui.Route.View
-// layout node (avoiding the ui.Router k=0 pathless layout trap).
+// Node binds a leaf to its page component.
+func Node[P, S any](d *RouteDef[P, S], render func(*Context[P, S])) BoundNode[P, S] {
+	if d == nil {
+		return BoundNode[P, S]{}
+	}
+	n := bindNode(d, d.path, d.mergeFrom, d.search, d.guards, d.asyncGuard, d.preload, d.title, func(rc *Context[P, S], _ func() ui.Element) {
+		if d.hideTabs {
+			rc.UIRoute.HideTabs(true)
+		}
+		render(rc)
+	})
+	n.step.motion = d.motion
+	n.step.discard = d.discard
+	if d.keepKey != nil {
+		n.step.keepKey = func(raw any, loc string) string {
+			return d.keepKey(unpack[P](raw), decodeSearchFromLocation(loc, d.search))
+		}
+	}
+	return n
+}
+
+// Index binds a layout index route.
+func Index[P, S any](d *RouteDef[P, S], render func(*Context[P, S])) BoundNode[P, S] {
+	return Node(d, render)
+}
+
+// LayoutNode binds a prefix layout to a shell and its children.
+func LayoutNode[P, S any](d *LayoutDef[P, S], render func(*Context[P, S], func() ui.Element), children ...TreeNode) BoundNode[P, S] {
+	if d == nil {
+		return BoundNode[P, S]{}
+	}
+	n := bindNode(d, d.path, d.mergeFrom, d.search, d.guards, d.asyncGuard, d.preload, d.title, render)
+	n.step.isLayout = true
+	n.children = children
+	return n
+}
+
+// GuardGroup applies a guard to descendants without adding a UI layout.
 func GuardGroup(guard GuardFunc, children ...TreeNode) TreeNode {
-	var guards []GuardFunc
+	n := nodeSpec{group: true, children: children}
 	if guard != nil {
-		guards = []GuardFunc{guard}
+		n.step.guards = []GuardFunc{guard}
 	}
-	return guardGroupNode{
-		guards:   guards,
-		children: children,
-	}
+	return n
 }
 
 func decodeInto[P any](p *P, specs []segmentSpec[P], segs []string) error {
@@ -221,22 +196,25 @@ type trieRestEdge struct {
 }
 
 type compiledStep struct {
-	isLayout    bool
-	routeID     string
-	uiPattern   string
-	segCount    int
-	hasRest     bool
-	guards      []GuardFunc
-	asyncGuards []AsyncGuardFunc
-	decode      func(segs []string, parentVal any) (any, error)
-	preload     func(ctx context.Context, p any, loc string)
-	renderLeaf  func(nav *Navigator, r *ui.Route, p any, pageID uint64, pageLocSig *ui.Signal[string], active ui.Reader[bool])
-	renderShell func(nav *Navigator, r *ui.Route, p any, pageID uint64, pageLocSig *ui.Signal[string], active ui.Reader[bool], outlet func() ui.Element)
+	motion     motionOverride
+	discard    bool
+	keepKey    func(any, string) string
+	isLayout   bool
+	routeID    string
+	uiPattern  string
+	segCount   int
+	hasRest    bool
+	guards     []GuardFunc
+	asyncGuard AsyncGuardFunc
+	decode     func(segs []string, parentVal any) (any, error)
+	preload    func(ctx context.Context, p any, loc string)
+	render     func(*Navigator, *ui.Route, any, *mountedPage, func() ui.Element)
 }
 
 type compiledRoute struct {
-	id    string
-	steps []compiledStep
+	id         string
+	steps      []compiledStep
+	hasPreload bool
 }
 
 // Tree holds the compiled Static > Param > Rest segment trie and fallback renderers.
@@ -244,16 +222,12 @@ type Tree struct {
 	root     *trieNode
 	notFound func(path string)
 	paramErr func(err error)
-	byID     map[string]*compiledRoute
 }
 
 // NewTree compiles the declarative routing tree and fails fast on any path or ID conflicts.
-func NewTree(items ...any) (*Tree, error) {
-	t := &Tree{
-		root: &trieNode{},
-		byID: make(map[string]*compiledRoute),
-	}
-	var nodes []TreeNode
+func NewTree(items ...TreeItem) (*Tree, error) {
+	t := &Tree{root: &trieNode{}}
+	ids := make(map[string]struct{})
 	for _, item := range items {
 		switch x := item.(type) {
 		case TreeOption:
@@ -261,100 +235,54 @@ func NewTree(items ...any) (*Tree, error) {
 				x(t)
 			}
 		case TreeNode:
-			if x != nil {
-				nodes = append(nodes, x)
+			if err := t.compileNode(x, nil, nil, nil, nil, ids); err != nil {
+				return nil, err
 			}
 		case nil:
-		default:
-			return nil, fmt.Errorf("router: unsupported NewTree argument %T", item)
-		}
-	}
-
-	for _, n := range nodes {
-		if err := t.compileNode(n, nil, nil, nil); err != nil {
-			return nil, err
+			return nil, errors.New("router: nil tree item")
 		}
 	}
 	return t, nil
 }
 
-func (t *Tree) compileNode(node TreeNode, expectedParent compiledDef, inheritedGuards []GuardFunc, prefixSteps []compiledStep) error {
-	switch n := node.(type) {
-	case guardGroupNode:
-		combined := append(append([]GuardFunc(nil), inheritedGuards...), n.guards...)
-		for _, ch := range n.children {
-			if err := t.compileNode(ch, expectedParent, combined, prefixSteps); err != nil {
-				return err
-			}
-		}
-		return nil
-
-	case leafTreeNode:
-		if err := validateDef(n.def, expectedParent); err != nil {
-			return err
-		}
-		segs := n.def.defSegments()
-		var asyncGuards []AsyncGuardFunc
-		if n.asyncGuard != nil {
-			asyncGuards = []AsyncGuardFunc{n.asyncGuard}
-		}
-		step := compiledStep{
-			isLayout:    false,
-			routeID:     n.routeID,
-			uiPattern:   n.uiPat,
-			segCount:    len(segs),
-			hasRest:     len(segs) > 0 && segs[len(segs)-1].kind == segRest,
-			guards:      append(append([]GuardFunc(nil), inheritedGuards...), n.guards...),
-			asyncGuards: asyncGuards,
-			decode:      n.decode,
-			preload:     n.preload,
-			renderLeaf:  n.render,
-		}
-		steps := append(append([]compiledStep(nil), prefixSteps...), step)
-		cr := &compiledRoute{id: n.routeID, steps: steps}
-		return t.insertRoute(cr)
-
-	case layoutTreeNode:
-		if err := validateDef(n.def, expectedParent); err != nil {
-			return err
-		}
-		segs := n.def.defSegments()
-		if len(segs) == 0 {
-			return fmt.Errorf("router: layout %q must declare at least one static/param prefix segment (use GuardGroup for pathless groups)", n.routeID)
-		}
-		if segs[len(segs)-1].kind == segRest {
-			return fmt.Errorf("router: layout %q cannot end with a rest segment", n.routeID)
-		}
-		var asyncGuards []AsyncGuardFunc
-		if n.asyncGuard != nil {
-			asyncGuards = []AsyncGuardFunc{n.asyncGuard}
-		}
-		step := compiledStep{
-			isLayout:    true,
-			routeID:     n.routeID,
-			uiPattern:   n.uiPat,
-			segCount:    len(segs),
-			guards:      append(append([]GuardFunc(nil), inheritedGuards...), n.guards...),
-			asyncGuards: asyncGuards,
-			decode:      n.decode,
-			preload:     n.preload,
-			renderShell: n.render,
-		}
-		nextPrefix := append(append([]compiledStep(nil), prefixSteps...), step)
-		if _, exists := t.byID[n.routeID]; exists {
-			return fmt.Errorf("router: duplicate route/layout ID %q", n.routeID)
-		}
-		t.byID[n.routeID] = nil // reserve layout ID
-		for _, ch := range n.children {
-			if err := t.compileNode(ch, n.def, nil, nextPrefix); err != nil {
-				return err
-			}
-		}
-		return nil
-
-	default:
-		return fmt.Errorf("router: unknown TreeNode %T", node)
+func (t *Tree) compileNode(node TreeNode, parent compiledDef, guards []GuardFunc, steps []compiledStep, path []anySegment, ids map[string]struct{}) error {
+	if node == nil {
+		return errors.New("router: nil child")
 	}
+	n := node.spec()
+	guards = append(slices.Clip(guards), n.step.guards...)
+	if !n.group {
+		if err := validateDef(n.def, parent); err != nil {
+			return err
+		}
+		step := n.step
+		if _, exists := ids[step.routeID]; exists {
+			return fmt.Errorf("router: duplicate route/layout ID %q", step.routeID)
+		}
+		ids[step.routeID] = struct{}{}
+		segs := n.def.defSegments()
+		path = append(slices.Clip(path), segs...)
+		step.segCount = len(segs)
+		step.hasRest = len(segs) > 0 && segs[len(segs)-1].kind == segRest
+		step.guards = guards
+		step.uiPattern = buildUIPattern(segs, step.isLayout)
+		steps = append(slices.Clip(steps), step)
+		if !step.isLayout {
+			cr := &compiledRoute{id: step.routeID, steps: steps, hasPreload: slices.ContainsFunc(steps, func(s compiledStep) bool { return s.preload != nil })}
+			return t.insertRoute(cr, path)
+		}
+		if len(segs) == 0 || step.hasRest {
+			return fmt.Errorf("router: layout %q needs a non-empty prefix without rest", step.routeID)
+		}
+		parent = n.def
+		guards = nil
+	}
+	for _, child := range n.children {
+		if err := t.compileNode(child, parent, guards, steps, path, ids); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func validateDef(def, expectedParent compiledDef) error {
@@ -362,7 +290,7 @@ func validateDef(def, expectedParent compiledDef) error {
 		return errors.New("router: nil route definition")
 	}
 	if err := def.defBuildErr(); err != nil {
-		return err
+		return fmt.Errorf("router: %q: %w", def.defID(), err)
 	}
 	if def.defID() == "" {
 		return errors.New("router: route ID cannot be empty")
@@ -371,96 +299,59 @@ func validateDef(def, expectedParent compiledDef) error {
 		return fmt.Errorf("router: route %q parent mismatch in tree structure", def.defID())
 	}
 	if expectedParent != nil && hasDynamicSegments(expectedParent) && !def.defHasParentLens() {
-		return fmt.Errorf("router: child %q under dynamic layout %q must call WithParent(get, set)", def.defID(), expectedParent.defID())
+		return fmt.Errorf("router: child %q under dynamic layout %q must call WithParent(projection)", def.defID(), expectedParent.defID())
 	}
 	return nil
 }
 
-func (t *Tree) insertRoute(cr *compiledRoute) error {
-	if _, exists := t.byID[cr.id]; exists {
-		return fmt.Errorf("router: duplicate route ID %q", cr.id)
-	}
-	t.byID[cr.id] = cr
-
+func (t *Tree) insertRoute(cr *compiledRoute, segs []anySegment) error {
 	cur := t.root
-	for stepIdx, step := range cr.steps {
-		var segs []anySegment
-		if step.isLayout {
-			// Reconstruct layout segments from uiPattern minus trailing {__rest...}.
-			segs = parsePatternSegments(step.uiPattern, true)
-		} else {
-			segs = parsePatternSegments(step.uiPattern, false)
-		}
-		for i, seg := range segs {
-			switch seg.kind {
-			case segLiteral:
-				if cur.static == nil {
-					cur.static = make(map[string]*trieNode)
-				}
-				next := cur.static[seg.name]
-				if next == nil {
-					next = &trieNode{}
-					cur.static[seg.name] = next
-				}
-				cur = next
-			case segParam:
-				if cur.param == nil {
-					cur.param = &trieParamEdge{name: seg.name, next: &trieNode{}}
-				} else if cur.param.name != seg.name {
-					return fmt.Errorf("router: conflicting param names %q and %q at same depth (route %q)", cur.param.name, seg.name, cr.id)
-				}
-				cur = cur.param.next
-			case segRest:
-				if stepIdx != len(cr.steps)-1 || i != len(segs)-1 {
-					return fmt.Errorf("router: rest segment %q must be terminal (route %q)", seg.name, cr.id)
-				}
-				if cur.rest != nil {
-					return fmt.Errorf("router: conflicting rest segments %q and %q (route %q)", cur.rest.name, seg.name, cr.id)
-				}
-				cur.rest = &trieRestEdge{name: seg.name, leaf: cr}
-				return nil
+	for i, seg := range segs {
+		switch seg.kind {
+		case segLiteral:
+			if cur.static == nil {
+				cur.static = make(map[string]*trieNode)
 			}
+			next := cur.static[seg.name]
+			if next == nil {
+				next = &trieNode{}
+				cur.static[seg.name] = next
+			}
+			cur = next
+		case segParam:
+			if cur.param == nil {
+				cur.param = &trieParamEdge{name: seg.name, next: &trieNode{}}
+			} else if cur.param.name != seg.name {
+				return fmt.Errorf("router: conflicting param names %q and %q at %q (route %q)", cur.param.name, seg.name, buildUIPattern(segs[:i+1], false), cr.id)
+			}
+			cur = cur.param.next
+		case segRest:
+			if cur.rest != nil {
+				return fmt.Errorf("router: conflicting rest segments %q and %q at %q (route %q)", cur.rest.name, seg.name, buildUIPattern(segs, false), cr.id)
+			}
+			cur.rest = &trieRestEdge{name: seg.name, leaf: cr}
+			return nil
 		}
 	}
 	if cur.leaf != nil {
-		return fmt.Errorf("router: duplicate path for routes %q and %q", cur.leaf.id, cr.id)
+		return fmt.Errorf("router: duplicate path %q for routes %q and %q", buildUIPattern(segs, false), cur.leaf.id, cr.id)
 	}
 	cur.leaf = cr
 	return nil
 }
 
-func parsePatternSegments(pattern string, stripLayoutRest bool) []anySegment {
-	trimmed := strings.Trim(pattern, "/")
-	if trimmed == "" {
-		return nil
-	}
-	parts := strings.Split(trimmed, "/")
-	if stripLayoutRest && len(parts) > 0 && parts[len(parts)-1] == "{__rest...}" {
-		parts = parts[:len(parts)-1]
-	}
-	out := make([]anySegment, 0, len(parts))
-	for _, p := range parts {
-		if len(p) >= 2 && p[0] == '{' && p[len(p)-1] == '}' {
-			inner := p[1 : len(p)-1]
-			if name, ok := strings.CutSuffix(inner, "..."); ok {
-				out = append(out, anySegment{kind: segRest, name: name})
-			} else {
-				out = append(out, anySegment{kind: segParam, name: inner})
-			}
-		} else {
-			out = append(out, anySegment{kind: segLiteral, name: p})
-		}
-	}
-	return out
-}
-
 type routeMatch struct {
+	segments   []string
 	route      *compiledRoute
 	stepParams []any // decoded parameter struct per step in route.steps
 }
 
 // Match reports whether loc matches any compiled route in the tree and returns its route ID.
 func (t *Tree) Match(loc string) (string, bool) {
+	loc, ok := resolveLocation("/", loc)
+	if !ok {
+		return "", false
+	}
 	m, err := t.matchSegments(segmentsOfLocation(loc))
 	if err != nil || m == nil {
 		return "", false
@@ -494,7 +385,7 @@ func (t *Tree) matchSegments(segs []string) (*routeMatch, error) {
 		decoded[i] = val
 		parentVal = val
 	}
-	return &routeMatch{route: cr, stepParams: decoded}, nil
+	return &routeMatch{segments: segs, route: cr, stepParams: decoded}, nil
 }
 
 // matchTrie follows strict Static > Param > Rest priority with backtracking.

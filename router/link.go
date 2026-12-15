@@ -37,11 +37,14 @@ func ActiveStyle(attrs ...style.Attr) LinkOption {
 }
 
 // PreloadIntent enables 50ms debounced hover + focus preloading for desktop/web links.
-// Pass an optional custom duration to override the 50ms default.
+// The first non-negative duration overrides the default.
 func PreloadIntent(delay ...time.Duration) LinkOption {
 	d := defaultHoverPreloadDelay
-	if len(delay) > 0 && delay[0] >= 0 {
-		d = delay[0]
+	for _, v := range delay {
+		if v >= 0 {
+			d = v
+			break
+		}
 	}
 	return func(c *linkConfig) {
 		c.preloadHover = true
@@ -114,6 +117,7 @@ func Link[V ui.StringValue](nav *Navigator, label V, target Target, opts ...Link
 		})
 		el.OnFocus(func(focused bool) {
 			if focused {
+				cancel()
 				nav.Preload(target)
 			}
 		})

@@ -41,9 +41,13 @@ type PathBuilder[P any] struct {
 	err      error
 }
 
-// Path starts a typed path builder for parameter struct P.
+// Path starts a typed path builder. Projections must point to fields on a zero P.
 func Path[P any]() PathBuilder[P] {
 	return PathBuilder[P]{}
+}
+
+func validProjection[P, T any](proj func(*P) *T) bool {
+	return proj != nil && proj(new(P)) != nil
 }
 
 func (b PathBuilder[P]) appendSeg(seg segmentSpec[P]) PathBuilder[P] {
@@ -63,7 +67,7 @@ func (b PathBuilder[P]) Lit(seg string) PathBuilder[P] {
 	if b.err != nil {
 		return b
 	}
-	if seg == "" || strings.ContainsAny(seg, "/{}") {
+	if seg == "" || seg == "." || seg == ".." || strings.ContainsAny(seg, "/{}") {
 		b.err = fmt.Errorf("router: invalid literal segment %q", seg)
 		return b
 	}
@@ -74,16 +78,16 @@ func (b PathBuilder[P]) Lit(seg string) PathBuilder[P] {
 }
 
 // Str appends a string parameter segment.
-func (b PathBuilder[P]) Str(name string, get func(P) string, set func(*P, string)) PathBuilder[P] {
+func (b PathBuilder[P]) Str(name string, proj func(*P) *string) PathBuilder[P] {
 	return Param(b, name,
 		func(raw string) (string, error) { return raw, nil },
 		func(v string) string { return v },
-		get, set,
+		proj,
 	)
 }
 
 // Int appends a base-10 int parameter segment.
-func (b PathBuilder[P]) Int(name string, get func(P) int, set func(*P, int)) PathBuilder[P] {
+func (b PathBuilder[P]) Int(name string, proj func(*P) *int) PathBuilder[P] {
 	return Param(b, name,
 		func(raw string) (int, error) {
 			v, err := strconv.Atoi(raw)
@@ -93,12 +97,12 @@ func (b PathBuilder[P]) Int(name string, get func(P) int, set func(*P, int)) Pat
 			return v, nil
 		},
 		strconv.Itoa,
-		get, set,
+		proj,
 	)
 }
 
 // Int64 appends a base-10 int64 parameter segment.
-func (b PathBuilder[P]) Int64(name string, get func(P) int64, set func(*P, int64)) PathBuilder[P] {
+func (b PathBuilder[P]) Int64(name string, proj func(*P) *int64) PathBuilder[P] {
 	return Param(b, name,
 		func(raw string) (int64, error) {
 			v, err := strconv.ParseInt(raw, 10, 64)
@@ -108,7 +112,7 @@ func (b PathBuilder[P]) Int64(name string, get func(P) int64, set func(*P, int64
 			return v, nil
 		},
 		func(v int64) string { return strconv.FormatInt(v, 10) },
-		get, set,
+		proj,
 	)
 }
 
@@ -118,8 +122,7 @@ func Param[P any, V any](
 	name string,
 	decode func(string) (V, error),
 	encode func(V) string,
-	get func(P) V,
-	set func(*P, V),
+	proj func(*P) *V,
 ) PathBuilder[P] {
 	if b.err != nil {
 		return b
@@ -128,8 +131,8 @@ func Param[P any, V any](
 		b.err = fmt.Errorf("router: invalid param name %q", name)
 		return b
 	}
-	if decode == nil || encode == nil || get == nil || set == nil {
-		b.err = fmt.Errorf("router: param %q requires non-nil decode, encode, get, and set functions", name)
+	if decode == nil || encode == nil || !validProjection(proj) {
+		b.err = fmt.Errorf("router: param %q requires non-nil decode, encode, and projection functions", name)
 		return b
 	}
 	return b.appendSeg(segmentSpec[P]{
@@ -140,17 +143,17 @@ func Param[P any, V any](
 			if err != nil {
 				return err
 			}
-			set(p, v)
+			*proj(p) = v
 			return nil
 		},
 		encode: func(p P) string {
-			return escapeSegment(encode(get(p)))
+			return escapeSegment(encode(*proj(&p)))
 		},
 	})
 }
 
 // Rest appends a trailing wildcard rest segment matching zero or more remaining path segments.
-func (b PathBuilder[P]) Rest(name string, get func(P) string, set func(*P, string)) PathBuilder[P] {
+func (b PathBuilder[P]) Rest(name string, proj func(*P) *string) PathBuilder[P] {
 	if b.err != nil {
 		return b
 	}
@@ -158,19 +161,19 @@ func (b PathBuilder[P]) Rest(name string, get func(P) string, set func(*P, strin
 		b.err = fmt.Errorf("router: invalid rest param name %q", name)
 		return b
 	}
-	if get == nil || set == nil {
-		b.err = fmt.Errorf("router: rest param %q requires non-nil get and set functions", name)
+	if !validProjection(proj) {
+		b.err = fmt.Errorf("router: rest param %q requires non-nil projection", name)
 		return b
 	}
 	return b.appendSeg(segmentSpec[P]{
 		kind: segRest,
 		name: name,
 		decode: func(p *P, raw string) error {
-			set(p, raw)
+			*proj(p) = raw
 			return nil
 		},
 		encode: func(p P) string {
-			v := strings.Trim(get(p), "/")
+			v := *proj(&p)
 			if v == "" {
 				return ""
 			}
@@ -208,6 +211,14 @@ func resolveLocation(baseLoc, target string) (loc string, ok bool) {
 	if err != nil {
 		return "", false
 	}
+	// A root-relative path without escapes needs only path cleaning.
+	if strings.HasPrefix(ref.Path, "/") && ref.RawPath == "" && ref.EscapedPath() == ref.Path {
+		loc = path.Clean(ref.Path)
+		if ref.RawQuery != "" {
+			loc += "?" + ref.RawQuery
+		}
+		return loc, true
+	}
 	base := &url.URL{Path: "/"}
 	if baseLoc != "" {
 		if b, err := url.Parse(baseLoc); err == nil {
@@ -226,11 +237,7 @@ func resolveLocation(baseLoc, target string) (loc string, ok bool) {
 // segmentsOfLocation extracts unescaped path segments from a URL location,
 // matching ui.Router.segmentsOf semantics (keeping %2F within its segment).
 func segmentsOfLocation(loc string) []string {
-	u, err := url.Parse(loc)
-	if err != nil {
-		return nil
-	}
-	p := strings.Trim(u.EscapedPath(), "/")
+	p := strings.Trim(pathOfLocation(loc), "/")
 	if p == "" {
 		return nil
 	}
@@ -244,20 +251,9 @@ func segmentsOfLocation(loc string) []string {
 }
 
 func pathOfLocation(loc string) string {
-	if u, err := url.Parse(loc); err == nil {
-		if ep := u.EscapedPath(); ep != "" {
-			return ep
-		}
-	}
-	if i := strings.IndexByte(loc, '?'); i >= 0 {
-		p := loc[:i]
-		if p == "" {
-			return "/"
-		}
-		return p
-	}
-	if loc == "" {
+	p, _, _ := strings.Cut(loc, "?")
+	if p == "" {
 		return "/"
 	}
-	return loc
+	return p
 }
