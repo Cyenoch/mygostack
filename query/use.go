@@ -124,6 +124,34 @@ func (r *Result[V]) Refetch() {
 	}
 }
 
+type pubKind uint8
+
+const (
+	pubNone pubKind = iota
+	pubEntry
+	pubKeepPrev
+	pubPlaceholder
+)
+
+type dataPubState[K comparable, V any] struct {
+	kind    pubKind
+	entry   *entry[K, V]
+	dataVer uint64
+}
+
+func (a dataPubState[K, V]) sameValueSource(b dataPubState[K, V]) bool {
+	if a.kind == pubNone && b.kind == pubNone {
+		return true
+	}
+	if a.kind == pubPlaceholder && b.kind == pubPlaceholder {
+		return a.entry == b.entry
+	}
+	if (a.kind == pubEntry || a.kind == pubKeepPrev) && (b.kind == pubEntry || b.kind == pubKeepPrev) {
+		return a.entry != nil && a.entry == b.entry && a.dataVer == b.dataVer
+	}
+	return false
+}
+
 type observer[K comparable, V any] struct {
 	client *Client
 	def    *QueryDef[K, V]
@@ -143,12 +171,17 @@ type observer[K comparable, V any] struct {
 	syncScheduled atomic.Bool
 
 	// Guarded by client.mu (bound also mirrored for UI-thread poll check).
-	bound    bool
-	boundAt  atomic.Bool
-	curKey   K
-	curEntry *entry[K, V]
-	hasPrev  bool
-	prevData V
+	bound       bool
+	boundAt     atomic.Bool
+	curKey      K
+	curEntry    *entry[K, V]
+	hasPrev     bool
+	prevData    V
+	prevEntry   *entry[K, V]
+	prevDataVer uint64
+
+	// Owned by UI thread.
+	pub dataPubState[K, V]
 }
 
 func (o *observer[K, V]) isActiveObserver() bool {
@@ -185,20 +218,29 @@ func (o *observer[K, V]) syncFromEntry() {
 		paused        bool
 		isPlaceholder bool
 		tryPlacehold  bool
+		desired       dataPubState[K, V]
+		boundEntry    *entry[K, V]
 		hasPrev       = o.hasPrev
 		prevData      = o.prevData
+		prevEntry     = o.prevEntry
+		prevDataVer   = o.prevDataVer
 	)
 	if o.bound && o.curEntry != nil {
 		e := o.curEntry
+		boundEntry = e
 		if e.hasData {
 			hasData = true
 			data = e.data
 			o.hasPrev = true
 			o.prevData = e.data
+			o.prevEntry = e
+			o.prevDataVer = e.dataVer
+			desired = dataPubState[K, V]{kind: pubEntry, entry: e, dataVer: e.dataVer}
 		} else if o.cfg.keepPreviousData && hasPrev {
 			hasData = true
 			data = prevData
 			isPlaceholder = true
+			desired = dataPubState[K, V]{kind: pubKeepPrev, entry: prevEntry, dataVer: prevDataVer}
 		} else if o.cfg.placeholder != nil {
 			tryPlacehold = true
 		}
@@ -214,13 +256,14 @@ func (o *observer[K, V]) syncFromEntry() {
 			hasData = true
 			data = pv
 			isPlaceholder = true
+			desired = dataPubState[K, V]{kind: pubPlaceholder, entry: boundEntry}
 		}
 	}
 
-	o.applySignals(hasData, isPlaceholder, data, err, fetching, paused)
+	o.applySignals(hasData, isPlaceholder, data, desired, err, fetching, paused)
 }
 
-func (o *observer[K, V]) applySignals(hasData, isPlaceholder bool, data V, err error, fetching, paused bool) {
+func (o *observer[K, V]) applySignals(hasData, isPlaceholder bool, data V, desired dataPubState[K, V], err error, fetching, paused bool) {
 	fetch := FetchIdle
 	if fetching {
 		fetch = FetchFetching
@@ -237,7 +280,12 @@ func (o *observer[K, V]) applySignals(hasData, isPlaceholder bool, data V, err e
 
 	phase := computePhase(hasData, isPlaceholder, fetch, err)
 
-	o.result.dataSig.Set(data)
+	if !o.pub.sameValueSource(desired) {
+		o.pub = desired
+		o.result.dataSig.Set(data)
+	} else {
+		o.pub = desired
+	}
 	o.result.hasDataSig.Set(hasData)
 	o.result.errSig.Set(err)
 	o.result.placeholderSig.Set(isPlaceholder)
@@ -246,7 +294,7 @@ func (o *observer[K, V]) applySignals(hasData, isPlaceholder bool, data V, err e
 	o.result.phaseSig.Set(phase)
 }
 
-func (o *observer[K, V]) rebindKey(key K, enabled bool) {
+func (o *observer[K, V]) rebindKey(key K, enabled, force bool) {
 	c := o.client
 	c.mu.Lock()
 	if o.disposed.Load() || c.closed.Load() {
@@ -255,7 +303,9 @@ func (o *observer[K, V]) rebindKey(key K, enabled bool) {
 		return
 	}
 	if o.bound && o.curEntry != nil && enabled && o.curKey == key {
-		if o.effectiveAct.Load() && o.curEntry.isStale(c.clock.Now(), c.staleTimeOf(o.def.spec.StaleTime)) {
+		if force {
+			o.table.invalidateEntryLocked(c, o.curEntry)
+		} else if o.effectiveAct.Load() && o.curEntry.isStale(c.clock.Now(), c.staleTimeOf(o.def.spec.StaleTime)) {
 			c.startOrJoinFlightLocked(o.table, o.curEntry, false)
 		}
 		c.unlockAndFlush()
@@ -270,15 +320,22 @@ func (o *observer[K, V]) rebindKey(key K, enabled bool) {
 		o.bound = false
 		o.boundAt.Store(false)
 		o.hasPrev = false
+		o.prevEntry = nil
+		o.prevDataVer = 0
 		var zero V
 		o.prevData = zero
 		c.unlockAndFlush()
 		o.syncPollState()
-		o.applySignals(false, false, zero, nil, false, false)
+		o.applySignals(false, false, zero, dataPubState[K, V]{kind: pubNone}, nil, false, false)
 		return
 	}
 
-	e := o.table.getOrCreateLocked(c, key)
+	e, ok := getOrCreateEntryLocked(c, o.table, key, func() bool { return o.disposed.Load() })
+	if !ok {
+		c.unlockAndFlush()
+		o.stopPoll()
+		return
+	}
 	c.cancelGCLocked(e)
 	o.bound = true
 	o.boundAt.Store(true)
@@ -286,7 +343,19 @@ func (o *observer[K, V]) rebindKey(key K, enabled bool) {
 	o.curEntry = e
 	e.observers[o] = struct{}{}
 
-	if e.activeFlight == nil && o.effectiveAct.Load() && e.isStale(c.clock.Now(), c.staleTimeOf(o.def.spec.StaleTime)) {
+	if force {
+		if e.hasData || e.activeFlight != nil {
+			e.invalidated = true
+			e.writeGen++
+			if f := e.activeFlight; f != nil {
+				f.settle(context.Canceled)
+				e.activeFlight = nil
+				e.fetching = false
+				e.paused = false
+			}
+		}
+		c.startOrJoinFlightLocked(o.table, e, false)
+	} else if e.activeFlight == nil && o.effectiveAct.Load() && e.isStale(c.clock.Now(), c.staleTimeOf(o.def.spec.StaleTime)) {
 		c.startOrJoinFlightLocked(o.table, e, false)
 	}
 	c.unlockAndFlush()
@@ -307,27 +376,6 @@ func (o *observer[K, V]) detachLocked() {
 	if len(e.observers) == 0 && e.activeFlight == nil {
 		o.client.scheduleGCLocked(o.table, e)
 	}
-}
-
-func (o *observer[K, V]) forceRefetch() {
-	c := o.client
-	c.mu.Lock()
-	if o.disposed.Load() || c.closed.Load() || !o.bound || o.curEntry == nil {
-		c.mu.Unlock()
-		return
-	}
-	e := o.curEntry
-	e.invalidated = true
-	e.writeGen++
-	if f := e.activeFlight; f != nil {
-		f.settle(context.Canceled)
-		e.activeFlight = nil
-		e.fetching = false
-		e.paused = false
-	}
-	c.startOrJoinFlightLocked(o.table, e, false)
-	c.unlockAndFlush()
-	o.syncFromEntry()
 }
 
 func (o *observer[K, V]) stopPoll() {
@@ -356,6 +404,18 @@ func (o *observer[K, V]) shouldPoll() bool {
 		o.win != nil
 }
 
+func (o *observer[K, V]) pollRefetch() {
+	c := o.client
+	c.mu.Lock()
+	if o.disposed.Load() || c.closed.Load() || !o.bound || o.curEntry == nil {
+		c.mu.Unlock()
+		return
+	}
+	c.startOrJoinFlightLocked(o.table, o.curEntry, false)
+	c.unlockAndFlush()
+	o.syncFromEntry()
+}
+
 func (o *observer[K, V]) startPoll() {
 	o.stopPoll()
 	if !o.shouldPoll() {
@@ -370,7 +430,7 @@ func (o *observer[K, V]) startPoll() {
 		meteredPause := o.cfg.pauseOnMetered && o.client.metered
 		o.client.mu.Unlock()
 		if !meteredPause {
-			o.forceRefetch()
+			o.pollRefetch()
 		}
 		o.startPoll()
 	})
@@ -425,6 +485,8 @@ func UseConditional[K comparable, V any](h Handle, def *QueryDef[K, V], keyFn fu
 	var (
 		initHasData bool
 		initData    V
+		initDataVer uint64
+		initEntry   *entry[K, V]
 		initErr     error
 		initFetch   = FetchIdle
 		initStatus  = StatusPending
@@ -435,9 +497,11 @@ func UseConditional[K comparable, V any](h Handle, def *QueryDef[K, V], keyFn fu
 	tbl := bucketOf(client, def)
 	if initOK {
 		if e, ok := tbl.entries[initKey]; ok {
+			initEntry = e
 			if e.hasData {
 				initHasData = true
 				initData = e.data
+				initDataVer = e.dataVer
 				initStatus = StatusSuccess
 			}
 			initErr = e.err
@@ -469,6 +533,11 @@ func UseConditional[K comparable, V any](h Handle, def *QueryDef[K, V], keyFn fu
 		phaseSig:       ui.NewSignal(initPhase),
 	}
 
+	var initPub dataPubState[K, V]
+	if initHasData {
+		initPub = dataPubState[K, V]{kind: pubEntry, entry: initEntry, dataVer: initDataVer}
+	}
+
 	obs := &observer[K, V]{
 		client:     client,
 		def:        def,
@@ -480,6 +549,7 @@ func UseConditional[K comparable, V any](h Handle, def *QueryDef[K, V], keyFn fu
 		activeGate: activeGate,
 		winHidden:  win.WindowHidden(),
 		winActive:  win.WindowActive(),
+		pub:        initPub,
 	}
 	res.refetchFn = func() {
 		obs.keyTick.Set(obs.keyTick.Peek() + 1)
@@ -512,12 +582,10 @@ func UseConditional[K comparable, V any](h Handle, def *QueryDef[K, V], keyFn fu
 			return keySnap{key: k, enabled: ok, tick: tick}
 		},
 		func(cur, prev keySnap) {
-			if keyMounted && cur.tick != prev.tick && cur.enabled && cur.key == prev.key {
-				obs.forceRefetch()
-				return
-			}
+			wasMounted := keyMounted
 			keyMounted = true
-			obs.rebindKey(cur.key, cur.enabled)
+			force := wasMounted && cur.tick != prev.tick && cur.enabled
+			obs.rebindKey(cur.key, cur.enabled, force)
 		},
 		func(a, b keySnap) bool {
 			return a.enabled == b.enabled && a.key == b.key && a.tick == b.tick

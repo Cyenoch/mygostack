@@ -27,6 +27,18 @@ func assertTesterClean(t *testing.T, tt *ui.Tester) {
 	}
 }
 
+func waitUntil(t *testing.T, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("timed out waiting for condition")
+}
+
 func TestBucketsFourLevelInvalidationAndGC(t *testing.T) {
 	clk := query.NewManualClock(time.Unix(1000, 0))
 	orgTag := query.NewTag[int64]("org")
@@ -758,14 +770,26 @@ func TestRound1QueryRegressions(t *testing.T) {
 		c.SetData(d, 1, any([]int{1}))
 		c.SetData(d, 1, any([]int{2}))
 
-		type nonCompErr struct{ tags []string }
+		var errCalls atomic.Int32
 		dErr := query.Define(query.Spec[int, int]{
+			Retry: query.NoRetry(),
 			Fetch: func(context.Context, int) (int, error) {
-				return 0, fmt.Errorf("wrap: %v", nonCompErr{tags: []string{"a"}})
+				errCalls.Add(1)
+				return 0, fmt.Errorf("wrap: %w", &nonCompErrWrapper{m: map[string]string{"k": "v"}})
 			},
 		})
-		// Ensure error signal also accepts uncomparable error wrapper values without panic.
-		_ = dErr
+		var res *query.Result[int]
+		tt := ui.NewTester(func() {
+			res = query.Use(c, dErr, func() int { return 1 })
+			ui.Text("err-test")
+		}, 300, 200)
+		defer assertTesterClean(t, tt)
+		waitUntil(t, func() bool { tt.Frame(); return res.Phase() == query.PhaseError })
+		res.Refetch()
+		waitUntil(t, func() bool { tt.Frame(); return errCalls.Load() >= 2 && res.Phase() == query.PhaseError })
+		if errCalls.Load() < 2 {
+			t.Fatalf("expected 2 failures with uncomparable error wrapper, got %d", errCalls.Load())
+		}
 	})
 
 	t.Run("LastObserverAndRetryContextCleanup", func(t *testing.T) {
@@ -869,6 +893,165 @@ func TestRound1QueryRegressions(t *testing.T) {
 		tt2.Advance(2 * time.Second)
 		if count.Load() != 0 || tt2.Timers() != 0 {
 			t.Fatalf("poll ran or leaked timer after Close: count=%d timers=%d", count.Load(), tt2.Timers())
+		}
+	})
+}
+
+type nonCompErrWrapper struct{ m map[string]string }
+
+func (e *nonCompErrWrapper) Error() string { return "non-comp" }
+
+func TestRound2QueryRegressions(t *testing.T) {
+	t.Run("PollingJoinsSlowFlight", func(t *testing.T) {
+		c := query.NewClient()
+		defer c.Close()
+		started := make(chan context.Context, 4)
+		release := make(chan struct{})
+		d := query.Define(query.Spec[int, int]{
+			Fetch: func(ctx context.Context, _ int) (int, error) {
+				started <- ctx
+				select {
+				case <-ctx.Done():
+					return 0, ctx.Err()
+				case <-release:
+					return 55, nil
+				}
+			},
+		})
+		tt := ui.NewTester(func() {
+			query.Use(c, d, func() int { return 1 }, query.WithRefetchInterval[int](time.Second))
+			ui.Text("poll")
+		}, 300, 200)
+		defer assertTesterClean(t, tt)
+
+		ctx := <-started
+		ensureCh := make(chan error, 1)
+		go func() { _, err := c.Ensure(t.Context(), d, 1); ensureCh <- err }()
+		waitUntil(t, func() bool { tt.Frame(); return c.WaiterCount(d, 1) == 1 })
+
+		tt.Advance(time.Second)
+		if ctx.Err() != nil {
+			t.Fatalf("poll cancelled active slow flight: %v", ctx.Err())
+		}
+		close(release)
+		if err := <-ensureCh; err != nil {
+			t.Fatalf("expected Ensure to join & succeed, got %v", err)
+		}
+	})
+
+	t.Run("CallbacksOutsideClientLock", func(t *testing.T) {
+		c := query.NewClient()
+		defer c.Close()
+		cfg := query.Define(query.Spec[int, int]{})
+		c.SetData(cfg, 1, 42)
+		tag := query.NewTag[int]("r2")
+
+		d := query.Define(query.Spec[int, int]{
+			Tags: func(k int) []query.Tag {
+				_, _ = c.GetData(cfg, 1)
+				return []query.Tag{tag.Of(k)}
+			},
+			Equal: func(a, b int) bool {
+				_, _ = c.GetData(cfg, 1)
+				return a == b
+			},
+			Retry: func(_ int, _ error) (time.Duration, bool) {
+				v, _ := c.GetData(cfg, 1)
+				return 0, v != 42
+			},
+			Fetch: func(context.Context, int) (int, error) {
+				return 0, errors.New("boom")
+			},
+		})
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := c.Ensure(t.Context(), d, 1)
+			done <- err
+		}()
+		select {
+		case <-done:
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("re-entrant Tags/Retry deadlocked Client.mu")
+		}
+		c.SetData(d, 2, 10)
+		c.SetData(d, 2, 10)
+	})
+
+	t.Run("SameBatchEnableAndRefetch", func(t *testing.T) {
+		c := query.NewClient()
+		defer c.Close()
+		enabled := ui.NewSignal(false)
+		d := query.Define(query.Spec[int, int]{
+			Fetch: func(context.Context, int) (int, error) { return 77, nil },
+		})
+		var res *query.Result[int]
+		tt := ui.NewTester(func() {
+			res = query.UseConditional(c, d, func() (int, bool) { return 1, enabled.Get() })
+			ui.Button("Enable").OnClick(func() {
+				enabled.Set(true)
+				res.Refetch()
+			})
+		}, 300, 200)
+		defer assertTesterClean(t, tt)
+
+		if err := tt.Click("Enable"); err != nil {
+			t.Fatal(err)
+		}
+		waitUntil(t, func() bool { tt.Frame(); return res.PeekData() == 77 })
+		if res.PeekData() != 77 || res.Status() != query.StatusSuccess {
+			t.Fatalf("expected enabled+refetch to bind & load 77, got data=%d phase=%s", res.PeekData(), res.Phase())
+		}
+	})
+
+	t.Run("GCTimePreservedAcrossInvalidations", func(t *testing.T) {
+		clk := query.NewManualClock(time.Now())
+		c := query.NewClient(query.ClientOptions{Clock: clk})
+		defer c.Close()
+		d := query.Define(query.Spec[int, int]{GCTime: time.Second})
+		c.SetData(d, 1, 1)
+		for range 10 {
+			clk.Advance(500 * time.Millisecond)
+			c.InvalidateFamily(d)
+		}
+		if _, ok := c.GetData(d, 1); ok {
+			t.Fatal("repeated invalidation postponed idle GC deadline indefinitely")
+		}
+	})
+
+	t.Run("DataOnlySubscriberNotWokenBySWR", func(t *testing.T) {
+		c := query.NewClient()
+		defer c.Close()
+		release := make(chan struct{})
+		defer close(release)
+		d := query.Define(query.Spec[int, int]{
+			StaleTime: time.Hour,
+			Fetch: func(ctx context.Context, _ int) (int, error) {
+				select {
+				case <-ctx.Done():
+					return 0, ctx.Err()
+				case <-release:
+					return 2, nil
+				}
+			},
+		})
+		c.SetData(d, 1, 1)
+		runs := 0
+		tt := ui.NewTester(func() {
+			res := query.Use(c, d, func() int { return 1 })
+			ui.Effect(func() {
+				_ = res.Data()
+				runs++
+			})
+			ui.Text("swr-data")
+		}, 300, 200)
+		defer assertTesterClean(t, tt)
+		tt.Frame()
+		before := runs
+		c.Invalidate(d, 1)
+		tt.Frame()
+		if runs != before {
+			t.Fatalf("SWR start woke Data-only subscriber with nil Equal: %d -> %d", before, runs)
 		}
 	})
 }

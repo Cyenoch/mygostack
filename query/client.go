@@ -138,6 +138,7 @@ type entry[K comparable, V any] struct {
 
 	hasData     bool
 	data        V
+	dataVer     uint64
 	err         error
 	updatedAt   time.Time
 	invalidated bool
@@ -202,28 +203,46 @@ func newTable[K comparable, V any](def *QueryDef[K, V]) *table[K, V] {
 	}
 }
 
-func (t *table[K, V]) getOrCreateLocked(c *Client, k K) *entry[K, V] {
+func getOrCreateEntryLocked[K comparable, V any](c *Client, t *table[K, V], k K, shouldAbort func() bool) (*entry[K, V], bool) {
 	if e, ok := t.entries[k]; ok {
-		return e
+		return e, true
+	}
+	if t.def.spec.Tags == nil {
+		e := &entry[K, V]{
+			table:     t,
+			key:       k,
+			observers: make(map[entryObserver]struct{}),
+		}
+		t.entries[k] = e
+		return e, true
+	}
+
+	tagsFn := t.def.spec.Tags
+	c.mu.Unlock()
+	tags := tagsFn(k)
+	c.mu.Lock()
+	if c.closed.Load() || (shouldAbort != nil && shouldAbort()) {
+		return nil, false
+	}
+	if e, ok := t.entries[k]; ok {
+		return e, true
 	}
 	e := &entry[K, V]{
 		table:     t,
 		key:       k,
 		observers: make(map[entryObserver]struct{}),
+		tags:      tags,
 	}
-	if t.def.spec.Tags != nil {
-		e.tags = t.def.spec.Tags(k)
-		for _, tag := range e.tags {
-			set := c.byTag[tag]
-			if set == nil {
-				set = make(map[anyEntry]struct{})
-				c.byTag[tag] = set
-			}
-			set[e] = struct{}{}
+	for _, tag := range tags {
+		set := c.byTag[tag]
+		if set == nil {
+			set = make(map[anyEntry]struct{})
+			c.byTag[tag] = set
 		}
+		set[e] = struct{}{}
 	}
 	t.entries[k] = e
-	return e
+	return e, true
 }
 
 func (t *table[K, V]) deleteEntryLocked(c *Client, e *entry[K, V]) {
@@ -552,7 +571,10 @@ func (c *Client) scheduleGCLocked[K comparable, V any](t *table[K, V], e *entry[
 	if len(e.observers) > 0 || e.activeFlight != nil || c.closed.Load() {
 		return
 	}
-	c.cancelGCLocked(e)
+	if e.gcStop != nil {
+		// Preserve the existing idle expiration deadline across repeated invalidations.
+		return
+	}
 	gcTime := c.gcTimeOf(t.def.spec.GCTime)
 	if gcTime <= 0 {
 		t.deleteEntryLocked(c, e)
@@ -566,6 +588,7 @@ func (c *Client) scheduleGCLocked[K comparable, V any](t *table[K, V], e *entry[
 		if c.closed.Load() || e.gcGen != token || len(e.observers) > 0 || e.activeFlight != nil {
 			return
 		}
+		e.gcStop = nil
 		if cur, ok := t.entries[e.key]; ok && cur == e {
 			t.deleteEntryLocked(c, e)
 		}
@@ -646,8 +669,10 @@ func (c *Client) launchFetchAttempt[K comparable, V any](t *table[K, V], e *entr
 			val, err = fetchFn(f.ctx, key)
 		}()
 
-		c.mu.Lock()
-		if c.closed.Load() || e.activeFlight != f || f.startWriteGen != e.writeGen || f.ctx.Err() != nil {
+		retireIfStale := func() bool {
+			if !c.closed.Load() && e.activeFlight == f && f.startWriteGen == e.writeGen && f.ctx.Err() == nil {
+				return false
+			}
 			if e.activeFlight == f {
 				f.settle(f.ctx.Err())
 				e.activeFlight = nil
@@ -658,12 +683,29 @@ func (c *Client) launchFetchAttempt[K comparable, V any](t *table[K, V], e *entr
 				}
 			}
 			c.unlockAndFlush()
+			return true
+		}
+
+		c.mu.Lock()
+		if retireIfStale() {
 			return
 		}
 
 		if err == nil {
-			if !(e.hasData && t.def.equal != nil && t.def.equal(e.data, val)) {
+			same := false
+			if e.hasData && t.def.equal != nil {
+				prevData := e.data
+				equalFn := t.def.equal
+				c.mu.Unlock()
+				same = equalFn(prevData, val)
+				c.mu.Lock()
+				if retireIfStale() {
+					return
+				}
+			}
+			if !e.hasData || !same {
 				e.data = val
+				e.dataVer++
 			}
 			e.hasData = true
 			e.err = nil
@@ -681,9 +723,16 @@ func (c *Client) launchFetchAttempt[K comparable, V any](t *table[K, V], e *entr
 			return
 		}
 
-		// Failure path: check retry policy.
-		f.retryAttempt++
-		delay, shouldRetry := c.retryPolicyOf(t.def.spec.Retry)(f.retryAttempt, err)
+		// Failure path: invoke Retry policy strictly outside Client.mu to avoid re-entrant deadlocks.
+		nextAttempt := f.retryAttempt + 1
+		policy := c.retryPolicyOf(t.def.spec.Retry)
+		c.mu.Unlock()
+		delay, shouldRetry := policy(nextAttempt, err)
+		c.mu.Lock()
+		if retireIfStale() {
+			return
+		}
+		f.retryAttempt = nextAttempt
 		if shouldRetry {
 			if !c.online {
 				f.state = flightPaused
@@ -786,15 +835,41 @@ func (c *Client) SetData[K comparable, V any](def *QueryDef[K, V], key K, val V)
 		return
 	}
 	tbl := bucketOf(c, def)
-	e := tbl.getOrCreateLocked(c, key)
+	e, ok := getOrCreateEntryLocked(c, tbl, key, nil)
+	if !ok {
+		c.mu.Unlock()
+		return
+	}
+	same := false
+	for e.hasData && def.equal != nil {
+		snapVer := e.dataVer
+		snapData := e.data
+		c.mu.Unlock()
+		eq := def.equal(snapData, val)
+		c.mu.Lock()
+		if c.closed.Load() {
+			c.mu.Unlock()
+			return
+		}
+		e, ok = getOrCreateEntryLocked(c, tbl, key, nil)
+		if !ok {
+			c.mu.Unlock()
+			return
+		}
+		if !e.hasData || e.dataVer == snapVer {
+			same = eq
+			break
+		}
+	}
 	c.cancelGCLocked(e)
 	e.writeGen++
 	if f := e.activeFlight; f != nil {
 		f.settleSuccess(val)
 		e.activeFlight = nil
 	}
-	if !(e.hasData && def.equal != nil && def.equal(e.data, val)) {
+	if !e.hasData || !same {
 		e.data = val
+		e.dataVer++
 	}
 	e.hasData = true
 	e.err = nil
@@ -924,7 +999,11 @@ func (c *Client) Prefetch[K comparable, V any](ctx context.Context, def *QueryDe
 		return
 	}
 	tbl := bucketOf(c, def)
-	e := tbl.getOrCreateLocked(c, key)
+	e, ok := getOrCreateEntryLocked(c, tbl, key, nil)
+	if !ok || !c.online || (c.opts.SkipPrefetchMetered && c.metered) {
+		c.mu.Unlock()
+		return
+	}
 	if !e.isStale(c.clock.Now(), c.staleTimeOf(def.spec.StaleTime)) {
 		if len(e.observers) == 0 && e.activeFlight == nil {
 			c.scheduleGCLocked(tbl, e)
@@ -976,7 +1055,12 @@ func (c *Client) Ensure[K comparable, V any](ctx context.Context, def *QueryDef[
 		return zero, context.Canceled
 	}
 	tbl := bucketOf(c, def)
-	e := tbl.getOrCreateLocked(c, key)
+	e, ok := getOrCreateEntryLocked(c, tbl, key, nil)
+	if !ok {
+		c.mu.Unlock()
+		var zero V
+		return zero, context.Canceled
+	}
 	if !e.isStale(c.clock.Now(), c.staleTimeOf(def.spec.StaleTime)) {
 		val := e.data
 		c.mu.Unlock()
