@@ -53,6 +53,8 @@ type Form struct {
 	validators []func(*ErrorSink)
 
 	submitGen    uint64
+	validateGen  uint64
+	settlingIdle bool
 	submitCancel context.CancelFunc
 	pendingFn    func(context.Context) error
 	submitWin    viewHost
@@ -202,6 +204,7 @@ func (f *Form) FocusFirstError() bool {
 
 // CancelSubmit cancels any in-progress validation wait or submission context and returns to FormIdle.
 func (f *Form) CancelSubmit() {
+	f.validateGen++
 	f.submitGen++
 	if f.submitCancel != nil {
 		f.submitCancel()
@@ -242,6 +245,7 @@ func (f *Form) Submit(fn func(ctx context.Context) error) bool {
 
 	anyInvalid, anyValidating, anyIdle := f.aggregateActivePhases()
 	if anyValidating {
+		f.validateGen++
 		f.pendingFn = fn
 		f.phase.Set(FormValidating)
 		return true
@@ -292,21 +296,33 @@ func (f *Form) runCrossValidators() bool {
 }
 
 func (f *Form) onFieldSettled() {
-	if f.phase.Peek() != FormValidating {
+	if f.phase.Peek() != FormValidating || f.settlingIdle {
 		return
 	}
+	myValGen := f.validateGen
 	anyInvalid, anyValidating, anyIdle := f.aggregateActivePhases()
 	if anyValidating {
 		return
 	}
 	if anyIdle && !anyInvalid {
-		// Revalidate newly appended or unblurred idle leaves before accepting submission.
-		f.visitActiveLeaves(func(leaf fieldNode) bool {
-			if leaf.statusValue().Phase == FieldIdle {
-				leaf.validateSyncAndFlush(true)
-			}
-			return true
-		})
+		// Revalidate newly appended or unblurred idle leaves; suppress re-entrant settle
+		// so a synchronous unbound async validator cannot consume pendingFn prematurely.
+		func() {
+			f.settlingIdle = true
+			defer func() { f.settlingIdle = false }()
+			f.visitActiveLeaves(func(leaf fieldNode) bool {
+				if f.phase.Peek() != FormValidating || f.validateGen != myValGen {
+					return false
+				}
+				if leaf.statusValue().Phase == FieldIdle {
+					leaf.validateSyncAndFlush(true)
+				}
+				return true
+			})
+		}()
+		if f.phase.Peek() != FormValidating || f.validateGen != myValGen {
+			return
+		}
 		anyInvalid, anyValidating, anyIdle = f.aggregateActivePhases()
 		if anyValidating {
 			return
@@ -315,7 +331,11 @@ func (f *Form) onFieldSettled() {
 	if !f.runCrossValidators() {
 		anyInvalid = true
 	}
+	if f.phase.Peek() != FormValidating || f.validateGen != myValGen {
+		return
+	}
 	if anyInvalid || anyIdle {
+		f.validateGen++
 		f.pendingFn = nil
 		f.phase.Set(FormIdle)
 		if anyInvalid {
@@ -323,6 +343,7 @@ func (f *Form) onFieldSettled() {
 		}
 		return
 	}
+	f.validateGen++
 	fn := f.pendingFn
 	f.pendingFn = nil
 	f.beginSubmit(fn)

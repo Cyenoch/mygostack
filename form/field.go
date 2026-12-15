@@ -432,21 +432,16 @@ func (f *Field[T]) handleValueChanged(v T) {
 	f.hasHandled = true
 	f.touched.Set(true)
 
-	// Any value edit immediately invalidates prior pending debounce/async validations,
-	// even if currentMode != ValidateOnChange (prevents stale Blur async from overwriting).
+	// Any value edit immediately invalidates prior pending, server, or cached Valid/Invalid state,
+	// even if currentMode != ValidateOnChange (prevents stale Blur/Valid from submitting edited values).
 	wasPending := f.isPendingStatus()
 	f.cancelPending()
-	if wasPending {
+	if f.status.Peek().Phase != FieldIdle {
 		f.status.Set(FieldStatus{Phase: FieldIdle})
 	}
 
 	if f.form != nil {
 		f.form.onFieldEdited()
-	}
-
-	// Editing a field clears any prior server-returned error immediately.
-	if st := f.status.Peek(); st.Source == ErrorServer {
-		f.status.Set(FieldStatus{Phase: FieldIdle})
 	}
 
 	if f.currentMode() == ValidateOnChange {

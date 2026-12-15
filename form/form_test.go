@@ -929,6 +929,96 @@ func TestRound2FormRegressions(t *testing.T) {
 	})
 }
 
+func TestRound3FormRegressions(t *testing.T) {
+	t.Run("UnboundAsyncRowAddedDuringValidationSingleSubmit", func(t *testing.T) {
+		type itemRow struct {
+			form.RowScope
+			v *form.Field[int]
+		}
+		makeItem := func(i int) *itemRow {
+			r := &itemRow{}
+			r.v = form.NewField(&r.RowScope, i, form.WithAsyncValidate(func(context.Context, int) (string, error) {
+				return "", nil
+			}, 0))
+			return r
+		}
+		fm := form.New()
+		arr := form.NewArrayField(fm, []int{}, makeItem)
+		release := make(chan struct{})
+		postStarted := make(chan struct{}, 2)
+		postDone := make(chan struct{})
+		defer close(postDone)
+
+		other := form.NewField(fm, "ok", form.WithAsyncValidate(func(context.Context, string) (string, error) {
+			<-release
+			return "", nil
+		}, 0))
+		tt := ui.NewTester(func() { form.BindField(other); ui.Text("virtual-row") }, 300, 200)
+		defer assertTesterClean(t, tt)
+
+		fm.Submit(func(context.Context) error {
+			postStarted <- struct{}{}
+			<-postDone
+			return nil
+		})
+		arr.Append(makeItem(1))
+		close(release)
+
+		deadline := time.Now().Add(time.Second)
+		for len(postStarted) == 0 && time.Now().Before(deadline) {
+			tt.Frame()
+			time.Sleep(time.Millisecond)
+		}
+		if len(postStarted) != 1 {
+			t.Fatalf("expected single POST start, got %d", len(postStarted))
+		}
+		if fm.PeekPhase() != form.FormSubmitting {
+			t.Fatalf("expected FormSubmitting while POST still blocked, got %v", fm.PeekPhase())
+		}
+		if fm.Submit(nil) {
+			t.Fatal("duplicate Submit succeeded while POST was still in flight")
+		}
+	})
+
+	t.Run("AlreadyValidEditedInOnBlurModeRevalidatedBeforeSubmit", func(t *testing.T) {
+		fm := form.New(form.FormOptions{RevalidateMode: form.ValidateOnBlur})
+		name := form.NewField(fm, "valid", form.WithValidate(func(s string) string {
+			if s == "" {
+				return "required"
+			}
+			return ""
+		}))
+		release := make(chan struct{})
+		other := form.NewField(fm, "other", form.WithAsyncValidate(func(context.Context, string) (string, error) {
+			<-release
+			return "", nil
+		}, 0))
+		tt := ui.NewTester(func() { form.BindField(name); form.BindField(other); ui.Text("onblur-edit") }, 300, 200)
+		defer assertTesterClean(t, tt)
+
+		var sent atomic.Bool
+		fm.Submit(func(context.Context) error { sent.Store(true); return nil })
+		if name.PeekStatus().Phase != form.FieldValid || fm.PeekPhase() != form.FormValidating {
+			t.Fatalf("unexpected initial state: name=%v form=%v", name.PeekStatus(), fm.PeekPhase())
+		}
+
+		// Editing an already-valid field under ValidateOnBlur must invalidate old FieldValid immediately.
+		name.Set("")
+		if name.PeekStatus().Phase != form.FieldIdle {
+			t.Fatalf("expected name invalidated to FieldIdle on edit, got %v", name.PeekStatus().Phase)
+		}
+		close(release)
+		deadline := time.Now().Add(time.Second)
+		for fm.IsSubmitting() && time.Now().Before(deadline) {
+			tt.Frame()
+			time.Sleep(time.Millisecond)
+		}
+		if sent.Load() || name.PeekStatus().Phase != form.FieldInvalid {
+			t.Fatalf("submitted invalid edited field: sent=%v name=%v form=%v", sent.Load(), name.PeekStatus(), fm.PeekPhase())
+		}
+	})
+}
+
 func BenchmarkFormFieldSetAndValidate(b *testing.B) {
 	f := form.New(form.FormOptions{
 		InitialMode:    form.ValidateOnChange,
