@@ -55,12 +55,21 @@ type Spec[K comparable, V any] struct {
 // QueryDef identifies a query family by pointer. A copy is a distinct family.
 // The zero value supports SetData and GetData without a fetch function.
 type QueryDef[K comparable, V any] struct {
-	spec Spec[K, V]
+	spec        Spec[K, V]
+	placeholder Placeholder[V]
 }
 
 // Define creates a query family. Reuse the returned pointer across calls.
 func Define[K comparable, V any](spec Spec[K, V]) *QueryDef[K, V] {
 	return &QueryDef[K, V]{spec: spec}
+}
+
+// WithPlaceholder returns a new query family with a default UI-thread fallback.
+// Keep the returned pointer, e.g. notes := Define(spec).WithPlaceholder(fn).
+// A subscription can override the fallback with WithPlaceholder, including nil.
+func (d QueryDef[K, V]) WithPlaceholder(fn func() V) *QueryDef[K, V] {
+	d.placeholder = fn
+	return &d
 }
 
 // Name returns the debug name of this query definition.

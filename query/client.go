@@ -118,23 +118,27 @@ type entryObserver interface {
 	pausesOnMetered() bool
 }
 
+type cachedValue[V any] struct {
+	hasData     bool
+	data        V
+	err         error
+	updatedAt   time.Time
+	invalidated bool
+}
+
 type entry[K comparable, V any] struct {
 	table *table[K, V]
 	key   K
 
-	hasData     bool
-	data        V
-	dataVer     uint64
-	err         error
-	updatedAt   time.Time
-	invalidated bool
-	fetch       FetchStatus
-
+	cachedValue[V]
+	dataVer      uint64
+	fetch        FetchStatus
 	writeGen     uint64
 	gcGen        uint64
 	activeFlight *flight[V]
 	gcStop       func() bool
-	observers    map[entryObserver]struct{}
+	observers    map[entryObserver]uint64 // Write generation accepted as fresh on binding.
+	previousFor  map[*observer[K, V]]struct{}
 	tags         []Tag
 }
 
@@ -188,34 +192,28 @@ func newTable[K comparable, V any](def *QueryDef[K, V]) *table[K, V] {
 	}
 }
 
+// getOrCreateEntryLocked returns the entry and whether this call created it.
+// A nil entry signals that the operation was aborted while computing tags.
 func getOrCreateEntryLocked[K comparable, V any](c *Client, t *table[K, V], k K, shouldAbort func() bool) (*entry[K, V], bool) {
 	if e, ok := t.entries[k]; ok {
-		return e, true
+		return e, false
 	}
-	if t.def.spec.Tags == nil {
-		e := &entry[K, V]{
-			table:     t,
-			key:       k,
-			observers: make(map[entryObserver]struct{}),
+	var tags []Tag
+	if tagsFn := t.def.spec.Tags; tagsFn != nil {
+		c.mu.Unlock()
+		tags = tagsFn(k)
+		c.mu.Lock()
+		if c.closed.Load() || (shouldAbort != nil && shouldAbort()) {
+			return nil, false
 		}
-		t.entries[k] = e
-		return e, true
-	}
-
-	tagsFn := t.def.spec.Tags
-	c.mu.Unlock()
-	tags := tagsFn(k)
-	c.mu.Lock()
-	if c.closed.Load() || (shouldAbort != nil && shouldAbort()) {
-		return nil, false
-	}
-	if e, ok := t.entries[k]; ok {
-		return e, true
+		if e, ok := t.entries[k]; ok {
+			return e, false
+		}
 	}
 	e := &entry[K, V]{
 		table:     t,
 		key:       k,
-		observers: make(map[entryObserver]struct{}),
+		observers: make(map[entryObserver]uint64),
 		tags:      tags,
 	}
 	for _, tag := range tags {
@@ -682,7 +680,7 @@ func (c *Client) launchFetchAttempt[K comparable, V any](t *table[K, V], e *entr
 
 		c.mu.Lock()
 		defer c.unlockAndFlush()
-		if e.activeFlight != f || e.writeGen != f.startWriteGen {
+		if e.activeFlight != f {
 			return
 		}
 		if retry {
@@ -703,7 +701,8 @@ func (c *Client) launchFetchAttempt[K comparable, V any](t *table[K, V], e *entr
 			return
 		}
 		if err == nil {
-			e.store(val, same, c.clock.Now())
+			// A rollback can restore different data while this fetch is running.
+			e.store(val, same && e.writeGen == f.startWriteGen, c.clock.Now())
 		} else {
 			var zero V
 			e.err = err
@@ -715,6 +714,7 @@ func (c *Client) launchFetchAttempt[K comparable, V any](t *table[K, V], e *entr
 }
 
 func (e *entry[K, V]) store(val V, same bool, now time.Time) {
+	e.writeGen++
 	if !same {
 		e.data = val
 		e.dataVer++
@@ -771,16 +771,44 @@ func (c *Client) GetData[K comparable, V any](def *QueryDef[K, V], key K) (V, bo
 // against stale in-flight fetches, and notifies UI observers. Clone mutable
 // storage before updating it. Values are shared by all readers.
 func (c *Client) SetData[K comparable, V any](def *QueryDef[K, V], key K, val V) {
+	c.setData(def, key, val, false)
+}
+
+// SetDataRollback writes val like SetData and returns an idempotent undo for
+// Mutation.OnMutate. Undo restores the prior value and freshness, or clears
+// missing data. A later write, successful fetch, invalidation, cancellation or
+// eviction supersedes it. Closed clients and invalid map keys return a no-op.
+func (c *Client) SetDataRollback[K comparable, V any](def *QueryDef[K, V], key K, val V) func() {
+	if c != nil && def != nil && validKey(key) {
+		if undo := c.setData(def, key, val, true); undo != nil {
+			return undo
+		}
+	}
+	return func() {}
+}
+
+// Interface keys can hold incomparable values. Test only the comparison here,
+// before taking Client.mu, so invalid keys cannot mask callback panics.
+func validKey[K comparable](key K) (valid bool) {
+	defer func() {
+		if recover() != nil {
+			valid = false
+		}
+	}()
+	return key == key
+}
+
+func (c *Client) setData[K comparable, V any](def *QueryDef[K, V], key K, val V, optimistic bool) func() {
 	c.mu.Lock()
 	if c.closed.Load() {
 		c.mu.Unlock()
-		return
+		return nil
 	}
 	tbl := bucketOf(c, def)
-	e, ok := getOrCreateEntryLocked(c, tbl, key, nil)
-	if !ok {
+	e, created := getOrCreateEntryLocked(c, tbl, key, nil)
+	if e == nil {
 		c.mu.Unlock()
-		return
+		return nil
 	}
 	same := false
 	for e.hasData && def.spec.Equal != nil {
@@ -792,26 +820,88 @@ func (c *Client) SetData[K comparable, V any](def *QueryDef[K, V], key K, val V)
 		c.mu.Lock()
 		if c.closed.Load() {
 			c.mu.Unlock()
-			return
+			return nil
 		}
-		e, ok = getOrCreateEntryLocked(c, tbl, key, nil)
-		if !ok {
+		e, created = getOrCreateEntryLocked(c, tbl, key, nil)
+		if e == nil {
 			c.mu.Unlock()
-			return
+			return nil
 		}
-		if e == origEntry && (!e.hasData || e.dataVer == snapVer) {
+		if e == origEntry && e.dataVer == snapVer {
 			same = eq
 			break
 		}
 	}
 	c.cancelGCLocked(e)
-	e.writeGen++
-	e.store(val, same, c.clock.Now())
-	e.enqueueObservers(c)
-	if len(e.observers) == 0 {
-		c.scheduleGCLocked(tbl, e)
+	var before rollbackSnapshot[V]
+	if optimistic {
+		before = rollbackSnapshot[V]{value: e.cachedValue, dataVer: e.dataVer, created: created, interrupted: e.fetch != FetchIdle}
 	}
+	e.store(val, same, c.clock.Now())
+	gen := e.writeGen
+	e.enqueueObservers(c)
+	c.scheduleGCLocked(tbl, e)
 	c.unlockAndFlush()
+	if optimistic {
+		return e.rollback(c, gen, before)
+	}
+	return nil
+}
+
+type rollbackSnapshot[V any] struct {
+	value       cachedValue[V]
+	dataVer     uint64
+	created     bool
+	interrupted bool
+}
+
+func (e *entry[K, V]) needsRollbackFetch(c *Client, gen uint64, interrupted bool) bool {
+	if e.activeFlight != nil || len(e.observers) == 0 {
+		return false
+	}
+	if interrupted || !e.hasData {
+		return (interrupted || e.err == nil) && e.hasActiveObserver()
+	}
+	// A fresh draft can suppress the refresh normally triggered on binding.
+	for obs, freshGen := range e.observers {
+		if freshGen == gen && obs.isActiveObserver() {
+			return e.isStale(c.clock.Now(), c.staleTimeOf(e.table.def.spec.StaleTime))
+		}
+	}
+	return false
+}
+
+func (e *entry[K, V]) rollback(c *Client, gen uint64, before rollbackSnapshot[V]) func() {
+	return func() {
+		c.mu.Lock()
+		defer c.unlockAndFlush()
+		if c.closed.Load() || e.table.entries[e.key] != e || e.writeGen != gen {
+			return
+		}
+		// Equal writes share the previous version, including its placeholders.
+		if e.dataVer != before.dataVer {
+			for o := range e.previousFor {
+				if o.prevDataVer == e.dataVer {
+					o.clearPreviousLocked()
+					if o.curEntry != e {
+						c.enqueueNotifyLocked(o)
+					}
+				}
+			}
+			e.dataVer++
+		}
+		e.writeGen++
+		e.cachedValue = before.value
+		if before.created && len(e.observers) == 0 && e.activeFlight == nil {
+			e.table.deleteEntryLocked(c, e)
+			return
+		}
+		if e.needsRollbackFetch(c, gen, before.interrupted) {
+			c.startOrJoinFlightLocked(e.table, e, false)
+			return
+		}
+		e.enqueueObservers(c)
+	}
 }
 
 // Invalidate marks (def, key) stale in O(1), retires any in-flight stale fetch, and
@@ -932,8 +1022,8 @@ func (c *Client) Prefetch[K comparable, V any](ctx context.Context, def *QueryDe
 		return
 	}
 	tbl := bucketOf(c, def)
-	e, ok := getOrCreateEntryLocked(c, tbl, key, abort)
-	if !ok {
+	e, _ := getOrCreateEntryLocked(c, tbl, key, abort)
+	if e == nil {
 		c.mu.Unlock()
 		return
 	}
@@ -983,8 +1073,8 @@ func (c *Client) Ensure[K comparable, V any](ctx context.Context, def *QueryDef[
 		return zero, context.Canceled
 	}
 	tbl := bucketOf(c, def)
-	e, ok := getOrCreateEntryLocked(c, tbl, key, func() bool { return ctx.Err() != nil })
-	if !ok {
+	e, _ := getOrCreateEntryLocked(c, tbl, key, func() bool { return ctx.Err() != nil })
+	if e == nil {
 		c.mu.Unlock()
 		var zero V
 		if err := ctx.Err(); err != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -1417,6 +1418,39 @@ func TestPlaceholderMountAndSameKeyRefresh(t *testing.T) {
 	}
 }
 
+func TestDefinitionPlaceholderAndOverrides(t *testing.T) {
+	c := query.NewClient()
+	defer c.Close()
+	c.SetOnline(false)
+	base := query.Define(query.Spec[int, string]{})
+	d := base.WithPlaceholder(func() string { return "default" })
+	override := query.WithPlaceholder(func() string { return "local" })
+	key := func() int { return 1 }
+	enabled := func() (int, bool) { return 1, true }
+	var defaults, overrides, pending []*query.Result[string]
+	tt := ui.NewTester(func() {
+		defaults = []*query.Result[string]{query.UseKey(c, d, 1), query.Use(c, d, key), query.UseConditional(c, d, enabled)}
+		overrides = []*query.Result[string]{override.UseKey(c, d, 1), override.Use(c, d, key), override.UseConditional(c, d, enabled)}
+		pending = []*query.Result[string]{query.UseKey(c, base, 1), query.UseConditional(c, d, nil), query.WithPlaceholder[string](nil).UseKey(c, d, 1)}
+	}, 300, 200)
+	defer assertTesterClean(t, tt)
+	for want, group := range map[string][]*query.Result[string]{"default": defaults, "local": overrides} {
+		for i, q := range group {
+			if q.Phase() != query.PhasePlaceholder || q.PeekData() != want {
+				t.Errorf("subscription %d: got %q (%v), want %q", i, q.PeekData(), q.Phase(), want)
+			}
+		}
+	}
+	for _, q := range pending {
+		if q.HasData() || q.Phase() != query.PhaseLoading {
+			t.Errorf("unexpected fallback %q (%v)", q.PeekData(), q.Phase())
+		}
+	}
+	if _, ok := c.GetData(d, 1); ok {
+		t.Fatal("placeholder entered the shared cache")
+	}
+}
+
 func TestPollingStopsOnMeteredAndHiddenWindows(t *testing.T) {
 	c := query.NewClient()
 	defer c.Close()
@@ -1447,6 +1481,372 @@ func TestPollingStopsOnMeteredAndHiddenWindows(t *testing.T) {
 	check(1)
 }
 
+func TestSetDataRollbackRestoresFreshness(t *testing.T) {
+	clock := query.NewManualClock(time.Time{})
+	c := query.NewClient(query.ClientOptions{Clock: clock})
+	defer c.Close()
+	d := query.Define(query.Spec[int, int]{StaleTime: time.Minute})
+	c.SetOnline(false)
+	c.SetData(d, 1, 0)
+	clock.Advance(45 * time.Second)
+	undo := c.SetDataRollback(d, 1, 2)
+	undo()
+	if v, err := c.Ensure(t.Context(), d, 1); err != nil || v != 0 {
+		t.Fatalf("expected fresh zero value, got %d, %v", v, err)
+	}
+	clock.Advance(15 * time.Second)
+	if _, err := c.Ensure(t.Context(), d, 1); err != query.ErrOffline {
+		t.Fatalf("rollback extended freshness: %v", err)
+	}
+	c.SetData(d, 1, 3)
+	c.Invalidate(d, 1)
+	c.SetDataRollback(d, 1, 4)()
+	if _, err := c.Ensure(t.Context(), d, 1); err != query.ErrOffline {
+		t.Fatalf("rollback lost invalidation: %v", err)
+	}
+}
+
+func TestSetDataRollbackMissing(t *testing.T) {
+	c := query.NewClient()
+	defer c.Close()
+	d := query.Define(query.Spec[int, string]{})
+	undo := c.SetDataRollback(d, 1, "new")
+	undo()
+	c.InvalidateWhere(d, func(k int) bool {
+		t.Fatalf("synthetic key %d survived rollback", k)
+		return false
+	})
+	c.SetOnline(false)
+	key := ui.NewSignal(1)
+	var q *query.Result[string]
+	tt := ui.NewTester(func() { q = query.Use(c, d, key.Get, query.KeepPreviousData()) }, 300, 200)
+	defer assertTesterClean(t, tt)
+	undo = c.SetDataRollback(d, 1, "draft")
+	tt.Frame()
+	if q.PeekData() != "draft" || q.Phase() != query.PhaseReady {
+		t.Fatalf("optimistic result = %q (%v)", q.PeekData(), q.Phase())
+	}
+	undo()
+	tt.Frame()
+	if _, ok := c.GetData(d, 1); ok || q.HasData() || q.Phase() != query.PhaseLoading {
+		t.Fatalf("missing key after rollback: cached=%v, result=%q (%v)", ok, q.PeekData(), q.Phase())
+	}
+	if q.FetchStatus() != query.FetchPaused {
+		t.Fatalf("offline rollback: %v", q.FetchStatus())
+	}
+	key.Set(2)
+	tt.Frame()
+	c.SetData(d, 1, "published")
+	key.Set(3)
+	tt.Frame()
+	if q.HasData() {
+		t.Fatalf("rolled-back value resurfaced on key change: %q", q.PeekData())
+	}
+	key.Set(1)
+	tt.Frame()
+	if q.PeekData() != "published" {
+		t.Fatal("rollback detached the subscriber")
+	}
+}
+
+func TestSetDataRollbackRestartsObservedLoad(t *testing.T) {
+	for _, mode := range []string{"initial", "equal refresh", "mount after write"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c := query.NewClient()
+				defer c.Close()
+				var calls int
+				d := query.Define(query.Spec[int, string]{
+					StaleTime: time.Hour,
+					Equal:     func(a, b string) bool { return a == b },
+					Fetch: func(ctx context.Context, _ int) (string, error) {
+						calls++
+						if calls == 1 && mode != "mount after write" {
+							<-ctx.Done()
+							return "", ctx.Err()
+						}
+						return "server", nil
+					},
+				})
+				var undo func()
+				if mode == "mount after write" {
+					undo = c.SetDataRollback(d, 1, "draft")
+				} else if mode == "equal refresh" {
+					c.SetData(d, 1, "draft")
+				}
+				var q *query.Result[string]
+				tt := ui.NewTester(func() { q = query.UseKey(c, d, 1) }, 300, 200)
+				defer assertTesterClean(t, tt)
+				if mode == "equal refresh" {
+					q.Refetch()
+					tt.Frame()
+				}
+				synctest.Wait()
+				if undo == nil {
+					undo = c.SetDataRollback(d, 1, "draft")
+				}
+				undo()
+				synctest.Wait()
+				tt.Frame()
+				if q.PeekData() != "server" || q.Phase() != query.PhaseReady {
+					t.Fatalf("after rollback: %q (%s), fetches=%d", q.PeekData(), q.Phase(), calls)
+				}
+			})
+		})
+	}
+}
+
+func TestSetDataRollbackRefreshesStaleLateMount(t *testing.T) {
+	for _, mode := range []string{"invalidated", "expired"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c := query.NewClient()
+				defer c.Close()
+				var calls int
+				d := query.Define(query.Spec[int, string]{
+					StaleTime: time.Minute,
+					Fetch: func(context.Context, int) (string, error) {
+						calls++
+						return "server", nil
+					},
+				})
+				c.SetData(d, 1, "original")
+				if mode == "invalidated" {
+					c.Invalidate(d, 1)
+				} else {
+					time.Sleep(time.Minute)
+				}
+				undo := c.SetDataRollback(d, 1, "draft")
+				var q *query.Result[string]
+				tt := ui.NewTester(func() { q = query.UseKey(c, d, 1) }, 300, 200)
+				defer assertTesterClean(t, tt)
+				if q.PeekData() != "draft" || q.Phase() != query.PhaseReady {
+					t.Fatalf("mounted on %q (%s)", q.PeekData(), q.Phase())
+				}
+				undo()
+				synctest.Wait()
+				tt.Frame()
+				if calls != 1 || q.PeekData() != "server" || q.Phase() != query.PhaseReady {
+					t.Fatalf("after rollback: %q (%s), fetches=%d", q.PeekData(), q.Phase(), calls)
+				}
+			})
+		})
+	}
+}
+
+func TestSetDataRollbackKeepsAlreadyPublishedPreviousKey(t *testing.T) {
+	c := query.NewClient()
+	defer c.Close()
+	c.SetOnline(false)
+	d := query.Define(query.Spec[int, string]{Equal: func(a, b string) bool { return a == b }})
+	c.SetData(d, 1, "original")
+	key := ui.NewSignal(1)
+	var q *query.Result[string]
+	tt := ui.NewTester(func() { q = query.Use(c, d, key.Get, query.KeepPreviousData()) }, 300, 200)
+	defer assertTesterClean(t, tt)
+	key.Set(2)
+	tt.Frame()
+	c.SetDataRollback(d, 1, "original")()
+	tt.Frame()
+	if q.PeekData() != "original" || !q.IsPlaceholder() {
+		t.Fatalf("lost previous value after equal write: %q (%s)", q.PeekData(), q.Phase())
+	}
+}
+
+func TestSetDataRollbackWhileShowingPreviousKey(t *testing.T) {
+	c := query.NewClient()
+	defer c.Close()
+	c.SetOnline(false)
+	d := query.Define(query.Spec[int, string]{}).WithPlaceholder(func() string { return "waiting" })
+	c.SetData(d, 1, "original")
+	key := ui.NewSignal(1)
+	var q *query.Result[string]
+	tt := ui.NewTester(func() { q = query.Use(c, d, key.Get, query.KeepPreviousData()) }, 300, 200)
+	defer assertTesterClean(t, tt)
+	undo := c.SetDataRollback(d, 1, "draft")
+	tt.Frame()
+	key.Set(2)
+	tt.Frame()
+	if q.PeekData() != "draft" || !q.IsPlaceholder() {
+		t.Fatalf("previous key: %q (%s)", q.PeekData(), q.Phase())
+	}
+	undo()
+	tt.Frame()
+	if q.PeekData() != "waiting" || !q.IsPlaceholder() {
+		t.Fatalf("after rollback: %q (%s)", q.PeekData(), q.Phase())
+	}
+}
+
+func TestSetDataRollbackUnobservedError(t *testing.T) {
+	c := query.NewClient()
+	defer c.Close()
+	cause := errors.New("unavailable")
+	d := query.Define(query.Spec[int, int]{
+		Retry: query.NoRetry(),
+		Fetch: func(context.Context, int) (int, error) { return 0, cause },
+	})
+	if _, err := c.Ensure(t.Context(), d, 1); err != cause {
+		t.Fatal(err)
+	}
+	c.SetDataRollback(d, 1, 42)()
+	var q *query.Result[int]
+	tt := ui.NewTester(func() { q = query.UseKey(c.WithActive(ui.NewSignal(false)), d, 1) }, 300, 200)
+	defer assertTesterClean(t, tt)
+	if q.PeekErr() != cause || q.HasData() || q.Phase() != query.PhaseError {
+		t.Fatalf("after rollback: %v (%s)", q.PeekErr(), q.Phase())
+	}
+}
+
+func TestSetDataRollbackRestoresFailedRefreshOnce(t *testing.T) {
+	c := query.NewClient()
+	defer c.Close()
+	cause := errors.New("refresh failed")
+	d := query.Define(query.Spec[int, int]{
+		Retry: query.NoRetry(),
+		Fetch: func(context.Context, int) (int, error) { return 0, cause },
+	})
+	c.SetData(d, 1, 1)
+	if _, err := c.Ensure(t.Context(), d, 1); err != cause {
+		t.Fatal(err)
+	}
+	var q *query.Result[int]
+	var seen []int
+	tt := ui.NewTester(func() {
+		q = query.UseKey(c.WithActive(ui.NewSignal(false)), d, 1)
+		ui.Effect(func() { seen = append(seen, q.Data()) })
+	}, 300, 200)
+	defer assertTesterClean(t, tt)
+	undo := c.SetDataRollback(d, 1, 2)
+	tt.Frame()
+	undo()
+	tt.Frame()
+	undo()
+	tt.Frame()
+	if q.PeekErr() != cause || q.Phase() != query.PhaseStaleError || fmt.Sprint(seen) != "[1 2 1]" {
+		t.Fatalf("published %v, phase=%v, err=%v", seen, q.Phase(), q.PeekErr())
+	}
+}
+
+func TestSetDataRollbackPreservesNewerWrites(t *testing.T) {
+	d := query.Define(query.Spec[int, int]{
+		Equal: func(a, b int) bool { return a == b },
+		Fetch: func(_ context.Context, k int) (int, error) { return k, nil },
+	})
+	for _, op := range []string{"SetData", "Fetch", "EqualFetch", "Invalidate", "EvictUnused", "GC", "Close"} {
+		t.Run(op, func(t *testing.T) {
+			clock := query.NewManualClock(time.Time{})
+			c := query.NewClient(query.ClientOptions{Clock: clock, DefaultGCTime: time.Minute})
+			defer c.Close()
+			key := 3
+			if op == "EqualFetch" {
+				key = 2
+			}
+			c.SetData(d, key, 1)
+			undo := c.SetDataRollback(d, key, 2)
+			want := key
+			switch op {
+			case "SetData":
+				c.SetData(d, key, want)
+			case "Fetch", "EqualFetch":
+				if _, err := c.Ensure(t.Context(), d, key); err != nil {
+					t.Fatal(err)
+				}
+			case "Invalidate":
+				c.Invalidate(d, key)
+				want = 2
+			case "EvictUnused", "GC":
+				if op == "GC" {
+					clock.Advance(time.Minute)
+				} else {
+					c.EvictUnused()
+				}
+				c.SetData(d, key, 1)
+				c.SetData(d, key, want)
+			case "Close":
+				c.Close()
+				c.SetDataRollback(d, key, 4)()
+				undo()
+				if _, ok := c.GetData(d, key); ok {
+					t.Fatal("closed client retained data")
+				}
+				return
+			}
+			undo()
+			if v, ok := c.GetData(d, key); !ok || v != want {
+				t.Fatalf("after rollback: %d, %v", v, ok)
+			}
+		})
+	}
+}
+
+func TestSetDataRollbackConcurrentUndoDuringFetch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := query.NewClient()
+		defer c.Close()
+		release := make(chan struct{})
+		d := query.Define(query.Spec[int, int]{
+			Fetch: func(context.Context, int) (int, error) { <-release; return 2, nil },
+			Equal: func(a, b int) bool { return a == b },
+		})
+		c.SetData(d, 1, 1)
+		undo := c.SetDataRollback(d, 1, 2)
+		done := make(chan error, 1)
+		go func() { _, err := c.Ensure(t.Context(), d, 1); done <- err }()
+		synctest.Wait()
+		go undo()
+		go undo()
+		synctest.Wait()
+		if v, ok := c.GetData(d, 1); !ok || v != 1 {
+			t.Fatalf("while refreshing: %d, %v", v, ok)
+		}
+		close(release)
+		if err := receive(t, done); err != nil {
+			t.Fatal(err)
+		}
+		undo()
+		if v, ok := c.GetData(d, 1); !ok || v != 2 {
+			t.Fatalf("lost successful fetch: %d, %v", v, ok)
+		}
+	})
+}
+
+func TestSetDataRollbackSnapshotsAtCommit(t *testing.T) {
+	c := query.NewClient()
+	defer c.Close()
+	entered, release := make(chan struct{}), make(chan struct{})
+	d := query.Define(query.Spec[int, int]{Equal: func(a, b int) bool {
+		if a == 1 && b == 3 {
+			close(entered)
+			<-release
+		}
+		return a == b
+	}})
+	c.SetData(d, 1, 1)
+	ready := make(chan func(), 1)
+	go func() { ready <- c.SetDataRollback(d, 1, 3) }()
+	receive(t, entered)
+	c.SetData(d, 1, 2)
+	close(release)
+	undo := receive(t, ready)
+	undo()
+	if v, ok := c.GetData(d, 1); !ok || v != 2 {
+		t.Fatalf("lost write during Equal: %d, %v", v, ok)
+	}
+}
+
+func TestSetDataRollbackInvalidKey(t *testing.T) {
+	c := query.NewClient()
+	defer c.Close()
+	d := query.Define(query.Spec[any, int]{})
+	(*query.Client)(nil).SetDataRollback(d, any(1), 1)()
+	c.SetDataRollback(d, any(math.NaN()), 1)()
+	c.SetDataRollback(d, any([]int{1}), 1)()
+	c.InvalidateWhere(d, func(k any) bool {
+		t.Fatalf("invalid key entered cache: %v", k)
+		return false
+	})
+}
+
 func TestMutationRollbackAndInvalidation(t *testing.T) {
 	c := query.NewClient()
 	defer c.Close()
@@ -1472,9 +1872,7 @@ func TestMutationRollbackAndInvalidation(t *testing.T) {
 				return 0, ctx.Err()
 			}
 		}).OnMutate(func(s string) (func(), error) {
-			before, _ := c.GetData(d, 1)
-			c.SetData(d, 1, s)
-			return func() { c.SetData(d, 1, before) }, nil
+			return c.SetDataRollback(d, 1, s), nil
 		}).OnError(func(err error, s string) {
 			v, _ := c.GetData(d, 1)
 			events = append(events, fmt.Sprintf("%s/%v/%s", s, err, v))

@@ -150,7 +150,6 @@ type observer[K comparable, V any] struct {
 
 	// Binding changes run on the UI thread under client.mu.
 	curEntry    *entry[K, V]
-	hasPrev     bool
 	prevData    V
 	prevEntry   *entry[K, V]
 	prevDataVer uint64
@@ -182,6 +181,16 @@ func (o *observer[K, V]) scheduleSync() {
 	})
 }
 
+func (o *observer[K, V]) clearPreviousLocked() {
+	if o.prevEntry != nil {
+		delete(o.prevEntry.previousFor, o)
+		o.prevEntry = nil
+		o.prevDataVer = 0
+		var zero V
+		o.prevData = zero
+	}
+}
+
 func (o *observer[K, V]) syncFromEntry() {
 	o.client.mu.Lock()
 	if o.client.closed.Load() {
@@ -197,26 +206,30 @@ func (o *observer[K, V]) syncFromEntry() {
 		isPlaceholder bool
 		tryPlacehold  bool
 		desired       dataPubState[K, V]
-		hasPrev       = o.hasPrev
-		prevData      = o.prevData
-		prevEntry     = o.prevEntry
-		prevDataVer   = o.prevDataVer
 	)
 	if o.curEntry != nil {
 		e := o.curEntry
 		if e.hasData {
 			hasData = true
 			data = e.data
-			o.hasPrev = true
-			o.prevData = e.data
-			o.prevEntry = e
-			o.prevDataVer = e.dataVer
+			if o.cfg.keepPreviousData {
+				if o.prevEntry != e {
+					o.clearPreviousLocked()
+					if e.previousFor == nil {
+						e.previousFor = make(map[*observer[K, V]]struct{})
+					}
+					e.previousFor[o] = struct{}{}
+					o.prevEntry = e
+				}
+				o.prevData = e.data
+				o.prevDataVer = e.dataVer
+			}
 			desired = dataPubState[K, V]{kind: pubEntry, entry: e, dataVer: e.dataVer}
-		} else if o.cfg.keepPreviousData && hasPrev {
+		} else if o.prevEntry != nil {
 			hasData = true
-			data = prevData
+			data = o.prevData
 			isPlaceholder = true
-			desired = dataPubState[K, V]{kind: pubKeepPrev, entry: prevEntry, dataVer: prevDataVer}
+			desired = dataPubState[K, V]{kind: pubKeepPrev, entry: o.prevEntry, dataVer: o.prevDataVer}
 		} else if o.placeholder != nil {
 			tryPlacehold = true
 		}
@@ -274,11 +287,8 @@ func (o *observer[K, V]) rebindKey(key K, enabled, active, force bool) {
 	}
 	o.effectiveAct.Store(active)
 	if !enabled {
-		o.hasPrev = false
-		o.prevEntry = nil
-		o.prevDataVer = 0
+		o.clearPreviousLocked()
 		var zero V
-		o.prevData = zero
 		c.unlockAndFlush()
 		o.syncPollState()
 		o.applySignals(false, false, zero, dataPubState[K, V]{kind: pubNone}, nil, FetchIdle)
@@ -287,21 +297,25 @@ func (o *observer[K, V]) rebindKey(key K, enabled, active, force bool) {
 
 	if o.curEntry == nil {
 		o.table = bucketOf(c, o.def)
-		e, ok := getOrCreateEntryLocked(c, o.table, key, o.disposed.Load)
-		if !ok {
+		e, _ := getOrCreateEntryLocked(c, o.table, key, o.disposed.Load)
+		if e == nil {
 			c.unlockAndFlush()
 			o.stopPoll()
 			return
 		}
 		c.cancelGCLocked(e)
 		o.curEntry = e
-		e.observers[o] = struct{}{}
+		e.observers[o] = 0
 	}
 	e := o.curEntry
 	if force {
 		o.table.invalidateEntryLocked(c, e)
-	} else if active && e.activeFlight == nil && e.isStale(c.clock.Now(), c.staleTimeOf(o.def.spec.StaleTime)) {
-		c.startOrJoinFlightLocked(o.table, e, false)
+	} else if active && e.activeFlight == nil {
+		if e.isStale(c.clock.Now(), c.staleTimeOf(o.def.spec.StaleTime)) {
+			c.startOrJoinFlightLocked(o.table, e, false)
+		} else {
+			e.observers[o] = e.writeGen
+		}
 	}
 	c.unlockAndFlush()
 	o.syncPollState()
@@ -380,7 +394,7 @@ func (o *observer[K, V]) startPoll() {
 
 // UseKey subscribes the current Owner to a fixed key.
 func UseKey[K comparable, V any](h Handle, def *QueryDef[K, V], key K, opts ...Option) *Result[V] {
-	return Placeholder[V](nil).UseKey(h, def, key, opts...)
+	return def.placeholder.UseKey(h, def, key, opts...)
 }
 
 // UseKey subscribes to a fixed key with this fallback.
@@ -391,7 +405,7 @@ func (p Placeholder[V]) UseKey[K comparable](h Handle, def *QueryDef[K, V], key 
 // Use subscribes the current Owner to keyFn on the UI thread. Cached values
 // are available synchronously. A nil keyFn selects the zero key.
 func Use[K comparable, V any](h Handle, def *QueryDef[K, V], keyFn func() K, opts ...Option) *Result[V] {
-	return Placeholder[V](nil).Use(h, def, keyFn, opts...)
+	return def.placeholder.Use(h, def, keyFn, opts...)
 }
 
 // Use subscribes to a reactive key with this fallback.
@@ -408,7 +422,7 @@ func (p Placeholder[V]) Use[K comparable](h Handle, def *QueryDef[K, V], keyFn f
 // UseConditional subscribes to (def, k) when keyFn() returns (k, true), and pauses/clears
 // the result when keyFn is nil or returns (_, false).
 func UseConditional[K comparable, V any](h Handle, def *QueryDef[K, V], keyFn func() (K, bool), opts ...Option) *Result[V] {
-	return Placeholder[V](nil).UseConditional(h, def, keyFn, opts...)
+	return def.placeholder.UseConditional(h, def, keyFn, opts...)
 }
 
 // UseConditional applies this fallback only while the query is enabled.
@@ -454,6 +468,7 @@ func (p Placeholder[V]) UseConditional[K comparable](h Handle, def *QueryDef[K, 
 		obs.stopPoll()
 		client.mu.Lock()
 		obs.detachLocked()
+		obs.clearPreviousLocked()
 		client.unlockAndFlush()
 		client.unregisterWindow(win)
 	})
