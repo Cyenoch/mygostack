@@ -7,15 +7,22 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+// Upstream ui.Router (PR #3810, pending release) models Keep-Alive as
+// Router.MaxKeepAlive int (0 = default 10, >0 = nearest N pages in history,
+// <0 = disabled) and Route.KeepAlive(bool). On mygo@v1.0.0-beta.13, userland
+// tracks hidden leaf content up to upstreamPageLimit (10) as a temporary ceiling.
 const upstreamPageLimit = 10
 
-// WithMaxKeepAlive limits hidden leaf content to the last n pages, clamped to 0..10.
-// MyGo may discard its own page frames earlier based on history distance.
+// WithMaxKeepAlive limits hidden leaf content to n pages (clamped to 0..10 on
+// mygo@v1.0.0-beta.13, where 0 disables userland hidden leaf retention).
+// MyGo owns page frames and may discard frames earlier based on history distance.
+// Integration point: forward to ui.Router.MaxKeepAlive once the next MyGo release lands.
 func WithMaxKeepAlive(n int) NavigatorOption {
 	return func(nav *Navigator) { nav.keepLimit = max(0, min(n, upstreamPageLimit)) }
 }
 
 // WithKeepAlive controls whether page content survives its exit transition.
+// Integration point: forward to ui.Route.KeepAlive(keep) once the next MyGo release lands.
 func (d *RouteDef[P, S]) WithKeepAlive(keep bool) *RouteDef[P, S] {
 	clone := *d
 	clone.discard = !keep
@@ -128,6 +135,7 @@ func (n *Navigator) setActive(mp *mountedPage, loc string, want bool) {
 		return
 	}
 	if mp.content != nil && !mp.discard {
+		// Userland approximation until upstream nearest-neighbor history window lands.
 		n.cached = append(n.cached, mp)
 		if len(n.cached) > n.keepLimit {
 			n.evict(n.cached[0])

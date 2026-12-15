@@ -1,10 +1,11 @@
 // Package router provides a type-safe, zero-reflection declarative routing layer
 // built directly on top of github.com/egoist/mygo/ui.Router.
 //
-// It preserves all native ui.Router capabilities (10-page Keep-Alive, zero-rebuild
+// It preserves all native ui.Router capabilities (Keep-Alive, zero-rebuild
 // same-path search parameter updates, GPU transitions, focus restoration, and
 // SystemStack gestures) while adding:
-//   - Chained Path[P] DSL and Layout.Child composition with compile-time field lenses
+//   - Chained Path[P] DSL, single-parameter shorthands (IntPath/StringPath/Int64Path/ParamPath),
+//     and Layout.Child composition with compile-time field lenses
 //   - Static > Param > Rest segment trie with build-time conflict detection
 //   - Zero-reflection SearchCodec[S], single-parse per-page memo, and rc.Select
 //   - Explicit navigation state machine (NavIdle/NavBlocking/NavCheckingGuards/NavCommitting)
@@ -13,8 +14,15 @@
 //
 // # Typed routes
 //
-// Project fields from parameter and search structs by pointer. A named
-// projection can serve every child that embeds the same parent type.
+// Use IntPath, Int64Path, StringPath, or ParamPath for single-parameter routes
+// without defining a parameter struct:
+//
+//	var note = router.Route("note", router.IntPath("/notes/:id"))
+//	var user = router.Route("user", router.StringPath("/users/:slug"))
+//
+// For multi-parameter routes or children under a dynamic layout, project fields
+// from parameter and search structs by pointer. A named projection can serve
+// every child that embeds the same parent type.
 //
 //	func orgOf(p *NoteParams) *OrgParams { return &p.OrgParams }
 //	var note = org.Child("note", Path[NoteParams]().Lit("notes").
@@ -51,15 +59,17 @@
 // animation duration, including delay and spring settling. Reduced motion
 // and native stacks can finish on a different schedule.
 //
-// The LRU manages hidden leaf content within MyGo's ten-page ceiling.
-// MyGo owns page frames and layouts. A key change rebuilds content within
-// the page. OnActivated runs on re-entry and OnDeactivated runs on leaving.
-// Use ui.OnCleanup for final disposal.
+// Hidden leaf content is bounded by MyGo's Keep-Alive retention window
+// (nearest pages in history, defaulting to 10 in upstream MyGo). MyGo owns
+// page frames and layouts and may discard frames outside its history window.
+// A key change rebuilds content within the page. OnActivated runs on re-entry
+// and OnDeactivated runs on leaving. Use ui.OnCleanup for final disposal.
 //
 // # Pure-Userland Boundaries (mygo@v1.0.0-beta.13)
 //
-// Because ui.Router does not yet expose an upstream BeforeNavigate hook, Route.Active,
-// or Route.Location, pure-userland code has the following explicit boundaries:
+// Because ui.Router in mygo@v1.0.0-beta.13 does not yet expose an upstream
+// BeforeNavigate hook, Route.Active, Route.Location, Router.MaxKeepAlive, or
+// Route.KeepAlive, pure-userland code has the following explicit boundaries:
 //   - Navigator and router.Link check guards before committing. Direct calls to ui.Router.Push/Back,
 //     native ui.Link, ui.BackButton, Cmd+[/Alt+Left shortcuts, browser popstate,
 //     Android SystemStack back, and iOS SystemStack edge-swipe bypass Navigator guards.
@@ -71,4 +81,8 @@
 //     If the exact same path is pushed multiple times into history concurrently, pure
 //     userland cannot distinguish two identical-path routePage instances until upstream
 //     Route.Active lands.
+//   - Keep-Alive retention in userland clamps WithMaxKeepAlive to 0..10 (where 0
+//     currently disables hidden leaf retention) until the next MyGo release exposes
+//     Router.MaxKeepAlive (0 = default 10, >0 = nearest N pages in history, <0 = disabled)
+//     and Route.KeepAlive(bool).
 package router

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"runtime"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -2117,6 +2118,356 @@ func TestRound3RouterRegressions(t *testing.T) {
 	})
 }
 
+func TestSingleParamPaths(t *testing.T) {
+	t.Run("ValidationRejectsZeroOrMultipleParamsAndInvalidSyntax", func(t *testing.T) {
+		invalidInts := []string{
+			"",
+			"/",
+			"notes/:id",
+			"/notes",
+			"/notes/new",
+			"/orgs/:org/notes/:id",
+			"/orgs/{org}/notes/{id}",
+			"/notes/:id/",
+			"/notes//id/:id",
+			"/notes/./:id",
+			"/notes/../:id",
+			"/notes/:id?tab=1",
+			"/notes/:id#top",
+			"/notes/:",
+			"/notes/{}",
+			"/notes/{id",
+			"/notes/id}",
+			"/notes/:id...",
+			"/notes/:a:b",
+			"/notes/:a*b",
+			"/files/*path",
+			"/files/{path...}",
+		}
+		for _, pat := range invalidInts {
+			pb := router.IntPath(pat)
+			if pb.Err() == nil {
+				t.Errorf("IntPath(%q) expected error, got nil", pat)
+			}
+			r := router.Route("bad", pb)
+			if r.To(1).Err() == nil {
+				t.Errorf("IntPath(%q).To(1) expected error, got nil", pat)
+			}
+			if _, err := router.NewTree(router.Node(r, func(*router.Context[int, router.NoSearch]) {})); err == nil {
+				t.Errorf("NewTree(IntPath(%q)) expected error, got nil", pat)
+			}
+		}
+		if pb := router.Int64Path("/files/*path"); pb.Err() == nil {
+			t.Fatal("Int64Path accepted rest parameter")
+		}
+		if pb := router.ParamPath[uint]("/files/{path...}", func(s string) (uint, error) {
+			v, err := strconv.ParseUint(s, 10, 64)
+			return uint(v), err
+		}, func(v uint) string { return strconv.FormatUint(uint64(v), 10) }); pb.Err() == nil {
+			t.Fatal("ParamPath accepted rest parameter")
+		}
+		if pb := router.ParamPath[int]("/notes/:id", nil, strconv.Itoa); pb.Err() == nil {
+			t.Fatal("ParamPath accepted nil decode")
+		}
+		if pb := router.ParamPath[int]("/notes/:id", strconv.Atoi, nil); pb.Err() == nil {
+			t.Fatal("ParamPath accepted nil encode")
+		}
+		for _, pat := range []string{
+			"/files/*path/raw",
+			"/files/{path...}/raw",
+			"/orgs/:org/*path",
+			"/files/*",
+			"/files/{...}",
+			"/files/*a:b",
+		} {
+			if pb := router.StringPath(pat); pb.Err() == nil {
+				t.Errorf("StringPath(%q) expected error, got nil", pat)
+			}
+		}
+	})
+
+	t.Run("IntInt64StringParamAndRestRoutingWithHooksAndGuards", func(t *testing.T) {
+		home := router.Route("home", router.Path[router.NoParams]())
+		note := router.Route("note", router.IntPath("/notes/:id")).
+			WithSearch(noteSearchCodec).
+			WithTitle(func(id int, s noteSearch) string { return fmt.Sprintf("Note#%d:%s", id, s.Tab) }).
+			WithTransition(ui.PageSlide).
+			WithKeepAlive(true)
+		item := router.Route("item", router.Int64Path("/items/{id}/edit"))
+		user := router.Route("user", router.StringPath("/orgs/acme/users/:slug"))
+		files := router.Route("files", router.StringPath("/files/*path"))
+		badge := router.Route("badge", router.ParamPath("/badges/:code",
+			func(raw string) (uint, error) {
+				v, err := strconv.ParseUint(raw, 10, strconv.IntSize)
+				if err != nil {
+					return 0, fmt.Errorf("%w: code=%q: %w", router.ErrInvalidParam, raw, err)
+				}
+				return uint(v), nil
+			},
+			func(v uint) string { return strconv.FormatUint(uint64(v), 10) },
+		))
+
+		var preloaded int
+		var guardHits atomic.Int32
+		note = note.WithPreload(func(_ context.Context, id int, s noteSearch) {
+			preloaded = id
+			if s.Page < 1 {
+				t.Errorf("unexpected decoded search page %d", s.Page)
+			}
+		}).WithGuard(func(_ context.Context, gc *router.GuardContext) router.GuardResult {
+			guardHits.Add(1)
+			if gc.ToPath == "/notes/999" {
+				return router.Deny(errors.New("forbidden note"))
+			}
+			return router.Allow()
+		})
+
+		staticLayout := router.Layout("admin", router.Path[router.NoParams]().Lit("admin"))
+		adminNote := staticLayout.Child("admin-note", router.IntPath("/notes/:id"))
+
+		var gotNoteID int
+		var gotNoteTab string
+		var gotItemID int64
+		var gotSlug string
+		var gotFile string
+		var gotBadge uint
+		var gotAdminNote int
+		var gotParamErr error
+
+		tree, err := router.NewTree(
+			router.WithParamError(func(err error) { gotParamErr = err; ui.Text("bad param") }),
+			router.Node(home, func(_ *plainContext) { ui.Text("home") }),
+			router.Node(note, func(rc *router.Context[int, noteSearch]) {
+				gotNoteID = rc.Params
+				ui.Effect(func() { gotNoteTab = rc.Search().Get().Tab })
+				ui.Textf("note:%d:%s", gotNoteID, rc.Search().Peek().Tab)
+			}),
+			router.Node(item, func(rc *router.Context[int64, router.NoSearch]) {
+				gotItemID = rc.Params
+				ui.Textf("item:%d", gotItemID)
+			}),
+			router.Node(user, func(rc *router.Context[string, router.NoSearch]) {
+				gotSlug = rc.Params
+				ui.Text("user:" + gotSlug)
+			}),
+			router.Node(files, func(rc *router.Context[string, router.NoSearch]) {
+				gotFile = rc.Params
+				ui.Text("files:" + gotFile)
+			}),
+			router.Node(badge, func(rc *router.Context[uint, router.NoSearch]) {
+				gotBadge = rc.Params
+				ui.Textf("badge:%d", gotBadge)
+			}),
+			router.LayoutNode(staticLayout,
+				func(_ *plainContext, outlet func() ui.Element) { outlet() },
+				router.Node(adminNote, func(rc *router.Context[int, router.NoSearch]) {
+					gotAdminNote = rc.Params
+					ui.Textf("admin-note:%d", gotAdminNote)
+				}),
+			),
+		)
+		if err != nil {
+			t.Fatalf("NewTree failed: %v", err)
+		}
+
+		// Target validation: missing params & collapsing segments must fail; zero int is valid.
+		if !errors.Is(note.Target().Err(), router.ErrInvalidParam) {
+			t.Fatalf("expected ErrInvalidParam on note.Target(), got %v", note.Target().Err())
+		}
+		if note.To(0).Path() != "/notes/0" {
+			t.Fatalf("expected /notes/0, got %q", note.To(0).Path())
+		}
+		for _, badSlug := range []string{"", ".", ".."} {
+			if !errors.Is(user.To(badSlug).Err(), router.ErrInvalidParam) {
+				t.Fatalf("expected ErrInvalidParam for slug %q", badSlug)
+			}
+		}
+		if got := user.To("a/b c+d").Path(); got != "/orgs/acme/users/a%2Fb%20c+d" {
+			t.Fatalf("unexpected escaped path: %q", got)
+		}
+		if got := adminNote.To(12).Path(); got != "/admin/notes/12" {
+			t.Fatalf("unexpected static-parent path: %q", got)
+		}
+
+		nav := router.NewNavigator(tree, router.WithTransition(ui.PageNone))
+		tt := ui.NewTester(func() {
+			ui.Column().Children(func() {
+				router.Link(nav, "GoNote42", note.To(42, router.WithSearch(noteSearch{Tab: "comments", Page: 2})),
+					router.ActiveStyle(style.FontWeight(style.Bold)),
+				)
+				nav.View()
+			})
+		}, 400, 300)
+		defer assertTesterClean(t, tt)
+
+		if err := tt.Click("GoNote42"); err != nil {
+			t.Fatal(err)
+		}
+		if gotNoteID != 42 || gotNoteTab != "comments" || preloaded != 42 || !tt.Checked("GoNote42") {
+			t.Fatalf("note=%d tab=%q preload=%d checked=%v", gotNoteID, gotNoteTab, preloaded, tt.Checked("GoNote42"))
+		}
+		if gotTitle := ui.Untrack(nav.UIRouter().Title); gotTitle != "Note#42:comments" {
+			t.Fatalf("expected title Note#42:comments, got %q", gotTitle)
+		}
+
+		// Guard must still block denied single-param target (no guard bypass).
+		nav.Navigate(note.To(999))
+		tt.Frame()
+		if nav.LastError() == nil || nav.LastError().Error() != "forbidden note" || gotNoteID != 42 {
+			t.Fatalf("expected guard denial for note 999, err=%v gotNoteID=%d", nav.LastError(), gotNoteID)
+		}
+
+		// Negative int, escaped string, int64, custom ParamPath, rest, static-parent child.
+		nav.Navigate(note.To(-7))
+		tt.Frame()
+		if gotNoteID != -7 {
+			t.Fatalf("expected -7, got %d", gotNoteID)
+		}
+
+		nav.Navigate(user.To("a/b c+d"))
+		tt.Frame()
+		if gotSlug != "a/b c+d" {
+			t.Fatalf("expected unescaped slug %q, got %q", "a/b c+d", gotSlug)
+		}
+
+		nav.Navigate(item.To(9001))
+		tt.Frame()
+		if gotItemID != 9001 {
+			t.Fatalf("expected item 9001, got %d", gotItemID)
+		}
+
+		nav.Navigate(badge.To(77))
+		tt.Frame()
+		if gotBadge != 77 {
+			t.Fatalf("expected badge 77, got %d", gotBadge)
+		}
+
+		nav.Navigate(files.To("docs/v0.3/spec.md"))
+		tt.Frame()
+		if gotFile != "docs/v0.3/spec.md" {
+			t.Fatalf("expected rest file %q, got %q", "docs/v0.3/spec.md", gotFile)
+		}
+
+		nav.Navigate(files.To(""))
+		tt.Frame()
+		if gotFile != "" {
+			t.Fatalf("expected empty rest file, got %q", gotFile)
+		}
+
+		nav.Navigate(adminNote.To(55))
+		tt.Frame()
+		if gotAdminNote != 55 {
+			t.Fatalf("expected admin note 55, got %d", gotAdminNote)
+		}
+
+		// Invalid int / ParamPath decode must trigger ParamError and never render the page.
+		beforeNote := gotNoteID
+		nav.NavigateLocation("/notes/not-an-int")
+		tt.Frame()
+		if !errors.Is(gotParamErr, router.ErrInvalidParam) || gotNoteID != beforeNote {
+			t.Fatalf("expected ErrInvalidParam without page render, err=%v noteID=%d", gotParamErr, gotNoteID)
+		}
+		gotParamErr = nil
+		nav.NavigateLocation("/badges/-1")
+		tt.Frame()
+		if !errors.Is(gotParamErr, router.ErrInvalidParam) || gotBadge != 77 {
+			t.Fatalf("expected ErrInvalidParam on negative uint badge, err=%v badge=%d", gotParamErr, gotBadge)
+		}
+	})
+
+	t.Run("DynamicLayoutWithoutWithParentNeverDropsParentParams", func(t *testing.T) {
+		org := router.Layout("org", router.StringPath("/orgs/:org"))
+		childNoLens := org.Child("note", router.IntPath("/notes/:id"))
+		if err := childNoLens.To(42).Err(); !errors.Is(err, router.ErrInvalidParam) {
+			t.Fatalf("expected ErrInvalidParam when dynamic layout child omits WithParent, got %v (path=%q)", err, childNoLens.To(42).Path())
+		}
+		if _, err := router.NewTree(router.LayoutNode(org, func(_ *router.Context[string, router.NoSearch], o func() ui.Element) { o() }, router.Node(childNoLens, nil))); err == nil {
+			t.Fatal("expected NewTree error when dynamic layout child omits WithParent")
+		}
+
+		// Dynamic single-param layout + composite struct child with WithParent works seamlessly.
+		type orgNoteParams struct {
+			Org    string
+			NoteID int
+		}
+		orgNote := org.Child("org-note",
+			router.Path[orgNoteParams]().Lit("notes").Int("id", func(p *orgNoteParams) *int { return &p.NoteID }),
+		).WithParent(func(p *orgNoteParams) *string { return &p.Org })
+
+		if got := orgNote.To(orgNoteParams{Org: "acme", NoteID: 9}).Path(); got != "/orgs/acme/notes/9" {
+			t.Fatalf("expected /orgs/acme/notes/9, got %q", got)
+		}
+		var gotOrg string
+		var gotChild orgNoteParams
+		tree, err := router.NewTree(router.LayoutNode(org,
+			func(rc *router.Context[string, router.NoSearch], o func() ui.Element) {
+				gotOrg = rc.Params
+				o()
+			},
+			router.Node(orgNote, func(rc *router.Context[orgNoteParams, router.NoSearch]) {
+				gotChild = rc.Params
+				ui.Textf("%s:%d", rc.Params.Org, rc.Params.NoteID)
+			}),
+		))
+		if err != nil {
+			t.Fatalf("NewTree failed: %v", err)
+		}
+		nav := router.NewNavigator(tree, router.WithInitialLocation(orgNote.To(orgNoteParams{Org: "acme", NoteID: 9}).Location()))
+		tt := ui.NewTester(func() { nav.View() }, 300, 200)
+		defer assertTesterClean(t, tt)
+		if gotOrg != "acme" || gotChild != (orgNoteParams{Org: "acme", NoteID: 9}) {
+			t.Fatalf("gotOrg=%q gotChild=%+v", gotOrg, gotChild)
+		}
+	})
+
+	t.Run("AncestorBuildErrAndFailedSubLayoutWithParentNeverDropParentSegments", func(t *testing.T) {
+		for _, badLayout := range []*router.LayoutDef[string, router.NoSearch]{
+			router.Layout("bad-zero", router.StringPath("/orgs")),
+			router.Layout("bad-two", router.StringPath("/orgs/:a/:b")),
+		} {
+			child := badLayout.Child("note", router.IntPath("/notes/:id"))
+			target := child.To(42)
+			if target.Err() == nil || target.Path() != "" {
+				t.Fatalf("expected non-nil Err() and empty Path() for bad ancestor %q, got err=%v path=%q", badLayout.ID(), target.Err(), target.Path())
+			}
+		}
+
+		type subParams struct {
+			Org *string
+		}
+		type leafParams struct {
+			subParams
+			ID int
+		}
+		org := router.Layout("org", router.StringPath("/orgs/:org"))
+		badSub := org.SubLayout("sub", router.Path[subParams]().Lit("admin")).
+			WithParent(func(p *subParams) *string { return p.Org })
+		leaf := badSub.Child("leaf", router.Path[leafParams]().Lit("notes").Int("id", func(p *leafParams) *int { return &p.ID })).
+			WithParent(func(p *leafParams) *subParams { return &p.subParams })
+
+		if target := leaf.To(leafParams{ID: 7}); target.Err() == nil || target.Path() != "" {
+			t.Fatalf("expected non-nil Err() and empty Path() when intermediate SubLayout.WithParent fails, got err=%v path=%q", target.Err(), target.Path())
+		}
+		if _, err := router.NewTree(router.LayoutNode(org, nil, router.LayoutNode(badSub, nil, router.Node(leaf, nil)))); err == nil {
+			t.Fatal("expected NewTree error when intermediate SubLayout.WithParent fails")
+		}
+
+		// Re-binding a child with an invalid WithParent must clear any prior valid WithParent.
+		rebound := org.Child("rebound", router.Path[leafParams]().Lit("notes").Int("id", func(p *leafParams) *int { return &p.ID })).
+			WithParent(func(p *leafParams) *string {
+				var s string
+				if p.Org != nil {
+					s = *p.Org
+				}
+				return &s
+			}).
+			WithParent(func(*leafParams) *string { return nil })
+		if target := rebound.To(leafParams{ID: 7}); target.Err() == nil || target.Path() != "" {
+			t.Fatalf("expected non-nil Err() after invalid WithParent override, got err=%v path=%q", target.Err(), target.Path())
+		}
+	})
+}
+
 func BenchmarkTrieMatch(b *testing.B) {
 	orgLayout := router.Layout("org",
 		router.Path[orgParams]().Lit("orgs").Str("org",
@@ -2135,6 +2486,29 @@ func BenchmarkTrieMatch(b *testing.B) {
 	nodes = append(nodes, router.Node(noteDetail, func(_ *router.Context[noteParams, router.NoSearch]) {}))
 
 	tree, err := router.NewTree(router.LayoutNode(orgLayout, func(_ *router.Context[orgParams, router.NoSearch], o func() ui.Element) { o() }, nodes...))
+	if err != nil {
+		b.Fatal(err)
+	}
+	loc := "/orgs/acme/notes/12345"
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, ok := tree.Match(loc); !ok {
+			b.Fatal("expected match")
+		}
+	}
+}
+
+func BenchmarkTrieMatchSingleParam(b *testing.B) {
+	var nodes []router.TreeItem
+	for i := range 40 {
+		r := router.Route(fmt.Sprintf("static-%d", i), router.Path[router.NoParams]().Lit("orgs").Lit("acme").Lit(fmt.Sprintf("s%d", i)))
+		nodes = append(nodes, router.Node(r, func(_ *router.Context[router.NoParams, router.NoSearch]) {}))
+	}
+	noteDetail := router.Route("note-detail", router.IntPath("/orgs/acme/notes/:id"))
+	nodes = append(nodes, router.Node(noteDetail, func(_ *router.Context[int, router.NoSearch]) {}))
+
+	tree, err := router.NewTree(nodes...)
 	if err != nil {
 		b.Fatal(err)
 	}

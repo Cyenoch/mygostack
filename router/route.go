@@ -165,6 +165,9 @@ func LayoutWithSearch[LP, LS any](id string, path PathBuilder[LP], codec SearchC
 
 // Child creates a typed child leaf route nested under this layout (S = NoSearch).
 func (l *LayoutDef[LP, LS]) Child[P any](id string, path PathBuilder[P]) *RouteDef[P, NoSearch] {
+	if l == nil {
+		return &RouteDef[P, NoSearch]{id: id, path: path, buildErr: fmt.Errorf("router: %q has nil parent layout", id)}
+	}
 	return &RouteDef[P, NoSearch]{
 		id:       id,
 		path:     path,
@@ -175,6 +178,9 @@ func (l *LayoutDef[LP, LS]) Child[P any](id string, path PathBuilder[P]) *RouteD
 
 // ChildWithSearch creates a typed child leaf route nested under this layout with SearchCodec[S].
 func (l *LayoutDef[LP, LS]) ChildWithSearch[P, S any](id string, path PathBuilder[P], codec SearchCodec[S]) *RouteDef[P, S] {
+	if l == nil {
+		return &RouteDef[P, S]{id: id, path: path, search: codec, buildErr: fmt.Errorf("router: %q has nil parent layout", id)}
+	}
 	return &RouteDef[P, S]{
 		id:       id,
 		path:     path,
@@ -186,6 +192,9 @@ func (l *LayoutDef[LP, LS]) ChildWithSearch[P, S any](id string, path PathBuilde
 
 // SubLayout creates a nested layout under this layout (LS2 = NoSearch).
 func (l *LayoutDef[LP, LS]) SubLayout[P any](id string, path PathBuilder[P]) *LayoutDef[P, NoSearch] {
+	if l == nil {
+		return &LayoutDef[P, NoSearch]{id: id, path: path, buildErr: fmt.Errorf("router: %q has nil parent layout", id)}
+	}
 	return &LayoutDef[P, NoSearch]{
 		id:       id,
 		path:     path,
@@ -219,11 +228,22 @@ func (d *RouteDef[P, S]) WithSearch[NewS any](codec SearchCodec[NewS]) *RouteDef
 
 // WithParent connects child parameter type P to an ancestor layout parameter type LP
 // so RouteDef.To(p) encodes ancestor dynamic segments and decoding populates LP inside P.
+// Children under a dynamic layout that introduce their own parameters should use a
+// composite parameter struct with WithParent rather than a single-parameter shorthand.
 func (d *RouteDef[P, S]) WithParent[LP any](proj func(*P) *LP) *RouteDef[P, S] {
 	clone := *d
-	clone.hasParent = true
+	clone.hasParent = false
+	clone.parentPath = nil
+	clone.mergeFrom = nil
 	if clone.buildErr == nil {
-		clone.parentPath, clone.mergeFrom, clone.buildErr = bindParent(clone.id, clone.parent, proj)
+		parentPath, mergeFrom, err := bindParent(clone.id, clone.parent, proj)
+		if err != nil {
+			clone.buildErr = err
+		} else {
+			clone.hasParent = true
+			clone.parentPath = parentPath
+			clone.mergeFrom = mergeFrom
+		}
 	}
 	return &clone
 }
@@ -314,9 +334,18 @@ func (l *LayoutDef[LP, LS]) WithAsyncGuard(g AsyncGuardFunc) *LayoutDef[LP, LS] 
 // WithParent connects nested layout parameter type LP to its parent layout parameter type ParentP.
 func (l *LayoutDef[LP, LS]) WithParent[ParentP any](proj func(*LP) *ParentP) *LayoutDef[LP, LS] {
 	clone := *l
-	clone.hasParent = true
+	clone.hasParent = false
+	clone.parentPath = nil
+	clone.mergeFrom = nil
 	if clone.buildErr == nil {
-		clone.parentPath, clone.mergeFrom, clone.buildErr = bindParent(clone.id, clone.parent, proj)
+		parentPath, mergeFrom, err := bindParent(clone.id, clone.parent, proj)
+		if err != nil {
+			clone.buildErr = err
+		} else {
+			clone.hasParent = true
+			clone.parentPath = parentPath
+			clone.mergeFrom = mergeFrom
+		}
 	}
 	return &clone
 }
@@ -400,8 +429,13 @@ func (d *RouteDef[P, S]) noParams(opts ...TargetOption[S]) Target {
 
 // To constructs a type-safe navigation Target for this route.
 func (d *RouteDef[P, S]) To(p P, opts ...TargetOption[S]) Target {
-	if err := d.defBuildErr(); err != nil {
-		return Target{routeID: d.id, err: err}
+	for cur := compiledDef(d); cur != nil; cur = cur.defParent() {
+		if err := cur.defBuildErr(); err != nil {
+			return Target{routeID: d.id, err: err}
+		}
+	}
+	if missing := missingParentLens(d); missing != nil {
+		return Target{routeID: d.id, err: fmt.Errorf("%w: %q under dynamic layout %q requires WithParent(projection)", ErrInvalidParam, missing.defID(), missing.defParent().defID())}
 	}
 	var cfg targetConfig[S]
 	for _, opt := range opts {
@@ -526,6 +560,15 @@ func hasDynamicSegments(def compiledDef) bool {
 		}
 	}
 	return false
+}
+
+func missingParentLens(def compiledDef) compiledDef {
+	for cur := def; cur != nil && cur.defParent() != nil; cur = cur.defParent() {
+		if hasDynamicSegments(cur.defParent()) && !cur.defHasParentLens() {
+			return cur
+		}
+	}
+	return nil
 }
 
 func decodeSearchFromLocation[S any](loc string, codec SearchCodec[S]) S {
