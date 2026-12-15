@@ -187,13 +187,15 @@ func TestWindowlessFormFSMScopeLinkedAndFieldErrors(t *testing.T) {
 }
 
 func TestTesterDebounceRaceFlushAndFocusFirstError(t *testing.T) {
-	f := form.New()
-
 	var asyncCalls atomic.Int32
 	gate := make(chan struct{})
 	releaseOld := make(chan struct{})
 
-	username := form.NewField(f, "",
+	var onInvalidName string
+	f2 := form.New(form.FormOptions{
+		OnInvalid: func(info form.FieldInfo) { onInvalidName = info.Name },
+	})
+	u2 := form.NewField(f2, "",
 		form.WithValidate(func(s string) string {
 			if len(s) < 3 {
 				return "too short"
@@ -217,49 +219,6 @@ func TestTesterDebounceRaceFlushAndFocusFirstError(t *testing.T) {
 			return "", nil
 		}, 300*time.Millisecond),
 	).WithName("username")
-	email := form.NewField(f, "",
-		form.WithValidate(func(s string) string {
-			if s == "" {
-				return "email required"
-			}
-			return ""
-		}),
-	).WithName("email")
-
-	var onInvalidName string
-	f = form.New(form.FormOptions{
-		OnInvalid: func(info form.FieldInfo) { onInvalidName = info.Name },
-	})
-	// Rebind onto f cleanly for OnInvalid test:
-	f.Reset()
-
-	// Use standalone f2 for the Tester run so OnInvalid is wired from creation.
-	f2 := form.New(form.FormOptions{
-		OnInvalid: func(info form.FieldInfo) { onInvalidName = info.Name },
-	})
-	u2 := form.NewField(f2, "",
-		form.WithValidate(func(s string) string {
-			if len(s) < 3 {
-				return "too short"
-			}
-			return ""
-		}),
-		form.WithAsyncValidate(func(ctx context.Context, v string) (string, error) {
-			n := asyncCalls.Add(1)
-			if n == 1 {
-				close(gate)
-				<-releaseOld
-				return "stale error", nil
-			}
-			if v == "taken" {
-				return "already taken", nil
-			}
-			if v == "neterr" {
-				return "", errors.New("503 unavailable")
-			}
-			return "", nil
-		}, 300*time.Millisecond),
-	).WithName("username")
 	e2 := form.NewField(f2, "",
 		form.WithValidate(func(s string) string {
 			if s == "" {
@@ -268,8 +227,6 @@ func TestTesterDebounceRaceFlushAndFocusFirstError(t *testing.T) {
 			return ""
 		}),
 	).WithName("email")
-	_ = username
-	_ = email
 
 	var focusedEmail bool
 	showForm := ui.NewSignal(true)
@@ -423,11 +380,11 @@ func TestArrayFieldDynamicAddRemoveZeroWatchAndTimerLeaks(t *testing.T) {
 		t.Fatalf("expected 4 rows, got %d", len(cur))
 	}
 
-	// Blur & edit rows 1..3 via Signal() directly (proving Watch is live while mounted),
+	// Edit via Signal() directly then Blur rows 1..3 (proving Watch & OnBlur debounce are live),
 	// then Remove rows 1..3 and verify both Watches and c.After timers are 100% disposed!
 	for i := 1; i < len(cur); i++ {
-		cur[i].Sku.Blur()
 		cur[i].Sku.Signal().Set("B-edited")
+		cur[i].Sku.Blur()
 	}
 	if tt.Timers() != 3 {
 		t.Fatalf("expected 3 active row debounce timers, got %d", tt.Timers())
@@ -532,6 +489,242 @@ func TestTesterSubmitLockAndCancelOnEdit(t *testing.T) {
 	if !cancelled2.Load() || f2.PeekPhase() != form.FormIdle {
 		t.Fatalf("expected CancelOnEdit to cancel ctx and return FormIdle, cancelled=%v phase=%v", cancelled2.Load(), f2.PeekPhase())
 	}
+}
+
+type regRow struct {
+	form.RowScope
+	V *form.Field[int]
+}
+
+func newRegRow(i int) *regRow {
+	r := &regRow{}
+	r.V = form.NewField(&r.RowScope, i)
+	return r
+}
+
+func TestRound1FormRegressions(t *testing.T) {
+	t.Run("ArrayPendingAndWindowDiscovery", func(t *testing.T) {
+		fm := form.New()
+		arr := form.NewArrayField(fm, []int{1, 2}, newRegRow)
+		gate := make(chan struct{})
+		for _, x := range arr.PeekItems() {
+			x.V.WithAsyncValidate(func(_ context.Context, i int) (string, error) {
+				if i == 2 {
+					<-gate
+					return "invalid row 2", nil
+				}
+				return "", nil
+			}, 0)
+		}
+		var submitBg atomic.Bool
+		tt := ui.NewTester(func() {
+			for _, x := range arr.PeekItems() {
+				form.BindField(x.V)
+			}
+			ui.Text("array-only")
+		}, 300, 200)
+		defer assertTesterClean(t, tt)
+
+		fm.Submit(func(context.Context) error {
+			submitBg.Store(true)
+			return nil
+		})
+		tt.Frame()
+		if fm.PeekPhase() != form.FormValidating || submitBg.Load() {
+			t.Fatalf("expected FormValidating while row 2 pending, phase=%v submitted=%v", fm.PeekPhase(), submitBg.Load())
+		}
+		close(gate)
+		deadline := time.Now().Add(300 * time.Millisecond)
+		for fm.PeekPhase() == form.FormValidating && time.Now().Before(deadline) {
+			tt.Frame()
+			time.Sleep(time.Millisecond)
+		}
+		if fm.PeekPhase() != form.FormIdle || arr.PeekItems()[1].V.PeekStatus().Phase != form.FieldInvalid {
+			t.Fatalf("expected FormIdle with row 2 invalid, phase=%v row2=%+v", fm.PeekPhase(), arr.PeekItems()[1].V.PeekStatus())
+		}
+	})
+
+	t.Run("AutoRebaseSnapshotPreservesUnsentEdits", func(t *testing.T) {
+		fm := form.New(form.FormOptions{AutoRebase: true})
+		x := form.NewField(fm, "a")
+		arr := form.NewArrayField(fm, []int{1}, newRegRow)
+		tt := ui.NewTester(func() {
+			form.BindField(x)
+			ui.Text("rebase")
+		}, 300, 200)
+		defer assertTesterClean(t, tt)
+
+		x.Set("sent")
+		rel := make(chan struct{})
+		fm.Submit(func(context.Context) error {
+			<-rel
+			return nil
+		})
+		// Edit both field and array while POST is in flight.
+		x.Set("unsent")
+		arr.Append(newRegRow(2))
+		close(rel)
+		deadline := time.Now().Add(300 * time.Millisecond)
+		for fm.PeekPhase() == form.FormSubmitting && time.Now().Before(deadline) {
+			tt.Frame()
+			time.Sleep(time.Millisecond)
+		}
+		if fm.PeekPhase() != form.FormSubmitted || !fm.PeekDirty() {
+			t.Fatalf("expected FormSubmitted and Dirty=true for unsent edits, phase=%v dirty=%v", fm.PeekPhase(), fm.PeekDirty())
+		}
+		if x.Reset(); x.Peek() != "sent" {
+			t.Fatalf("expected baseline promoted to 'sent', got %q", x.Peek())
+		}
+	})
+
+	t.Run("StaleBlurEditAndResetToDiscardOldAsync", func(t *testing.T) {
+		fm := form.New()
+		rel1 := make(chan struct{})
+		x1 := form.NewField(fm, "old", form.WithAsyncValidate(func(_ context.Context, s string) (string, error) {
+			<-rel1
+			return s, nil
+		}, 0))
+		rel2 := make(chan struct{})
+		x2 := form.NewField(fm, "old", form.WithAsyncValidate(func(_ context.Context, s string) (string, error) {
+			<-rel2
+			return s, nil
+		}, 0))
+		tt := ui.NewTester(func() {
+			form.BindField(x1)
+			form.BindField(x2)
+			ui.Text("stale")
+		}, 300, 200)
+		defer assertTesterClean(t, tt)
+
+		x1.Blur()
+		x1.Set("new")
+		close(rel1)
+		x2.Blur()
+		x2.ResetTo("new")
+		close(rel2)
+		tt.Frame()
+		time.Sleep(15 * time.Millisecond)
+		tt.Frame()
+		if x1.PeekStatus().Msg == "old" || x2.PeekStatus().Msg == "old" {
+			t.Fatalf("stale async validator overwrote x1=%+v x2=%+v", x1.PeekStatus(), x2.PeekStatus())
+		}
+	})
+
+	t.Run("PendingCanceledAndCrossInvalidSettleFormValidating", func(t *testing.T) {
+		fm := form.New()
+		x := form.NewField(fm, "a",
+			form.WithValidate(func(s string) string {
+				if s == "" {
+					return "required"
+				}
+				return ""
+			}),
+			form.WithAsyncValidate(func(ctx context.Context, _ string) (string, error) {
+				<-ctx.Done()
+				return "", ctx.Err()
+			}, 0),
+		)
+		tt := ui.NewTester(func() { form.BindField(x); ui.Text("pending") }, 300, 200)
+		defer assertTesterClean(t, tt)
+
+		fm.Submit(nil)
+		x.Set("")
+		tt.Frame()
+		if fm.PeekPhase() == form.FormValidating {
+			t.Fatalf("stuck in FormValidating after sync error: field=%+v", x.PeekStatus())
+		}
+
+		fm2 := form.New()
+		x2 := form.NewField(fm2, 0, form.WithAsyncValidate(func(ctx context.Context, _ int) (string, error) {
+			<-ctx.Done()
+			return "", ctx.Err()
+		}, 0))
+		fm2.AddValidator(func(s *form.ErrorSink) { s.Set(x2, "cross error") })
+		tt2 := ui.NewTester(func() { form.BindField(x2); ui.Text("cross") }, 300, 200)
+		defer assertTesterClean(t, tt2)
+
+		fm2.Submit(nil)
+		tt2.Frame()
+		if fm2.PeekPhase() == form.FormValidating || x2.PeekStatus().Msg != "cross error" {
+			t.Fatalf("stuck or missing cross error: phase=%v status=%+v", fm2.PeekPhase(), x2.PeekStatus())
+		}
+	})
+
+	t.Run("RemovedArrayRowUnbindsWithListenTo", func(t *testing.T) {
+		fm := form.New()
+		src := form.NewField(fm, 0)
+		arr := form.NewArrayField(fm, []int{1}, newRegRow)
+		row0 := arr.PeekItems()[0]
+		calls := 0
+		row0.V.WithListenTo(src).WithValidate(func(int) string {
+			calls++
+			return ""
+		})
+		row0.V.Blur()
+		arr.Remove(row0.Key())
+		src.Set(1)
+		if calls != 1 {
+			t.Fatalf("removed array row still listened to src: calls=%d", calls)
+		}
+	})
+
+	t.Run("ArrayBaselineResetRebaseAndScopeSetActiveReactive", func(t *testing.T) {
+		fm := form.New()
+		arr := form.NewArrayField(fm, []int{1}, newRegRow)
+		dirtyMemo := ui.NewMemo(fm.Dirty)
+		arr.Append(newRegRow(2))
+		_ = dirtyMemo.Peek()
+		fm.Rebase()
+		if dirtyMemo.Peek() || fm.PeekDirty() {
+			t.Fatalf("expected clean after Rebase: memo=%v direct=%v", dirtyMemo.Peek(), fm.PeekDirty())
+		}
+		arr.Remove(arr.PeekItems()[0].Key())
+		fm.Reset()
+		if fm.PeekDirty() || dirtyMemo.Peek() || len(arr.PeekItems()) != 2 {
+			t.Fatalf("expected Reset to restore structure: dirty=%v memo=%v len=%d", fm.PeekDirty(), dirtyMemo.Peek(), len(arr.PeekItems()))
+		}
+
+		fm2 := form.New()
+		sc := fm2.Scope("address")
+		v := form.NewField(sc, 0)
+		v.Set(1)
+		dMemo := ui.NewMemo(fm2.Dirty)
+		if !dMemo.Peek() {
+			t.Fatal("expected dirty true")
+		}
+		sc.SetActive(false)
+		if dMemo.Peek() || fm2.PeekDirty() {
+			t.Fatalf("expected reactive dirty false after SetActive(false): memo=%v direct=%v", dMemo.Peek(), fm2.PeekDirty())
+		}
+	})
+
+	t.Run("SubmitPanicRecoversCleanly", func(t *testing.T) {
+		// Windowless headless panic unwinding still resets FormSubmitting.
+		fm := form.New()
+		func() {
+			defer func() { _ = recover() }()
+			fm.Submit(func(context.Context) error { panic("boom") })
+		}()
+		if fm.PeekPhase() != form.FormSubmitFailed || fm.FormError() == "" {
+			t.Fatalf("expected FormSubmitFailed after recovered headless panic, phase=%v err=%q", fm.PeekPhase(), fm.FormError())
+		}
+
+		// Background window-bound panic transitions cleanly via win.Post without crashing process.
+		fm2 := form.New()
+		f2 := form.NewField(fm2, "ok")
+		tt := ui.NewTester(func() { form.BindField(f2); ui.Text("panic-bg") }, 300, 200)
+		defer assertTesterClean(t, tt)
+
+		fm2.Submit(func(context.Context) error { panic("bg-boom") })
+		deadline := time.Now().Add(300 * time.Millisecond)
+		for fm2.PeekPhase() == form.FormSubmitting && time.Now().Before(deadline) {
+			tt.Frame()
+			time.Sleep(time.Millisecond)
+		}
+		if fm2.PeekPhase() != form.FormSubmitFailed || fm2.FormError() == "" {
+			t.Fatalf("expected FormSubmitFailed on background panic, phase=%v err=%q", fm2.PeekPhase(), fm2.FormError())
+		}
+	})
 }
 
 func BenchmarkFormFieldSetAndValidate(b *testing.B) {

@@ -145,12 +145,15 @@ type Registrar interface {
 	rootForm() *Form
 	namePrefix() string
 	isScopeActive() bool
+	isScopeActiveReactive() bool
 	registerNode(n fieldNode)
 }
 
 type fieldNode interface {
 	fullName() string
 	isActive() bool
+	isActiveReactive() bool
+	collectActiveLeaves(dst []fieldNode) []fieldNode
 	peekDirty() bool
 	dirtyReactive() bool
 	statusValue() FieldStatus
@@ -159,9 +162,11 @@ type fieldNode interface {
 	clearIfValidOrReset()
 	resetToBaseline()
 	rebaseBaseline()
+	captureSnapshot() any
+	rebaseToSnapshot(snap any)
 	disposePending()
 	focusIfBound() bool
-	addDependent(fn func())
+	addDependent(fn func()) (unbind func())
 	attachView(win viewHost, ctrl elementRef) uint64
 	detachView(token uint64)
 }

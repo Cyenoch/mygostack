@@ -2,16 +2,19 @@ package form
 
 import (
 	"context"
-	"slices"
+	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo/ui"
 )
 
+var nextDepID atomic.Uint64
+
 // FieldOption configures a typed *Field[T].
 type FieldOption[T any] func(*Field[T])
 
-// WithName assigns the field's local name (prefixed by any enclosing Scope or ArrayField).
+// WithName sets the field's local name (prefixed by any enclosing Scope or ArrayField).
 func WithName[T any](name string) FieldOption[T] {
 	return func(f *Field[T]) { f.name = name }
 }
@@ -61,6 +64,11 @@ func WithRevalidateMode[T any](m ValidateMode) FieldOption[T] {
 	}
 }
 
+type depEntry struct {
+	id uint64
+	fn func()
+}
+
 // Field is a pure, windowless strongly-typed form field handle holding *ui.Signal[T]
 // and an atomic *ui.Signal[FieldStatus]. It never calls ui.Current() or ui.Watch at
 // construction time.
@@ -80,10 +88,11 @@ type Field[T any] struct {
 	asyncValidator asyncValidator[T]
 	debounce       time.Duration
 	deps           []fieldNode
+	unbindDeps     []func()
 	initialMode    *ValidateMode
 	revalidateMode *ValidateMode
 
-	dependents []func()
+	dependents []depEntry
 
 	// View-bound state (nil in pure headless Go tests).
 	viewToken   uint64
@@ -113,14 +122,14 @@ func NewFieldFunc[T any](reg Registrar, init T, equal func(a, b T) bool, opts ..
 		equal = func(_, _ T) bool { return false }
 	}
 	f := &Field[T]{
-		reg:        reg,
-		form:       reg.rootForm(),
-		equal:      equal,
-		value:      ui.NewSignalFunc(init, equal),
-		baseline:   ui.NewSignalFunc(init, equal),
-		status:     ui.NewSignal(FieldStatus{Phase: FieldIdle}),
-		touched:    ui.NewSignal(false),
-		blurred:    ui.NewSignal(false),
+		reg:         reg,
+		form:        reg.rootForm(),
+		equal:       equal,
+		value:       ui.NewSignalFunc(init, equal),
+		baseline:    ui.NewSignalFunc(init, equal),
+		status:      ui.NewSignal(FieldStatus{Phase: FieldIdle}),
+		touched:     ui.NewSignal(false),
+		blurred:     ui.NewSignal(false),
 		lastHandled: init,
 		hasHandled:  true,
 	}
@@ -130,14 +139,30 @@ func NewFieldFunc[T any](reg Registrar, init T, equal func(a, b T) bool, opts ..
 		}
 	}
 	reg.registerNode(f)
-	for _, dep := range f.deps {
-		dep.addDependent(f.onDependencyChanged)
-	}
+	f.bindDependencies()
 
 	if f.effectiveInitialMode() == ValidateOnMount {
 		f.validateInternal(false)
 	}
 	return f
+}
+
+func (f *Field[T]) bindDependencies() {
+	if len(f.unbindDeps) > 0 || len(f.deps) == 0 {
+		return
+	}
+	for _, dep := range f.deps {
+		if dep != nil {
+			f.unbindDeps = append(f.unbindDeps, dep.addDependent(f.onDependencyChanged))
+		}
+	}
+}
+
+func (f *Field[T]) unbindDependencies() {
+	for _, unbind := range f.unbindDeps {
+		unbind()
+	}
+	f.unbindDeps = nil
 }
 
 func (f *Field[T]) fieldNodeRef() fieldNode { return f }
@@ -195,7 +220,7 @@ func (f *Field[T]) Blur() {
 	}
 }
 
-// Validate runs synchronization validation immediately and flushes async validation if any.
+// Validate runs synchronous validation immediately and flushes async validation if any.
 func (f *Field[T]) Validate() FieldStatus {
 	f.validateInternal(true)
 	return f.status.Peek()
@@ -203,7 +228,10 @@ func (f *Field[T]) Validate() FieldStatus {
 
 // Reset restores value to baseline and clears status, touched, blurred, and pending async work.
 func (f *Field[T]) Reset() {
+	wasPending := f.isPendingStatus()
+	f.disposed = false
 	f.cancelPending()
+	f.bindDependencies()
 	base := f.baseline.Peek()
 	f.lastHandled = base
 	f.hasHandled = true
@@ -212,11 +240,17 @@ func (f *Field[T]) Reset() {
 	f.touched.Set(false)
 	f.blurred.Set(false)
 	f.status.Set(FieldStatus{Phase: FieldIdle})
+	if wasPending && f.form != nil {
+		f.form.onFieldSettled()
+	}
 }
 
 // ResetTo sets a new baseline val, resets value to val, and clears status & dirty state.
 func (f *Field[T]) ResetTo(val T) {
+	wasPending := f.isPendingStatus()
+	f.disposed = false
 	f.cancelPending()
+	f.bindDependencies()
 	f.lastHandled = val
 	f.hasHandled = true
 	f.revalidating = false
@@ -225,19 +259,40 @@ func (f *Field[T]) ResetTo(val T) {
 	f.touched.Set(false)
 	f.blurred.Set(false)
 	f.status.Set(FieldStatus{Phase: FieldIdle})
+	if wasPending && f.form != nil {
+		f.form.onFieldSettled()
+	}
 }
 
 // Rebase promotes the current value to the clean baseline so Dirty() becomes false.
 func (f *Field[T]) Rebase() {
-	f.cancelPending()
-	cur := f.value.Peek()
-	f.lastHandled = cur
-	f.hasHandled = true
-	f.revalidating = false
-	f.baseline.Set(cur)
-	f.touched.Set(false)
-	f.blurred.Set(false)
-	f.status.Set(FieldStatus{Phase: FieldIdle})
+	f.rebaseToSnapshot(f.value.Peek())
+}
+
+func (f *Field[T]) captureSnapshot() any {
+	return f.value.Peek()
+}
+
+func (f *Field[T]) rebaseToSnapshot(raw any) {
+	snap, ok := raw.(T)
+	if !ok {
+		return
+	}
+	f.baseline.Set(snap)
+	// Only clear status/touched/pending if no newer unsent edit happened since snap.
+	if f.equal(f.value.Peek(), snap) {
+		wasPending := f.isPendingStatus()
+		f.cancelPending()
+		f.lastHandled = snap
+		f.hasHandled = true
+		f.revalidating = false
+		f.touched.Set(false)
+		f.blurred.Set(false)
+		f.status.Set(FieldStatus{Phase: FieldIdle})
+		if wasPending && f.form != nil {
+			f.form.onFieldSettled()
+		}
+	}
 }
 
 func (f *Field[T]) Name() string { return f.name }
@@ -274,7 +329,7 @@ func (f *Field[T]) WithListenTo(deps ...FieldHandle) *Field[T] {
 		}
 		node := dep.fieldNodeRef()
 		f.deps = append(f.deps, node)
-		node.addDependent(f.onDependencyChanged)
+		f.unbindDeps = append(f.unbindDeps, node.addDependent(f.onDependencyChanged))
 	}
 	return f
 }
@@ -305,13 +360,25 @@ func (f *Field[T]) fullName() string {
 	return p + "." + f.name
 }
 
-func (f *Field[T]) isActive() bool { return f.reg.isScopeActive() }
+func (f *Field[T]) isActive() bool         { return f.reg.isScopeActive() }
+func (f *Field[T]) isActiveReactive() bool { return f.reg.isScopeActiveReactive() }
 
-func (f *Field[T]) peekDirty() bool { return f.PeekDirty() }
+func (f *Field[T]) collectActiveLeaves(dst []fieldNode) []fieldNode {
+	if f.isActive() {
+		return append(dst, f)
+	}
+	return dst
+}
 
+func (f *Field[T]) peekDirty() bool     { return f.PeekDirty() }
 func (f *Field[T]) dirtyReactive() bool { return f.Dirty() }
 
 func (f *Field[T]) statusValue() FieldStatus { return f.status.Peek() }
+
+func (f *Field[T]) isPendingStatus() bool {
+	ph := f.status.Peek().Phase
+	return ph == FieldDebouncing || ph == FieldValidating
+}
 
 func (f *Field[T]) effectiveInitialMode() ValidateMode {
 	if f.initialMode != nil {
@@ -349,6 +416,14 @@ func (f *Field[T]) handleValueChanged(v T) {
 	f.hasHandled = true
 	f.touched.Set(true)
 
+	// Any value edit immediately invalidates prior pending debounce/async validations,
+	// even if currentMode != ValidateOnChange (prevents stale Blur async from overwriting).
+	wasPending := f.isPendingStatus()
+	f.cancelPending()
+	if wasPending {
+		f.status.Set(FieldStatus{Phase: FieldIdle})
+	}
+
 	if f.form != nil {
 		f.form.onFieldEdited()
 	}
@@ -361,20 +436,36 @@ func (f *Field[T]) handleValueChanged(v T) {
 	if f.currentMode() == ValidateOnChange {
 		f.validateInternal(false)
 	}
+	if f.form != nil && f.form.phase.Peek() == FormValidating && !f.isPendingStatus() {
+		f.form.onFieldSettled()
+	}
 
-	for _, depFn := range f.dependents {
-		depFn()
+	deps := append([]depEntry(nil), f.dependents...)
+	for _, dep := range deps {
+		dep.fn()
 	}
 }
 
 func (f *Field[T]) onDependencyChanged() {
+	if f.disposed {
+		return
+	}
 	if f.touched.Peek() || f.blurred.Peek() || f.PeekDirty() || (f.form != nil && f.form.SubmitCount() > 0) {
 		f.validateInternal(false)
 	}
 }
 
-func (f *Field[T]) addDependent(fn func()) {
-	f.dependents = append(f.dependents, fn)
+func (f *Field[T]) addDependent(fn func()) func() {
+	id := nextDepID.Add(1)
+	f.dependents = append(f.dependents, depEntry{id: id, fn: fn})
+	return func() {
+		for i, d := range f.dependents {
+			if d.id == id {
+				f.dependents = append(f.dependents[:i], f.dependents[i+1:]...)
+				return
+			}
+		}
+	}
 }
 
 func (f *Field[T]) validateSyncAndFlush(immediate bool) FieldPhase {
@@ -383,25 +474,30 @@ func (f *Field[T]) validateSyncAndFlush(immediate bool) FieldPhase {
 }
 
 func (f *Field[T]) validateInternal(immediate bool) {
+	wasPending := f.isPendingStatus()
 	val := f.value.Peek()
 	for _, fn := range f.syncValidators {
 		if msg := fn(val); msg != "" {
 			f.cancelPending()
-			f.gen++
 			f.revalidating = true
 			f.status.Set(FieldStatus{
 				Phase:  FieldInvalid,
 				Source: ErrorSync,
 				Msg:    msg,
 			})
+			if wasPending && f.form != nil {
+				f.form.onFieldSettled()
+			}
 			return
 		}
 	}
 
 	if f.asyncValidator == nil {
 		f.cancelPending()
-		f.gen++
 		f.status.Set(FieldStatus{Phase: FieldValid})
+		if wasPending && f.form != nil {
+			f.form.onFieldSettled()
+		}
 		return
 	}
 
@@ -410,7 +506,6 @@ func (f *Field[T]) validateInternal(immediate bool) {
 
 func (f *Field[T]) scheduleAsync(val T, immediate bool) {
 	f.cancelPending()
-	f.gen++
 	myGen := f.gen
 
 	runFetch := func() {
@@ -425,9 +520,25 @@ func (f *Field[T]) scheduleAsync(val T, immediate bool) {
 		asyncFn := f.asyncValidator
 
 		if win == nil {
-			// Headless synchronous execution when no UI window is attached.
-			msg, err := asyncFn(ctx, val)
-			cancel()
+			var msg string
+			var err error
+			var panicked any
+			func() {
+				defer func() {
+					cancel()
+					if r := recover(); r != nil {
+						panicked = r
+					}
+				}()
+				msg, err = asyncFn(ctx, val)
+			}()
+			if panicked != nil {
+				if !f.disposed && f.gen == myGen {
+					f.cancelCtx = nil
+					f.applyAsyncOutcome("", fmt.Errorf("form: async validation panic: %v", panicked))
+				}
+				panic(panicked)
+			}
 			if f.disposed || f.gen != myGen {
 				return
 			}
@@ -437,7 +548,16 @@ func (f *Field[T]) scheduleAsync(val T, immediate bool) {
 		}
 
 		go func() {
-			msg, err := asyncFn(ctx, val)
+			var msg string
+			var err error
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						err = fmt.Errorf("form: async validation panic: %v", r)
+					}
+				}()
+				msg, err = asyncFn(ctx, val)
+			}()
 			win.Post(func() {
 				defer cancel()
 				if f.disposed || f.gen != myGen {
@@ -493,6 +613,7 @@ func (f *Field[T]) applyAsyncOutcome(msg string, err error) {
 }
 
 func (f *Field[T]) cancelPending() {
+	f.gen++
 	if f.cancelTimer != nil {
 		f.cancelTimer()
 		f.cancelTimer = nil
@@ -504,14 +625,17 @@ func (f *Field[T]) cancelPending() {
 }
 
 func (f *Field[T]) applyServerError(msg string) {
+	wasPending := f.isPendingStatus()
 	f.cancelPending()
-	f.gen++
 	f.revalidating = true
 	f.status.Set(FieldStatus{
 		Phase:  FieldInvalid,
 		Source: ErrorServer,
 		Msg:    msg,
 	})
+	if wasPending && f.form != nil {
+		f.form.onFieldSettled()
+	}
 }
 
 func (f *Field[T]) clearIfValidOrReset() {
@@ -523,9 +647,13 @@ func (f *Field[T]) resetToBaseline() { f.Reset() }
 func (f *Field[T]) rebaseBaseline() { f.Rebase() }
 
 func (f *Field[T]) disposePending() {
+	wasPending := f.isPendingStatus()
 	f.disposed = true
 	f.cancelPending()
-	f.gen++
+	f.unbindDependencies()
+	if wasPending && f.form != nil {
+		f.form.onFieldSettled()
+	}
 }
 
 func (f *Field[T]) focusIfBound() bool {
@@ -551,12 +679,18 @@ func (f *Field[T]) detachView(token uint64) {
 	if f.viewToken != token {
 		return
 	}
+	wasPending := f.isPendingStatus()
 	f.cancelPending()
 	f.win = nil
 	f.ctrl = nil
+	if wasPending {
+		f.status.Set(FieldStatus{Phase: FieldIdle})
+		if f.form != nil {
+			f.form.onFieldSettled()
+		}
+	}
 }
 
-// BindWatch attaches a reactive watch for direct signal writes inside the caller's Owner.
 func (f *Field[T]) bindWatchInOwner() {
 	ui.WatchFunc(
 		func() T { return f.value.Get() },
@@ -573,8 +707,7 @@ func (f *Field[T]) bindViewInOwner(win viewHost, ctrl elementRef) {
 	})
 }
 
-// Reset clears the field back to baseline.
+// SetBaseline updates the field's baseline value directly.
 func (f *Field[T]) SetBaseline(v T) { f.baseline.Set(v) }
 
-// Remove unused import warning helper check.
-var _ = slices.Equal[[]string, string]
+func (f *Field[T]) boundWindow() viewHost { return f.win }
