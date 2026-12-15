@@ -2,11 +2,9 @@ package query
 
 import (
 	"context"
-	"sync/atomic"
+	"math"
 	"time"
 )
-
-var nextDefID atomic.Uint64
 
 // RetryPolicy decides whether a failed fetch should retry and after what delay.
 // attempt starts at 1 for the first failure.
@@ -15,15 +13,17 @@ type RetryPolicy func(attempt int, err error) (delay time.Duration, retry bool)
 // ExponentialBackoff returns a RetryPolicy retrying up to maxAttempts times with
 // exponential delay capped at maxDelay.
 func ExponentialBackoff(maxAttempts int, base, maxDelay time.Duration) RetryPolicy {
+	if maxDelay <= 0 {
+		maxDelay = math.MaxInt64
+	}
 	return func(attempt int, _ error) (time.Duration, bool) {
-		if attempt > maxAttempts || maxAttempts <= 0 {
+		if attempt > maxAttempts || attempt < 1 {
 			return 0, false
 		}
-		d := base << min(attempt-1, 30)
-		if maxDelay > 0 && d > maxDelay {
-			d = maxDelay
+		if base > maxDelay>>(attempt-1) {
+			return maxDelay, true
 		}
-		return d, true
+		return max(base, 0) << (attempt - 1), true
 	}
 }
 
@@ -32,7 +32,8 @@ func NoRetry() RetryPolicy {
 	return func(int, error) (time.Duration, bool) { return 0, false }
 }
 
-// Spec configures a strongly-typed QueryDef[K, V].
+// Spec configures a query family. Non-positive StaleTime and GCTime inherit
+// the client defaults. A family cannot override either default with zero.
 type Spec[K comparable, V any] struct {
 	// Name is an optional debug/diagnostic label (never used for cache hashing).
 	Name string
@@ -47,24 +48,19 @@ type Spec[K comparable, V any] struct {
 	Equal func(a, b V) bool
 	// Tags derives typed invalidation tags for key k.
 	Tags func(k K) []Tag
-	// Fetch loads data for key k.
+	// Fetch runs on a worker. Published values and their backing storage are read-only.
 	Fetch func(ctx context.Context, k K) (V, error)
 }
 
-// QueryDef is the typed, immutable definition of a query family.
+// QueryDef identifies a query family by pointer. A copy is a distinct family.
+// The zero value supports SetData and GetData without a fetch function.
 type QueryDef[K comparable, V any] struct {
-	id    uint64
-	spec  Spec[K, V]
-	equal func(a, b V) bool
+	spec Spec[K, V]
 }
 
-// Define creates a QueryDef[K, V] from Spec[K, V].
+// Define creates a query family. Reuse the returned pointer across calls.
 func Define[K comparable, V any](spec Spec[K, V]) *QueryDef[K, V] {
-	return &QueryDef[K, V]{
-		id:    nextDefID.Add(1),
-		spec:  spec,
-		equal: spec.Equal,
-	}
+	return &QueryDef[K, V]{spec: spec}
 }
 
 // Name returns the debug name of this query definition.
@@ -118,13 +114,13 @@ func (f FetchStatus) String() string {
 type Phase uint8
 
 const (
-	// PhaseLoading means no data is available and a fetch (or paused wait) is active.
+	// PhaseLoading includes idle waits for dependencies. Check FetchStatus for activity.
 	PhaseLoading Phase = iota
 	// PhasePlaceholder means placeholder/previous data is shown while loading a new key.
 	PhasePlaceholder
 	// PhaseReady means real data for the current key is available and idle.
 	PhaseReady
-	// PhaseRefreshing means real data is shown while a background SWR refresh is running.
+	// PhaseRefreshing means real data is shown during a running or paused refresh.
 	PhaseRefreshing
 	// PhaseError means no data is available and the latest fetch failed.
 	PhaseError

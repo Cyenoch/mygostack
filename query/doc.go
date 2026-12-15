@@ -1,16 +1,16 @@
-// Package query provides a type-safe, zero-reflection async data and cache layer
-// designed for Go 1.27 and MyGo's fine-grained Solid-2 reactive model.
+// Package query provides a typed, shared cache and reactive queries for MyGo.
+// Reuse a Client and definition pointers across windows. Cache operations are
+// safe on workers. Fetch, Equal and Retry must be safe for concurrent use.
+// Treat published values as immutable, including nested maps, slices and
+// pointers. Copy mutable storage before publishing changes with SetData.
 //
-// Key architectural guarantees:
-//   - Per-Def Typed Buckets (QueryDef[K comparable, V any]) with zero JSON key serialization
-//   - Four-level invalidation: Exact (O(1)), Family, Typed Predicate (Where), and Typed Tag
-//   - Reference-counted singleflight cancellation plus monotonic writeGen stale-write guard
-//   - Explicit 6-state Phase enum mapped via ui.DynamicOn into 3 UI slots in query.View so
-//     background SWR refreshes never destroy or rebuild the mounted content subtree
-//   - Client-level injectable Clock (never bound to a single closable window's c.After) and
-//     multi-window-safe Dispatcher avoiding silent Post drops on window close
-//   - Explicit Handle passing (client.WithActive(rc.Active())) to gate Keep-Alive polling and
-//     refocus storms, avoiding broken call-stack Context hacks across Show/Dynamic/For/Dialog
-//   - Explicit AttachApp() for mygo.Network and mygo.App.OnMemoryWarning so ui.Tester runs
-//     without panicking on needsApp
+// Create subscriptions and mutations inside a UI Owner. Use their readers,
+// Refetch, Mutate and Reset on the UI thread. Run blocking Ensure and
+// MutateAsync on workers. Mutation hooks and optimistic rollbacks run on the
+// UI thread. A page can share one WithActive handle across subscriptions.
+//
+// In App.Run, call AttachApp once and detach before Close. Tests can drive
+// connectivity with SetOnline and SetMetered. Close cancels work and clears
+// the cache. Subsequent writes are ignored, Ensure returns context.Canceled,
+// and mounted results retain their last published snapshots.
 package query

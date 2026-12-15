@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -20,7 +21,9 @@ const (
 // ErrOffline is returned by Ensure when the client is offline.
 var ErrOffline = errors.New("query: offline")
 
-// ClientOptions configures a shared QueryClient.
+// ClientOptions sets shared defaults. Non-positive DefaultStaleTime makes
+// data immediately stale. DefaultGCTime defaults to five minutes when zero.
+// A negative default evicts unused entries immediately.
 type ClientOptions struct {
 	DefaultStaleTime    time.Duration
 	DefaultGCTime       time.Duration
@@ -65,6 +68,7 @@ type anyTable interface {
 	invalidateAll(c *Client)
 	evictUnused(c *Client)
 	onOnline(c *Client)
+	collectMetered(*[]entryObserver)
 	clearAll(c *Client)
 }
 
@@ -72,57 +76,38 @@ type anyEntry interface {
 	invalidateFromTag(c *Client)
 }
 
-type flightState uint8
-
-const (
-	flightRunning flightState = iota
-	flightBackoff
-	flightPaused
-	flightSettled
-)
-
 type flight[V any] struct {
-	state         flightState
 	ctx           context.Context
 	cancel        context.CancelFunc
 	waiters       int
 	keepAlive     bool
 	startWriteGen uint64
 	done          chan struct{}
-	doneOnce      sync.Once
 	res           V
 	err           error
 	retryAttempt  int
 	retryStop     func() bool
 }
 
-func (f *flight[V]) settle(err error) {
+// Only the attached flight can settle, under Client.mu.
+func (e *entry[K, V]) finishFlight(val V, err error) {
+	f := e.activeFlight
+	e.activeFlight = nil
+	e.fetch = FetchIdle
+	if f == nil {
+		return
+	}
 	if f.retryStop != nil {
 		f.retryStop()
-		f.retryStop = nil
 	}
-	f.state = flightSettled
-	if f.err == nil && err != nil {
-		f.err = err
-	}
+	f.res, f.err = val, err
 	f.cancel()
-	f.doneOnce.Do(func() {
-		close(f.done)
-	})
+	close(f.done)
 }
 
-func (f *flight[V]) settleSuccess(val V) {
-	if f.retryStop != nil {
-		f.retryStop()
-		f.retryStop = nil
-	}
-	f.state = flightSettled
-	f.res = val
-	f.err = nil
-	f.cancel()
-	f.doneOnce.Do(func() {
-		close(f.done)
-	})
+func (e *entry[K, V]) cancelFlight() {
+	var zero V
+	e.finishFlight(zero, context.Canceled)
 }
 
 type entryObserver interface {
@@ -130,6 +115,7 @@ type entryObserver interface {
 	isActiveObserver() bool
 	wantsReconnectRefetch() bool
 	syncPollState()
+	pausesOnMetered() bool
 }
 
 type entry[K comparable, V any] struct {
@@ -142,8 +128,7 @@ type entry[K comparable, V any] struct {
 	err         error
 	updatedAt   time.Time
 	invalidated bool
-	fetching    bool
-	paused      bool
+	fetch       FetchStatus
 
 	writeGen     uint64
 	gcGen        uint64
@@ -261,12 +246,7 @@ func (t *table[K, V]) deleteEntryLocked(c *Client, e *entry[K, V]) {
 func (t *table[K, V]) invalidateEntryLocked(c *Client, e *entry[K, V]) {
 	e.invalidated = true
 	e.writeGen++
-	if f := e.activeFlight; f != nil {
-		f.settle(context.Canceled)
-		e.activeFlight = nil
-		e.fetching = false
-		e.paused = false
-	}
+	e.cancelFlight()
 	if e.hasActiveObserver() {
 		c.startOrJoinFlightLocked(t, e, false)
 	} else {
@@ -291,41 +271,36 @@ func (t *table[K, V]) evictUnused(c *Client) {
 	}
 }
 
+func (t *table[K, V]) collectMetered(out *[]entryObserver) {
+	for _, e := range t.entries {
+		for obs := range e.observers {
+			if obs.pausesOnMetered() {
+				*out = append(*out, obs)
+			}
+		}
+	}
+}
+
 func (t *table[K, V]) onOnline(c *Client) {
 	for _, e := range t.entries {
-		if f := e.activeFlight; f != nil && f.state == flightPaused {
+		if f := e.activeFlight; f != nil {
+			if e.fetch != FetchPaused {
+				continue
+			}
 			if f.waiters > 0 || f.keepAlive || e.hasReconnectObserver() {
-				f.state = flightRunning
-				e.paused = false
-				e.fetching = true
-				e.enqueueObservers(c)
 				c.launchFetchAttempt(t, e, f)
 			} else {
-				f.settle(ErrOffline)
-				e.activeFlight = nil
-				e.paused = false
-				e.fetching = false
+				var zero V
+				e.finishFlight(zero, ErrOffline)
 				e.enqueueObservers(c)
-				if len(e.observers) == 0 {
-					c.scheduleGCLocked(t, e)
-				}
+				c.scheduleGCLocked(t, e)
 			}
-			continue
-		}
-		if e.activeFlight == nil && e.paused {
-			e.paused = false
-			if e.hasReconnectObserver() && e.isStale(c.clock.Now(), c.staleTimeOf(t.def.spec.StaleTime)) {
-				c.startOrJoinFlightLocked(t, e, false)
-			} else {
-				e.enqueueObservers(c)
-				if len(e.observers) == 0 {
-					c.scheduleGCLocked(t, e)
-				}
-			}
-			continue
-		}
-		if e.activeFlight == nil && e.hasReconnectObserver() && e.isStale(c.clock.Now(), c.staleTimeOf(t.def.spec.StaleTime)) {
+		} else if e.hasReconnectObserver() && e.isStale(c.clock.Now(), c.staleTimeOf(t.def.spec.StaleTime)) {
 			c.startOrJoinFlightLocked(t, e, false)
+		} else if e.fetch == FetchPaused {
+			e.fetch = FetchIdle
+			e.enqueueObservers(c)
+			c.scheduleGCLocked(t, e)
 		}
 	}
 }
@@ -333,12 +308,7 @@ func (t *table[K, V]) onOnline(c *Client) {
 func (t *table[K, V]) clearAll(c *Client) {
 	for _, e := range t.entries {
 		c.cancelGCLocked(e)
-		if f := e.activeFlight; f != nil {
-			f.settle(context.Canceled)
-			e.activeFlight = nil
-			e.fetching = false
-			e.paused = false
-		}
+		e.cancelFlight()
 	}
 	clear(t.entries)
 }
@@ -348,7 +318,7 @@ type Client struct {
 	mu          sync.Mutex
 	opts        ClientOptions
 	clock       Clock
-	buckets     map[uint64]anyTable
+	buckets     map[any]anyTable
 	byTag       map[Tag]map[anyEntry]struct{}
 	notifyQueue []entryObserver
 
@@ -356,16 +326,19 @@ type Client struct {
 	windowCounts map[*ui.Context]int
 
 	online  bool
-	metered bool
+	metered atomic.Bool
 	closed  atomic.Bool
 	baseCtx context.Context
 	cancel  context.CancelFunc
 }
 
-// NewClient creates a new QueryClient. Safe in headless tests and ui.Tester without App.Run.
+// NewClient creates a cache and panics if given more than one configuration.
 func NewClient(opts ...ClientOptions) *Client {
 	var cfg ClientOptions
-	if len(opts) > 0 {
+	if len(opts) > 1 {
+		panic("query: NewClient accepts at most one ClientOptions")
+	}
+	if len(opts) == 1 {
 		cfg = opts[0]
 	}
 	if cfg.DefaultGCTime == 0 {
@@ -385,7 +358,7 @@ func NewClient(opts ...ClientOptions) *Client {
 	return &Client{
 		opts:         cfg,
 		clock:        clk,
-		buckets:      make(map[uint64]anyTable),
+		buckets:      make(map[any]anyTable),
 		byTag:        make(map[Tag]map[anyEntry]struct{}),
 		windowCounts: make(map[*ui.Context]int),
 		online:       true,
@@ -405,7 +378,8 @@ func (c *Client) WithActive(active ui.Reader[bool]) Handle {
 }
 
 // AttachApp explicitly binds OS network monitoring (mygo.Network) and memory pressure
-// eviction (mygo.App.OnMemoryWarning). Call only in real App runs, not under ui.Tester.
+// eviction (mygo.App.OnMemoryWarning). Call on the UI thread during App.Run. Call the returned
+// detach function before closing the client.
 func (c *Client) AttachApp() func() {
 	st := mygo.Network.Status()
 	c.SetOnline(st.Online)
@@ -440,11 +414,23 @@ func (c *Client) SetOnline(online bool) {
 // SetMetered updates the client's metered network flag.
 func (c *Client) SetMetered(metered bool) {
 	c.mu.Lock()
-	c.metered = metered
+	var affected []entryObserver
+	if c.metered.Swap(metered) != metered {
+		for _, tbl := range c.buckets {
+			tbl.collectMetered(&affected)
+		}
+	}
 	c.mu.Unlock()
+	if len(affected) > 0 {
+		c.dispatchUI(func() {
+			for _, obs := range affected {
+				obs.syncPollState()
+			}
+		})
+	}
 }
 
-// EvictUnused immediately removes all entries with zero active observers and no active flight.
+// EvictUnused immediately removes all entries with no observers and no active flight.
 func (c *Client) EvictUnused() {
 	c.mu.Lock()
 	for _, tbl := range c.buckets {
@@ -464,6 +450,7 @@ func (c *Client) Close() {
 	for _, tbl := range c.buckets {
 		tbl.clearAll(c)
 	}
+	clear(c.buckets)
 	clear(c.byTag)
 	c.notifyQueue = nil
 	c.mu.Unlock()
@@ -537,13 +524,27 @@ func (c *Client) dispatchUI(fn func()) {
 	}
 }
 
-func bucketOf[K comparable, V any](c *Client, def *QueryDef[K, V]) *table[K, V] {
-	if raw, ok := c.buckets[def.id]; ok {
+func lookupBucket[K comparable, V any](c *Client, def *QueryDef[K, V]) *table[K, V] {
+	if raw, ok := c.buckets[def]; ok {
 		return raw.(*table[K, V])
 	}
+	return nil
+}
+
+func bucketOf[K comparable, V any](c *Client, def *QueryDef[K, V]) *table[K, V] {
+	if tbl := lookupBucket(c, def); tbl != nil {
+		return tbl
+	}
 	tbl := newTable(def)
-	c.buckets[def.id] = tbl
+	c.buckets[def] = tbl
 	return tbl
+}
+
+func lookupEntry[K comparable, V any](c *Client, def *QueryDef[K, V], key K) *entry[K, V] {
+	if tbl := lookupBucket(c, def); tbl != nil {
+		return tbl.entries[key]
+	}
+	return nil
 }
 
 func (c *Client) staleTimeOf(specStale time.Duration) time.Duration {
@@ -612,18 +613,10 @@ func (c *Client) startOrJoinFlightLocked[K comparable, V any](t *table[K, V], e 
 		if keepAlive {
 			f.keepAlive = true
 		}
-		if f.state == flightPaused && c.online {
-			f.state = flightRunning
-			e.paused = false
-			e.fetching = true
-			e.enqueueObservers(c)
-			c.launchFetchAttempt(t, e, f)
-		}
 		return f
 	}
 	if !c.online {
-		e.paused = true
-		e.fetching = false
+		e.fetch = FetchPaused
 		e.enqueueObservers(c)
 		if len(e.observers) == 0 {
 			c.scheduleGCLocked(t, e)
@@ -632,7 +625,6 @@ func (c *Client) startOrJoinFlightLocked[K comparable, V any](t *table[K, V], e 
 	}
 	ctx, cancel := context.WithCancel(c.baseCtx)
 	f := &flight[V]{
-		state:         flightRunning,
 		ctx:           ctx,
 		cancel:        cancel,
 		keepAlive:     keepAlive,
@@ -640,144 +632,98 @@ func (c *Client) startOrJoinFlightLocked[K comparable, V any](t *table[K, V], e 
 		done:          make(chan struct{}),
 	}
 	e.activeFlight = f
-	e.fetching = true
-	e.paused = false
-	e.enqueueObservers(c)
 	c.launchFetchAttempt(t, e, f)
 	return f
 }
 
+// catchPanic preserves the failing callback's stack at a worker boundary.
+func catchPanic(err *error) {
+	if r := recover(); r != nil {
+		*err = &ui.PanicError{Value: r, Stack: debug.Stack()}
+	}
+}
+
 func (c *Client) launchFetchAttempt[K comparable, V any](t *table[K, V], e *entry[K, V], f *flight[V]) {
-	if c.closed.Load() || f.ctx.Err() != nil {
+	if !c.online {
+		e.fetch = FetchPaused
+		e.enqueueObservers(c)
 		return
 	}
-	fetchFn := t.def.spec.Fetch
-	key := e.key
+	if e.fetch != FetchFetching {
+		e.fetch = FetchFetching
+		e.enqueueObservers(c)
+	}
+	spec := t.def.spec
+	prev, hasData := e.data, e.hasData
 	go func() {
 		var val V
 		var err error
+		var same, retry bool
+		var delay time.Duration
 		func() {
-			defer func() {
-				if r := recover(); r != nil {
-					err = fmt.Errorf("query: fetch panic: %v", r)
-				}
-			}()
-			if fetchFn == nil {
-				err = fmt.Errorf("query: nil Fetch function on %q", t.def.spec.Name)
+			defer catchPanic(&err)
+			if spec.Fetch == nil {
+				err = fmt.Errorf("query: nil Fetch function on %q", spec.Name)
 				return
 			}
-			val, err = fetchFn(f.ctx, key)
+			val, err = spec.Fetch(f.ctx, e.key)
+			if f.ctx.Err() != nil {
+				return
+			}
+			if err != nil {
+				var p *ui.PanicError
+				if !errors.As(err, &p) {
+					delay, retry = c.retryPolicyOf(spec.Retry)(f.retryAttempt+1, err)
+				}
+			} else if hasData && spec.Equal != nil {
+				same = spec.Equal(prev, val)
+			}
 		}()
 
-		retireIfStale := func() bool {
-			if !c.closed.Load() && e.activeFlight == f && f.startWriteGen == e.writeGen && f.ctx.Err() == nil {
-				return false
-			}
-			if e.activeFlight == f {
-				f.settle(f.ctx.Err())
-				e.activeFlight = nil
-				e.fetching = false
-				e.paused = false
-				if len(e.observers) == 0 {
-					c.scheduleGCLocked(t, e)
-				}
-			}
-			c.unlockAndFlush()
-			return true
-		}
-
 		c.mu.Lock()
-		if retireIfStale() {
+		defer c.unlockAndFlush()
+		if e.activeFlight != f || e.writeGen != f.startWriteGen {
 			return
 		}
-
-		if err == nil {
-			same := false
-			if e.hasData && t.def.equal != nil {
-				prevData := e.data
-				equalFn := t.def.equal
-				c.mu.Unlock()
-				same = equalFn(prevData, val)
-				c.mu.Lock()
-				if retireIfStale() {
-					return
-				}
-			}
-			if !e.hasData || !same {
-				e.data = val
-				e.dataVer++
-			}
-			e.hasData = true
-			e.err = nil
-			e.updatedAt = c.clock.Now()
-			e.invalidated = false
-			e.fetching = false
-			e.paused = false
-			e.activeFlight = nil
-			f.settleSuccess(val)
-			e.enqueueObservers(c)
-			if len(e.observers) == 0 {
-				c.scheduleGCLocked(t, e)
-			}
-			c.unlockAndFlush()
-			return
-		}
-
-		// Failure path: invoke Retry policy strictly outside Client.mu to avoid re-entrant deadlocks.
-		nextAttempt := f.retryAttempt + 1
-		policy := c.retryPolicyOf(t.def.spec.Retry)
-		c.mu.Unlock()
-		delay, shouldRetry := policy(nextAttempt, err)
-		c.mu.Lock()
-		if retireIfStale() {
-			return
-		}
-		f.retryAttempt = nextAttempt
-		if shouldRetry {
+		if retry {
+			f.retryAttempt++
 			if !c.online {
-				f.state = flightPaused
-				e.paused = true
-				e.fetching = false
+				e.fetch = FetchPaused
 				e.enqueueObservers(c)
-				c.unlockAndFlush()
 				return
 			}
-			f.state = flightBackoff
-			gen := f.startWriteGen
 			f.retryStop = c.clock.AfterFunc(delay, func() {
 				c.mu.Lock()
-				if c.closed.Load() || e.activeFlight != f || e.writeGen != gen || f.ctx.Err() != nil || f.state != flightBackoff {
-					c.mu.Unlock()
-					return
+				defer c.unlockAndFlush()
+				if e.activeFlight == f {
+					f.retryStop = nil
+					c.launchFetchAttempt(t, e, f)
 				}
-				f.retryStop = nil
-				if !c.online {
-					f.state = flightPaused
-					e.paused = true
-					e.fetching = false
-					e.enqueueObservers(c)
-					c.unlockAndFlush()
-					return
-				}
-				f.state = flightRunning
-				c.launchFetchAttempt(t, e, f)
-				c.unlockAndFlush()
 			})
-			c.mu.Unlock()
 			return
 		}
-
-		e.err = err
-		e.fetching = false
-		e.paused = false
-		e.activeFlight = nil
-		f.settle(err)
-		e.enqueueObservers(c)
-		if len(e.observers) == 0 {
-			c.scheduleGCLocked(t, e)
+		if err == nil {
+			e.store(val, same, c.clock.Now())
+		} else {
+			var zero V
+			e.err = err
+			e.finishFlight(zero, err)
 		}
-		c.unlockAndFlush()
+		e.enqueueObservers(c)
+		c.scheduleGCLocked(t, e)
 	}()
+}
+
+func (e *entry[K, V]) store(val V, same bool, now time.Time) {
+	if !same {
+		e.data = val
+		e.dataVer++
+	}
+	e.hasData = true
+	e.err = nil
+	e.invalidated = false
+	e.updatedAt = now
+	e.finishFlight(val, nil)
 }
 
 func (c *Client) cancelFlightIfUnneededLocked[K comparable, V any](t *table[K, V], e *entry[K, V], f *flight[V]) {
@@ -785,10 +731,7 @@ func (c *Client) cancelFlightIfUnneededLocked[K comparable, V any](t *table[K, V
 		return
 	}
 	if f.waiters == 0 && !f.keepAlive && len(e.observers) == 0 {
-		f.settle(context.Canceled)
-		e.activeFlight = nil
-		e.fetching = false
-		e.paused = false
+		e.cancelFlight()
 		c.scheduleGCLocked(t, e)
 	}
 }
@@ -807,8 +750,7 @@ func (c *Client) releaseWaiterLocked[K comparable, V any](t *table[K, V], e *ent
 func (c *Client) WaiterCount[K comparable, V any](def *QueryDef[K, V], key K) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	tbl := bucketOf(c, def)
-	if e, ok := tbl.entries[key]; ok && e.activeFlight != nil {
+	if e := lookupEntry(c, def, key); e != nil && e.activeFlight != nil {
 		return e.activeFlight.waiters
 	}
 	return 0
@@ -818,8 +760,7 @@ func (c *Client) WaiterCount[K comparable, V any](def *QueryDef[K, V], key K) in
 func (c *Client) GetData[K comparable, V any](def *QueryDef[K, V], key K) (V, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	tbl := bucketOf(c, def)
-	if e, ok := tbl.entries[key]; ok && e.hasData {
+	if e := lookupEntry(c, def, key); e != nil && e.hasData {
 		return e.data, true
 	}
 	var zero V
@@ -827,7 +768,8 @@ func (c *Client) GetData[K comparable, V any](def *QueryDef[K, V], key K) (V, bo
 }
 
 // SetData writes val directly into cache for (def, key), increments writeGen to guard
-// against stale in-flight fetches, and notifies UI observers.
+// against stale in-flight fetches, and notifies UI observers. Clone mutable
+// storage before updating it. Values are shared by all readers.
 func (c *Client) SetData[K comparable, V any](def *QueryDef[K, V], key K, val V) {
 	c.mu.Lock()
 	if c.closed.Load() {
@@ -841,12 +783,12 @@ func (c *Client) SetData[K comparable, V any](def *QueryDef[K, V], key K, val V)
 		return
 	}
 	same := false
-	for e.hasData && def.equal != nil {
+	for e.hasData && def.spec.Equal != nil {
 		origEntry := e
 		snapVer := e.dataVer
 		snapData := e.data
 		c.mu.Unlock()
-		eq := def.equal(snapData, val)
+		eq := def.spec.Equal(snapData, val)
 		c.mu.Lock()
 		if c.closed.Load() {
 			c.mu.Unlock()
@@ -864,20 +806,7 @@ func (c *Client) SetData[K comparable, V any](def *QueryDef[K, V], key K, val V)
 	}
 	c.cancelGCLocked(e)
 	e.writeGen++
-	if f := e.activeFlight; f != nil {
-		f.settleSuccess(val)
-		e.activeFlight = nil
-	}
-	if !e.hasData || !same {
-		e.data = val
-		e.dataVer++
-	}
-	e.hasData = true
-	e.err = nil
-	e.invalidated = false
-	e.fetching = false
-	e.paused = false
-	e.updatedAt = c.clock.Now()
+	e.store(val, same, c.clock.Now())
 	e.enqueueObservers(c)
 	if len(e.observers) == 0 {
 		c.scheduleGCLocked(tbl, e)
@@ -893,9 +822,8 @@ func (c *Client) Invalidate[K comparable, V any](def *QueryDef[K, V], key K) {
 		c.mu.Unlock()
 		return
 	}
-	tbl := bucketOf(c, def)
-	if e, ok := tbl.entries[key]; ok {
-		tbl.invalidateEntryLocked(c, e)
+	if e := lookupEntry(c, def, key); e != nil {
+		e.table.invalidateEntryLocked(c, e)
 	}
 	c.unlockAndFlush()
 }
@@ -907,8 +835,9 @@ func (c *Client) InvalidateFamily[K comparable, V any](def *QueryDef[K, V]) {
 		c.mu.Unlock()
 		return
 	}
-	tbl := bucketOf(c, def)
-	tbl.invalidateAll(c)
+	if tbl := lookupBucket(c, def); tbl != nil {
+		tbl.invalidateAll(c)
+	}
 	c.unlockAndFlush()
 }
 
@@ -928,7 +857,11 @@ func (c *Client) InvalidateWhere[K comparable, V any](def *QueryDef[K, V], pred 
 		c.mu.Unlock()
 		return
 	}
-	tbl := bucketOf(c, def)
+	tbl := lookupBucket(c, def)
+	if tbl == nil {
+		c.mu.Unlock()
+		return
+	}
 	cands := make([]candidate, 0, len(tbl.entries))
 	for k, e := range tbl.entries {
 		cands = append(cands, candidate{key: k, entry: e})
@@ -974,18 +907,14 @@ func (c *Client) InvalidateTag(tag Tag) {
 // Cancel cancels any in-flight fetch for (def, key), advances writeGen, and reschedules GC if idle.
 func (c *Client) Cancel[K comparable, V any](def *QueryDef[K, V], key K) {
 	c.mu.Lock()
-	tbl := bucketOf(c, def)
-	if e, ok := tbl.entries[key]; ok {
+	if e := lookupEntry(c, def, key); e != nil {
 		e.writeGen++
 		if f := e.activeFlight; f != nil {
-			f.settle(context.Canceled)
-			e.activeFlight = nil
-			e.fetching = false
-			e.paused = false
+			e.cancelFlight()
 			e.enqueueObservers(c)
 		}
 		if len(e.observers) == 0 {
-			c.scheduleGCLocked(tbl, e)
+			c.scheduleGCLocked(e.table, e)
 		}
 	}
 	c.unlockAndFlush()
@@ -994,30 +923,22 @@ func (c *Client) Cancel[K comparable, V any](def *QueryDef[K, V], key K) {
 // Prefetch warms the cache for (def, key) if missing or stale without returning errors.
 // Respects SkipPrefetchMetered and joins any in-flight singleflight request.
 func (c *Client) Prefetch[K comparable, V any](ctx context.Context, def *QueryDef[K, V], key K) {
+	abort := func() bool {
+		return (ctx != nil && ctx.Err() != nil) || !c.online || (c.opts.SkipPrefetchMetered && c.metered.Load())
+	}
 	c.mu.Lock()
-	if c.closed.Load() || !c.online || (c.opts.SkipPrefetchMetered && c.metered) {
+	if c.closed.Load() || abort() {
 		c.mu.Unlock()
 		return
 	}
 	tbl := bucketOf(c, def)
-	e, ok := getOrCreateEntryLocked(c, tbl, key, func() bool {
-		return !c.online || (c.opts.SkipPrefetchMetered && c.metered)
-	})
+	e, ok := getOrCreateEntryLocked(c, tbl, key, abort)
 	if !ok {
 		c.mu.Unlock()
 		return
 	}
-	if !c.online || (c.opts.SkipPrefetchMetered && c.metered) {
-		if len(e.observers) == 0 && e.activeFlight == nil {
-			c.scheduleGCLocked(tbl, e)
-		}
-		c.mu.Unlock()
-		return
-	}
-	if !e.isStale(c.clock.Now(), c.staleTimeOf(def.spec.StaleTime)) {
-		if len(e.observers) == 0 && e.activeFlight == nil {
-			c.scheduleGCLocked(tbl, e)
-		}
+	if !e.isStale(c.clock.Now(), c.staleTimeOf(def.spec.StaleTime)) || abort() {
+		c.scheduleGCLocked(tbl, e)
 		c.mu.Unlock()
 		return
 	}
@@ -1033,14 +954,11 @@ func (c *Client) Prefetch[K comparable, V any](ctx context.Context, def *QueryDe
 		go func() {
 			select {
 			case <-f.done:
-				c.mu.Lock()
-				c.releaseWaiterLocked(tbl, e, f)
-				c.unlockAndFlush()
 			case <-ctx.Done():
-				c.mu.Lock()
-				c.releaseWaiterLocked(tbl, e, f)
-				c.unlockAndFlush()
 			}
+			c.mu.Lock()
+			c.releaseWaiterLocked(tbl, e, f)
+			c.unlockAndFlush()
 		}()
 		return
 	}
@@ -1048,7 +966,7 @@ func (c *Client) Prefetch[K comparable, V any](ctx context.Context, def *QueryDe
 }
 
 // Ensure returns fresh cached data synchronously (zero goroutines), or joins/starts
-// a reference-counted singleflight fetch and awaits completion respecting ctx.
+// a reference-counted fetch. Call off the UI thread. Offline misses return ErrOffline.
 func (c *Client) Ensure[K comparable, V any](ctx context.Context, def *QueryDef[K, V], key K) (V, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1065,10 +983,13 @@ func (c *Client) Ensure[K comparable, V any](ctx context.Context, def *QueryDef[
 		return zero, context.Canceled
 	}
 	tbl := bucketOf(c, def)
-	e, ok := getOrCreateEntryLocked(c, tbl, key, nil)
+	e, ok := getOrCreateEntryLocked(c, tbl, key, func() bool { return ctx.Err() != nil })
 	if !ok {
 		c.mu.Unlock()
 		var zero V
+		if err := ctx.Err(); err != nil {
+			return zero, err
+		}
 		return zero, context.Canceled
 	}
 	if !e.isStale(c.clock.Now(), c.staleTimeOf(def.spec.StaleTime)) {
@@ -1076,12 +997,19 @@ func (c *Client) Ensure[K comparable, V any](ctx context.Context, def *QueryDef[
 		c.mu.Unlock()
 		return val, nil
 	}
-	f := c.startOrJoinFlightLocked(tbl, e, false)
-	if f == nil {
-		c.unlockAndFlush()
+	if err := ctx.Err(); err != nil {
+		c.scheduleGCLocked(tbl, e)
+		c.mu.Unlock()
+		var zero V
+		return zero, err
+	}
+	if !c.online {
+		c.scheduleGCLocked(tbl, e)
+		c.mu.Unlock()
 		var zero V
 		return zero, ErrOffline
 	}
+	f := c.startOrJoinFlightLocked(tbl, e, false)
 	f.waiters++
 	c.unlockAndFlush()
 

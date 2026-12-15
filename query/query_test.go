@@ -4,10 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"runtime"
-	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Cyenoch/mygostack/query"
@@ -37,6 +36,17 @@ func waitUntil(t *testing.T, cond func() bool) {
 		time.Sleep(time.Millisecond)
 	}
 	t.Fatal("timed out waiting for condition")
+}
+
+func receive[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for worker")
+		panic("unreachable")
+	}
 }
 
 func TestBucketsFourLevelInvalidationAndGC(t *testing.T) {
@@ -166,34 +176,29 @@ func TestSingleflightRefCountCancelAndWriteGenGuard(t *testing.T) {
 	ctx1, cancel1 := context.WithCancel(context.Background())
 	ctx2, cancel2 := context.WithCancel(context.Background())
 
-	var wg sync.WaitGroup
-	var res1Err, res2Err error
+	defer cancel1()
+	defer cancel2()
+	first, second := make(chan error, 1), make(chan error, 1)
 	var res2Val string
-	wg.Add(2)
 	go func() {
-		defer wg.Done()
-		_, res1Err = c.Ensure(ctx1, def, 10)
+		_, err := c.Ensure(ctx1, def, 10)
+		first <- err
 	}()
 	go func() {
-		defer wg.Done()
-		res2Val, res2Err = c.Ensure(ctx2, def, 10)
+		var err error
+		res2Val, err = c.Ensure(ctx2, def, 10)
+		second <- err
 	}()
 
-	<-started
-	// Wait deterministically until both waiters have joined the shared flight before cancelling waiter 1.
-	for c.WaiterCount(def, 10) < 2 {
-		runtime.Gosched()
-	}
-	// Cancelling waiter 1 must NOT cancel shared flight while waiter 2 is still waiting!
+	receive(t, started)
+	waitUntil(t, func() bool { return c.WaiterCount(def, 10) == 2 })
 	cancel1()
-	time.Sleep(10 * time.Millisecond)
-	if ctxCancelled.Load() {
-		t.Fatal("cancelling 1 of 2 waiters must not kill shared flight")
+	res1Err := receive(t, first)
+	if c.WaiterCount(def, 10) != 1 || ctxCancelled.Load() {
+		t.Fatal("canceling one waiter killed the shared flight")
 	}
-
 	close(release)
-	wg.Wait()
-	cancel2()
+	res2Err := receive(t, second)
 
 	if !errors.Is(res1Err, context.Canceled) {
 		t.Fatalf("expected waiter 1 canceled, got %v", res1Err)
@@ -214,16 +219,17 @@ func TestSingleflightRefCountCancelAndWriteGenGuard(t *testing.T) {
 			return "stale-server", nil
 		},
 	})
-	var wg2 sync.WaitGroup
-	wg2.Add(1)
+	overwritten := make(chan string, 1)
 	go func() {
-		defer wg2.Done()
-		_, _ = c.Ensure(context.Background(), defRace, 1)
+		v, _ := c.Ensure(t.Context(), defRace, 1)
+		overwritten <- v
 	}()
-	<-started2
+	receive(t, started2)
 	c.SetData(defRace, 1, "optimistic-local")
 	close(release2)
-	wg2.Wait()
+	if v := receive(t, overwritten); v != "optimistic-local" {
+		t.Fatalf("waiter received %q", v)
+	}
 
 	got, ok := c.GetData(defRace, 1)
 	if !ok || got != "optimistic-local" {
@@ -248,16 +254,12 @@ func TestSingleflightRefCountCancelAndWriteGenGuard(t *testing.T) {
 		_, err := c.Ensure(ctx3, defCancelAll, 99)
 		done3 <- err
 	}()
-	<-started3
+	receive(t, started3)
 	cancel3()
-	<-done3
-	deadline := time.Now().Add(200 * time.Millisecond)
-	for !allCancelled.Load() && time.Now().Before(deadline) {
-		time.Sleep(2 * time.Millisecond)
+	if err := receive(t, done3); !errors.Is(err, context.Canceled) {
+		t.Fatalf("last waiter: %v", err)
 	}
-	if !allCancelled.Load() {
-		t.Fatal("expected underlying flightCtx cancellation when last waiter left")
-	}
+	waitUntil(t, allCancelled.Load)
 }
 
 func TestViewAntiRebuildAndKeepPreviousData(t *testing.T) {
@@ -285,7 +287,7 @@ func TestViewAntiRebuildAndKeepPreviousData(t *testing.T) {
 	var qRes *query.Result[string]
 
 	tt := ui.NewTester(func() {
-		qRes = query.Use(c, def, page.Get, query.KeepPreviousData[string]())
+		qRes = query.Use(c, def, page.Get, query.KeepPreviousData())
 		query.View(qRes, query.Render[string]{
 			Loading: func() {
 				loadingMounts.Add(1)
@@ -295,9 +297,9 @@ func TestViewAntiRebuildAndKeepPreviousData(t *testing.T) {
 				errMounts.Add(1)
 				ui.Text("Err:" + err.Error())
 			},
-			Content: func() {
+			Content: func(data ui.Reader[string]) ui.Element {
 				contentMounts.Add(1)
-				ui.Text(qRes.Data)
+				return ui.Text(data.Get)
 			},
 		})
 	}, 400, 300)
@@ -352,7 +354,7 @@ func TestViewAntiRebuildAndKeepPreviousData(t *testing.T) {
 		time.Sleep(2 * time.Millisecond)
 	}
 	tt.Frame()
-	if qRes.Phase() != query.PhaseReady || qRes.PeekData() != "page-2" || contentMounts.Load() != 1 {
+	if qRes.Phase() != query.PhaseReady || qRes.PeekData() != "page-2" || !tt.HasText("page-2") || contentMounts.Load() != 1 {
 		t.Fatalf("expected Ready page-2 with 1 total content mount, phase=%v data=%q mounts=%d", qRes.Phase(), qRes.PeekData(), contentMounts.Load())
 	}
 	for _, r := range tt.Remakes()[remakesAfterReady:] {
@@ -429,8 +431,8 @@ func TestKeepAliveActiveGatingPollingAndRefocus(t *testing.T) {
 	tt := ui.NewTester(func() {
 		ui.Show(mounted.Get, func() {
 			res = query.Use(clkClient.WithActive(active), def, func() int { return 1 },
-				query.WithRefetchInterval[int](time.Second),
-				query.WithRefetchOnFocus[int](true),
+				query.WithRefetchInterval(time.Second),
+				query.WithRefetchOnFocus(true),
 			)
 			ui.Text(func() string { return fmt.Sprintf("v=%d", res.Data()) })
 		})
@@ -629,7 +631,7 @@ func TestRound1QueryRegressions(t *testing.T) {
 			close(done)
 		}()
 		_ = res.PeekData()
-		<-done
+		receive(t, done)
 		if res.PeekData() == 22 {
 			t.Fatal("worker goroutine wrote UI signal directly instead of posting to surviving window")
 		}
@@ -661,10 +663,10 @@ func TestRound1QueryRegressions(t *testing.T) {
 			_, _ = c.Ensure(context.Background(), d, 1)
 			close(done)
 		}()
-		<-started
+		receive(t, started)
 		c.Invalidate(d, 1)
 		close(rel)
-		<-done
+		receive(t, done)
 		if v, err := c.Ensure(context.Background(), d, 1); v != 2 || err != nil {
 			t.Fatalf("expected second fetch val=2, got v=%d err=%v calls=%d", v, err, n.Load())
 		}
@@ -721,7 +723,7 @@ func TestRound1QueryRegressions(t *testing.T) {
 		})
 		c.SetOnline(false)
 		tt2 := ui.NewTester(func() {
-			query.Use(c, d2, func() int { return 1 }, query.WithRefetchOnReconnect[int](false))
+			query.Use(c, d2, func() int { return 1 }, query.WithRefetchOnReconnect(false))
 			ui.Text("no-reconn")
 		}, 300, 200)
 		defer assertTesterClean(t, tt2)
@@ -752,9 +754,10 @@ func TestRound1QueryRegressions(t *testing.T) {
 		})
 		var res *query.Result[int]
 		tt := ui.NewTester(func() {
-			res = query.Use(c, d2, func() int { return 1 }, query.WithPlaceholder(func() (int, bool) {
-				return c.GetData(d, 2)
-			}))
+			res = query.WithPlaceholder(func() int {
+				v, _ := c.GetData(d, 2)
+				return v
+			}).UseKey(c, d2, 1)
 			ui.Text("ph")
 		}, 300, 200)
 		defer assertTesterClean(t, tt)
@@ -813,7 +816,7 @@ func TestRound1QueryRegressions(t *testing.T) {
 		defer assertTesterClean(t, tt)
 
 		c.Invalidate(d, 1)
-		ctx := <-start
+		ctx := receive(t, start)
 		show.Set(false)
 		tt.Frame()
 		if ctx.Err() == nil {
@@ -861,7 +864,7 @@ func TestRound1QueryRegressions(t *testing.T) {
 		show := ui.NewSignal(true)
 		var res *query.Result[int]
 		tt := ui.NewTester(func() {
-			res = query.UseConditional(c, d, func() (int, bool) { return 1, show.Get() }, query.WithRefetchInterval[int](time.Minute))
+			res = query.UseConditional(c, d, func() (int, bool) { return 1, show.Get() }, query.WithRefetchInterval(time.Minute))
 			ui.Text("test")
 		}, 300, 200)
 		defer assertTesterClean(t, tt)
@@ -885,7 +888,7 @@ func TestRound1QueryRegressions(t *testing.T) {
 		})
 		c2.SetData(d2, 1, 11)
 		tt2 := ui.NewTester(func() {
-			query.Use(c2, d2, func() int { return 1 }, query.WithRefetchInterval[int](time.Second))
+			query.Use(c2, d2, func() int { return 1 }, query.WithRefetchInterval(time.Second))
 			ui.Text("test2")
 		}, 300, 200)
 		defer assertTesterClean(t, tt2)
@@ -919,12 +922,12 @@ func TestRound2QueryRegressions(t *testing.T) {
 			},
 		})
 		tt := ui.NewTester(func() {
-			query.Use(c, d, func() int { return 1 }, query.WithRefetchInterval[int](time.Second))
+			query.Use(c, d, func() int { return 1 }, query.WithRefetchInterval(time.Second))
 			ui.Text("poll")
 		}, 300, 200)
 		defer assertTesterClean(t, tt)
 
-		ctx := <-started
+		ctx := receive(t, started)
 		ensureCh := make(chan error, 1)
 		go func() { _, err := c.Ensure(t.Context(), d, 1); ensureCh <- err }()
 		waitUntil(t, func() bool { tt.Frame(); return c.WaiterCount(d, 1) == 1 })
@@ -934,7 +937,7 @@ func TestRound2QueryRegressions(t *testing.T) {
 			t.Fatalf("poll cancelled active slow flight: %v", ctx.Err())
 		}
 		close(release)
-		if err := <-ensureCh; err != nil {
+		if err := receive(t, ensureCh); err != nil {
 			t.Fatalf("expected Ensure to join & succeed, got %v", err)
 		}
 	})
@@ -1087,7 +1090,7 @@ func TestRound3QueryRegressions(t *testing.T) {
 			c.SetData(d, 1, 10)
 			close(done)
 		}()
-		<-entered
+		receive(t, entered)
 
 		c.EvictUnused()
 		c.SetData(d, 1, 20)
@@ -1096,11 +1099,11 @@ func TestRound3QueryRegressions(t *testing.T) {
 			v, _ := c.Ensure(t.Context(), d, 1)
 			ensureVal <- v
 		}()
-		<-started
+		receive(t, started)
 
 		close(release)
-		<-done
-		gotWaiter := <-ensureVal
+		receive(t, done)
+		gotWaiter := receive(t, ensureVal)
 		gotCached, ok := c.GetData(d, 1)
 		if !ok || gotWaiter != gotCached || gotCached != 10 {
 			t.Fatalf("SetData reused stale Equal on replaced entry: waiter=%d cached=%d ok=%v", gotWaiter, gotCached, ok)
@@ -1130,10 +1133,10 @@ func TestRound3QueryRegressions(t *testing.T) {
 			c.Prefetch(t.Context(), d, 1)
 			close(done)
 		}()
-		<-entered
+		receive(t, entered)
 		c.SetOnline(false)
 		close(release)
-		<-done
+		receive(t, done)
 
 		clk.Advance(time.Minute)
 		c.InvalidateWhere(d, func(k int) bool {
@@ -1199,5 +1202,683 @@ func BenchmarkQueryEnsureHot(b *testing.B) {
 		if err != nil || v != "hello" {
 			b.Fatal("unexpected")
 		}
+	}
+}
+
+func TestBackoffSaturates(t *testing.T) {
+	for _, limit := range []time.Duration{time.Minute, 0} {
+		d, retry := query.ExponentialBackoff(31, 10*time.Second, limit)(31, nil)
+		if limit == 0 {
+			limit = 1<<63 - 1
+		}
+		if !retry || d != limit {
+			t.Fatalf("delay = %v, retry = %v, want %v", d, retry, limit)
+		}
+	}
+}
+
+func TestManualClockNeverRewinds(t *testing.T) {
+	start := time.Unix(0, 0)
+	clock := query.NewManualClock(start)
+	clock.AfterFunc(-time.Hour, func() {
+		if clock.Now().Before(start) {
+			t.Error("negative timer ran in the past")
+		}
+	})
+	clock.AfterFunc(time.Second, func() { clock.Advance(4 * time.Second) })
+	clock.Advance(2 * time.Second)
+	if elapsed := clock.Now().Sub(start); elapsed != 5*time.Second {
+		t.Fatalf("elapsed = %v", elapsed)
+	}
+}
+
+func TestZeroDefinitionsAreIndependent(t *testing.T) {
+	c := query.NewClient()
+	defer c.Close()
+	var a, b query.QueryDef[int, int]
+	var other query.QueryDef[int, string]
+	c.SetData(&a, 1, 17)
+	if _, ok := c.GetData(&b, 1); ok {
+		t.Fatal("independent definitions shared a value")
+	}
+	if _, ok := c.GetData(&other, 1); ok {
+		t.Fatal("unrelated value types shared a bucket")
+	}
+}
+
+func TestNewClientRejectsAmbiguousOptions(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Fatal("extra config silently ignored")
+		}
+	}()
+	query.NewClient(query.ClientOptions{}, query.ClientOptions{DefaultRetry: query.NoRetry()})
+}
+
+func TestOfflineEnsureSkipsPausedRetry(t *testing.T) {
+	clock := query.NewManualClock(time.Unix(0, 0))
+	c := query.NewClient(query.ClientOptions{Clock: clock})
+	defer c.Close()
+	var calls atomic.Int32
+	d := query.Define(query.Spec[int, int]{StaleTime: time.Hour, Fetch: func(context.Context, int) (int, error) {
+		if calls.Add(1) == 1 {
+			return 0, errors.New("transient")
+		}
+		return 7, nil
+	}})
+	c.Prefetch(nil, d, 1)
+	waitUntil(t, func() bool { return clock.Pending() == 1 })
+	c.SetOnline(false)
+	clock.Advance(time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if _, err := c.Ensure(ctx, d, 1); !errors.Is(err, query.ErrOffline) {
+		t.Fatalf("paused retry: %v", err)
+	}
+	c.SetData(d, 2, 22)
+	if v, err := c.Ensure(ctx, d, 2); err != nil || v != 22 {
+		t.Fatalf("offline hit: %d, %v", v, err)
+	}
+	c.SetOnline(true)
+	waitUntil(t, func() bool { v, _ := c.GetData(d, 1); return v == 7 })
+}
+
+func TestCanceledPrefetchSkipsWork(t *testing.T) {
+	c := query.NewClient()
+	defer c.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var tagged []int
+	d := query.Define(query.Spec[int, int]{Tags: func(k int) []query.Tag {
+		tagged = append(tagged, k)
+		cancel()
+		return nil
+	}})
+	c.Prefetch(ctx, d, 1)
+	c.Prefetch(ctx, d, 2)
+	if len(tagged) != 1 || tagged[0] != 1 {
+		t.Errorf("Tags called for %v", tagged)
+	}
+	c.InvalidateWhere(d, func(k int) bool { t.Errorf("canceled key %d entered cache", k); return false })
+}
+
+func TestFetchProgrammingErrorsAreTerminal(t *testing.T) {
+	cause := errors.New("bad fetch")
+	for name, spec := range map[string]query.Spec[int, int]{
+		"missing": {},
+		"fetch":   {Fetch: func(context.Context, int) (int, error) { panic(cause) }},
+		"retry":   {Fetch: func(context.Context, int) (int, error) { return 0, cause }, Retry: func(int, error) (time.Duration, bool) { panic(cause) }},
+		"equal":   {Fetch: func(context.Context, int) (int, error) { return 2, nil }, Equal: func(int, int) bool { panic(cause) }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var retries atomic.Int32
+			c := query.NewClient(query.ClientOptions{DefaultRetry: func(int, error) (time.Duration, bool) {
+				retries.Add(1)
+				return 0, false
+			}})
+			defer c.Close()
+			d := query.Define(spec)
+			c.SetData(d, 1, 1)
+			_, err := c.Ensure(t.Context(), d, 1)
+			if err == nil || retries.Load() != 0 {
+				t.Fatalf("err = %v, retries = %d", err, retries.Load())
+			}
+			var p *ui.PanicError
+			if name != "missing" && (!errors.As(err, &p) || !errors.Is(err, cause) || len(p.Stack) == 0) {
+				t.Fatalf("lost panic context: %v", err)
+			}
+			if v, ok := c.GetData(d, 1); !ok || v != 1 {
+				t.Fatal("failed fetch replaced stale data")
+			}
+		})
+	}
+}
+
+func TestViewTracksLatestFailure(t *testing.T) {
+	c := query.NewClient(query.ClientOptions{DefaultRetry: query.NoRetry()})
+	defer c.Close()
+	var n atomic.Int32
+	d := query.Define(query.Spec[int, int]{Fetch: func(context.Context, int) (int, error) {
+		return 0, fmt.Errorf("failure-%d", n.Add(1))
+	}})
+	var q *query.Result[int]
+	tt := ui.NewTester(func() {
+		q = query.Use(c, d, nil)
+		query.View(q, query.Render[int]{Error: func(err error, _ func()) { ui.Text(err.Error()) }})
+	}, 300, 200)
+	defer assertTesterClean(t, tt)
+	waitUntil(t, func() bool { tt.Frame(); return tt.HasText("failure-1") })
+	if _, err := c.Ensure(t.Context(), d, 0); err == nil || err.Error() != "failure-2" {
+		t.Fatalf("second failure = %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("failure-2") {
+		t.Fatalf("error = %v, rendered %v", q.PeekErr(), tt.Texts())
+	}
+}
+
+func TestViewHidesIdleLoading(t *testing.T) {
+	c := query.NewClient()
+	defer c.Close()
+	d := query.Define(query.Spec[int, int]{Fetch: func(ctx context.Context, _ int) (int, error) {
+		<-ctx.Done()
+		return 0, ctx.Err()
+	}})
+	enabled := ui.NewSignal(false)
+	var q *query.Result[int]
+	tt := ui.NewTester(func() {
+		q = query.UseConditional(c, d, func() (int, bool) { return 1, enabled.Get() }, query.WithRefetchOnReconnect(false))
+		query.View(q, query.Render[int]{Loading: func() { ui.Text("loading") }})
+	}, 300, 200)
+	defer assertTesterClean(t, tt)
+	check := func(status query.FetchStatus) {
+		t.Helper()
+		tt.Frame()
+		if q.FetchStatus() != status || tt.HasText("loading") != (status != query.FetchIdle) {
+			t.Fatalf("fetch = %v, want %v, texts = %v", q.FetchStatus(), status, tt.Texts())
+		}
+	}
+	check(query.FetchIdle)
+	c.SetOnline(false)
+	enabled.Set(true)
+	check(query.FetchPaused)
+	c.SetOnline(true)
+	check(query.FetchIdle)
+	q.Refetch()
+	check(query.FetchFetching)
+	c.Cancel(d, 1)
+	check(query.FetchIdle)
+}
+
+func TestPlaceholderMountAndSameKeyRefresh(t *testing.T) {
+	c := query.NewClient()
+	defer c.Close()
+	c.SetOnline(false)
+	d := query.Define(query.Spec[int, int]{})
+	keys, placeholders, value := 0, 0, 1
+	var q *query.Result[int]
+	tt := ui.NewTester(func() {
+		q = query.WithPlaceholder(func() int {
+			placeholders++
+			return value
+		}).Use(c, d, func() int { keys++; return 1 })
+		ui.Text(func() string { return fmt.Sprint(q.Data()) })
+	}, 300, 200)
+	defer assertTesterClean(t, tt)
+	tt.Frame()
+	if keys != 1 || placeholders != 1 || q.PeekData() != 1 {
+		t.Errorf("mount evaluated key %d times and placeholder %d times", keys, placeholders)
+	}
+	value = 2
+	q.Refetch()
+	tt.Frame()
+	if q.PeekData() != 2 || !q.IsPlaceholder() {
+		t.Fatalf("same-key placeholder = %v", q.PeekData())
+	}
+}
+
+func TestPollingStopsOnMeteredAndHiddenWindows(t *testing.T) {
+	c := query.NewClient()
+	defer c.Close()
+	d := query.Define(query.Spec[int, string]{StaleTime: time.Hour})
+	c.SetData(d, 1, "warm")
+	tt := ui.NewTester(func() {
+		q := query.UseKey(c, d, 1, query.WithRefetchInterval(time.Second), query.WithPauseOnMetered(true))
+		ui.Text(q.Data)
+	}, 300, 200)
+	defer assertTesterClean(t, tt)
+	check := func(want int) {
+		t.Helper()
+		tt.Frame()
+		if tt.Timers() != want || !tt.HasText("warm") {
+			t.Fatalf("timers = %d, want %d, texts = %v", tt.Timers(), want, tt.Texts())
+		}
+	}
+	check(1)
+	c.SetMetered(true)
+	check(0)
+	tt.Advance(time.Minute)
+	check(0)
+	c.SetMetered(false)
+	check(1)
+	tt.SetWindowHidden(true)
+	check(0)
+	tt.SetWindowHidden(false)
+	check(1)
+}
+
+func TestMutationRollbackAndInvalidation(t *testing.T) {
+	c := query.NewClient()
+	defer c.Close()
+	tag := query.NewTag[int]("note").Of(1)
+	d := query.Define(query.Spec[int, string]{
+		StaleTime: time.Hour,
+		Tags:      func(int) []query.Tag { return []query.Tag{tag} },
+		Fetch:     func(context.Context, int) (string, error) { return "server", nil },
+	})
+	c.SetData(d, 1, "original")
+	failure := errors.New("save failed")
+	gate := make(chan error, 1)
+	var m *query.Mutation[string, int]
+	var events []string
+	tt := ui.NewTester(func() {
+		q := query.UseKey(c, d, 1)
+		ui.Text(q.Data)
+		m = query.UseMutation(c, func(ctx context.Context, s string) (int, error) {
+			select {
+			case err := <-gate:
+				return len(s), err
+			case <-ctx.Done():
+				return 0, ctx.Err()
+			}
+		}).OnMutate(func(s string) (func(), error) {
+			before, _ := c.GetData(d, 1)
+			c.SetData(d, 1, s)
+			return func() { c.SetData(d, 1, before) }, nil
+		}).OnError(func(err error, s string) {
+			v, _ := c.GetData(d, 1)
+			events = append(events, fmt.Sprintf("%s/%v/%s", s, err, v))
+		}).OnSuccess(func(n int, s string) {
+			events = append(events, fmt.Sprintf("%s/%d", s, n))
+			c.InvalidateTag(tag)
+		}).OnSettled(func(_ int, _ error, s string) { events = append(events, "settled "+s) })
+		ui.Show(m.Pending().Get, func() { ui.Text("saving") })
+	}, 300, 200)
+	defer assertTesterClean(t, tt)
+	if m.Phase().Peek() != query.MutationIdle {
+		t.Fatal("expected idle mutation")
+	}
+	m.Mutate("bad")
+	tt.Frame()
+	if !tt.HasText("bad") || !tt.HasText("saving") || !m.IsPending() || m.Phase().Peek() != query.MutationPending {
+		t.Fatalf("optimistic UI: %v", tt.Texts())
+	}
+	gate <- failure
+	waitUntil(t, func() bool { tt.Frame(); return m.Phase().Peek() == query.MutationError && tt.HasText("original") })
+	if m.IsPending() || !errors.Is(m.PeekErr(), failure) || m.Err().Peek() != failure {
+		t.Fatalf("failed mutation: %v", m.PeekErr())
+	}
+	m.Reset()
+	if m.Phase().Peek() != query.MutationIdle || m.PeekErr() != nil {
+		t.Fatal("reset retained the failure")
+	}
+	gate <- nil
+	done := make(chan error, 1)
+	go func() {
+		n, err := m.MutateAsync(t.Context(), "good")
+		if err == nil && n != 4 {
+			err = fmt.Errorf("unexpected output %d", n)
+		}
+		done <- err
+	}()
+	waitUntil(t, func() bool { tt.Frame(); return len(done) == 1 && tt.HasText("server") })
+	if err := <-done; err != nil || m.Phase().Peek() != query.MutationSuccess || m.Data().Peek() != 4 {
+		t.Fatalf("unexpected result: %v, %d", err, m.Data().Peek())
+	}
+	if got := fmt.Sprint(events); got != "[bad/save failed/original settled bad good/4 settled good]" {
+		t.Fatalf("events: %s", got)
+	}
+}
+
+func TestMutationPanicAndRejectedPreparation(t *testing.T) {
+	c := query.NewClient()
+	defer c.Close()
+	cause := errors.New("write failed")
+	var rollbacks, settled int
+	var calls atomic.Int32
+	var m *query.Mutation[int, int]
+	tt := ui.NewTester(func() {
+		m = query.UseMutation(c, func(context.Context, int) (int, error) {
+			calls.Add(1)
+			panic(cause)
+		}).OnMutate(func(i int) (func(), error) {
+			undo := func() { rollbacks++ }
+			if i == 0 {
+				return undo, cause
+			}
+			return undo, nil
+		}).OnSettled(func(int, error, int) { settled++ })
+	}, 300, 200)
+	defer assertTesterClean(t, tt)
+	m.Mutate(0)
+	if m.PeekErr() != cause || calls.Load() != 0 || rollbacks != 1 || settled != 1 {
+		t.Fatal("rejected optimistic update did not settle immediately")
+	}
+	m.Mutate(1)
+	waitUntil(t, func() bool { tt.Frame(); return !m.IsPending() })
+	var p *ui.PanicError
+	if !errors.As(m.PeekErr(), &p) || len(p.Stack) == 0 || !errors.Is(p, cause) || rollbacks != 2 || settled != 2 {
+		t.Fatalf("panic = %v, rollbacks = %d, settled = %d", m.PeekErr(), rollbacks, settled)
+	}
+}
+
+func TestMutationOwnerDisposalAndConcurrentSubmission(t *testing.T) {
+	c := query.NewClient()
+	defer c.Close()
+	show := ui.NewSignal(true)
+	started := make(chan context.Context, 1)
+	finished := make(chan struct{})
+	var m *query.Mutation[int, int]
+	var rollbacks, settled int
+	var owner, prepared *ui.Context
+	tt := ui.NewTester(func() {
+		ui.Show(show.Get, func() {
+			owner = ui.Current()
+			m = query.UseMutation(c, func(ctx context.Context, i int) (int, error) {
+				started <- ctx
+				<-ctx.Done()
+				close(finished)
+				return i, nil
+			}).OnMutate(func(int) (func(), error) {
+				prepared = ui.Current()
+				return func() { rollbacks++ }, nil
+			}).OnSettled(func(int, error, int) { settled++ })
+		})
+	}, 300, 200)
+	defer assertTesterClean(t, tt)
+	other := ui.NewTester(func() {
+		query.UseMutation(c, func(context.Context, int) (int, error) { return 1, nil })
+	}, 300, 200)
+	defer assertTesterClean(t, other)
+	first := make(chan error, 1)
+	go func() { _, err := m.MutateAsync(t.Context(), 1); first <- err }()
+	waitUntil(t, func() bool { other.Frame(); tt.Frame(); return len(started) == 1 })
+	ctx := receive(t, started)
+	if prepared != owner {
+		t.Fatal("prepared in the wrong window")
+	}
+	second := make(chan error, 1)
+	go func() { _, err := m.MutateAsync(t.Context(), 2); second <- err }()
+	waitUntil(t, func() bool { tt.Frame(); return len(second) == 1 })
+	if err := receive(t, second); err != query.ErrMutationPending {
+		t.Fatalf("concurrent submission: %v", err)
+	}
+	show.Set(false)
+	tt.Frame()
+	receive(t, finished)
+	if err := receive(t, first); err != context.Canceled || ctx.Err() != context.Canceled {
+		t.Fatalf("disposed write: %v, worker: %v", err, ctx.Err())
+	}
+	other.Frame()
+	if rollbacks != 1 || settled != 0 || m.PeekErr() != nil {
+		t.Fatalf("owner disposal: rollbacks = %d, settled = %d", rollbacks, settled)
+	}
+}
+
+func TestActiveWindowFocusThrottle(t *testing.T) {
+	clock := query.NewManualClock(time.Time{})
+	c := query.NewClient(query.ClientOptions{Clock: clock, FocusThrottle: time.Second})
+	defer c.Close()
+	var calls atomic.Int32
+	d := query.Define(query.Spec[int, int]{Fetch: func(context.Context, int) (int, error) {
+		return int(calls.Add(1)), nil
+	}})
+	var q *query.Result[int]
+	tt := ui.NewTester(func() { q = query.UseKey(c, d, 1) }, 300, 200)
+	defer assertTesterClean(t, tt)
+	focus := func() { tt.SetWindowActive(false); tt.SetWindowActive(true) }
+	waitUntil(t, func() bool { tt.Frame(); return q.PeekData() == 1 })
+	focus()
+	waitUntil(t, func() bool { tt.Frame(); return q.PeekData() == 2 })
+	focus()
+	if q.FetchStatus() != query.FetchIdle || q.PeekData() != 2 {
+		t.Fatal("focus within throttle window refreshed the query")
+	}
+	clock.Advance(time.Second)
+	focus()
+	waitUntil(t, func() bool { tt.Frame(); return q.PeekData() == 3 })
+}
+
+func TestHotCachePublishesFirstValueWithoutComparingZero(t *testing.T) {
+	c := query.NewClient()
+	defer c.Close()
+	d := query.Define(query.Spec[int, *int]{StaleTime: time.Hour, Equal: func(a, b *int) bool { return *a == *b }})
+	v := 42
+	c.SetData(d, 1, &v)
+	tt := ui.NewTester(func() {
+		q := query.UseKey(c, d, 1)
+		if q.PeekData() != &v {
+			t.Fatal("missing first-frame data")
+		}
+	}, 300, 200)
+	defer assertTesterClean(t, tt)
+}
+
+func TestInheritedExpiryAndClose(t *testing.T) {
+	clock := query.NewManualClock(time.Unix(0, 0))
+	c := query.NewClient(query.ClientOptions{Clock: clock, DefaultStaleTime: time.Minute, DefaultGCTime: time.Hour})
+	defer c.Close()
+	d := query.Define(query.Spec[int, int]{StaleTime: -1, GCTime: -1})
+	c.SetData(d, 1, 7)
+	if v, err := c.Ensure(t.Context(), d, 1); err != nil || v != 7 {
+		t.Fatalf("inherited freshness: %v, %v", v, err)
+	}
+	clock.Advance(time.Hour)
+	if _, ok := c.GetData(d, 1); ok {
+		t.Fatal("entry outlived inherited expiry")
+	}
+	c.SetData(d, 1, 8)
+	var q *query.Result[int]
+	tt := ui.NewTester(func() { q = query.UseKey(c, d, 1) }, 300, 200)
+	defer assertTesterClean(t, tt)
+	c.Close()
+	c.SetData(d, 1, 9)
+	q.Refetch()
+	tt.SetWindowHidden(true)
+	tt.SetWindowHidden(false)
+	if _, ok := c.GetData(d, 1); ok || q.PeekData() != 8 {
+		t.Fatal("closed cache retained a write or lost the mounted snapshot")
+	}
+	if _, err := c.Ensure(t.Context(), d, 1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("closed Ensure: %v", err)
+	}
+	closed := ui.NewTester(func() {
+		empty := query.UseKey(c, d, 1, query.WithRefetchInterval(time.Second))
+		if empty.PeekData() != 0 {
+			t.Fatal("closed subscription returned cached data")
+		}
+	}, 300, 200)
+	defer assertTesterClean(t, closed)
+	if closed.Timers() != 0 {
+		t.Fatal("closed client started polling")
+	}
+}
+
+func TestMutationHookPanicsSettleOnce(t *testing.T) {
+	for _, hook := range []string{"prepare", "rollback", "error", "success", "settled"} {
+		t.Run(hook, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c := query.NewClient()
+				defer c.Close()
+				cause, writeErr := errors.New(hook), errors.New("write failed")
+				fail := func(at string) {
+					if at == hook {
+						panic(cause)
+					}
+				}
+				var m *query.Mutation[int, int]
+				var calls, rollbacks, settled int
+				failedWrite := hook == "rollback" || hook == "error"
+				tt := ui.NewTester(func() {
+					m = query.UseMutation(c, func(context.Context, int) (int, error) {
+						calls++
+						if failedWrite {
+							return 0, writeErr
+						}
+						return 42, nil
+					}).OnMutate(func(int) (func(), error) {
+						fail("prepare")
+						return func() { rollbacks++; fail("rollback") }, nil
+					}).OnSuccess(func(int, int) { fail("success") }).OnError(func(err error, _ int) {
+						if failedWrite && (rollbacks != 1 || !errors.Is(err, writeErr)) {
+							t.Error("lost original failure or rollback order")
+						}
+						fail("error")
+					}).OnSettled(func(int, error, int) { settled++; fail("settled") })
+				}, 300, 200)
+				defer assertTesterClean(t, tt)
+				done := make(chan error, 1)
+				go func() { _, err := m.MutateAsync(t.Context(), 1); done <- err }()
+				synctest.Wait()
+				tt.Frame()
+				synctest.Wait()
+				tt.Frame()
+				err := receive(t, done)
+				var p *ui.PanicError
+				if !errors.As(err, &p) || !errors.Is(err, cause) || len(p.Stack) == 0 || !errors.Is(m.PeekErr(), cause) {
+					t.Fatalf("panic = %v, published = %v", err, m.PeekErr())
+				}
+				if settled != 1 || (calls == 0) != (hook == "prepare") || (rollbacks == 1) != failedWrite || errors.Is(err, writeErr) != failedWrite {
+					t.Fatalf("calls = %d, rollbacks = %d, settled = %d, err = %v", calls, rollbacks, settled, err)
+				}
+				m.Reset()
+				if m.Phase().Peek() != query.MutationIdle {
+					t.Fatal("still pending after reset")
+				}
+			})
+		})
+	}
+}
+
+func TestMutationCommitSurvivesLateCancellationInOwnerWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := query.NewClient()
+		defer c.Close()
+		var owner, prepared, succeeded *ui.Context
+		var m *query.Mutation[int, int]
+		var committed, rolledBack bool
+		a := ui.NewTester(func() {
+			owner = ui.Current()
+			m = query.UseMutation(c, func(context.Context, int) (int, error) {
+				committed = true
+				return 42, nil
+			}).OnMutate(func(int) (func(), error) {
+				prepared = ui.Current()
+				return func() { rolledBack = true }, nil
+			}).OnSuccess(func(int, int) { succeeded = ui.Current() })
+		}, 300, 200)
+		defer assertTesterClean(t, a)
+		b := ui.NewTester(func() {
+			query.UseMutation(c, func(context.Context, int) (int, error) { return 1, nil })
+		}, 300, 200)
+		defer assertTesterClean(t, b)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { _, err := m.MutateAsync(ctx, 1); done <- err }()
+		synctest.Wait()
+		b.Frame()
+		a.Frame()
+		synctest.Wait()
+		if prepared != owner || !committed || !m.Pending().Peek() {
+			t.Fatal("unexpected preparation window or worker state")
+		}
+		cancel()
+		if err := receive(t, done); err != context.Canceled {
+			t.Fatalf("caller: %v", err)
+		}
+		b.Frame()
+		a.Frame()
+		if succeeded != owner || rolledBack || m.Phase().Peek() != query.MutationSuccess || m.Data().Peek() != 42 {
+			t.Fatalf("success window = %p, owner = %p, rollback = %v, error = %v", succeeded, owner, rolledBack, m.PeekErr())
+		}
+	})
+}
+
+func TestMutationCloseBeforeSettlementReleasesWorker(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := query.NewClient()
+		defer c.Close()
+		var workerCtx context.Context
+		var m *query.Mutation[int, int]
+		tt := ui.NewTester(func() {
+			m = query.UseMutation(c, func(ctx context.Context, v int) (int, error) {
+				workerCtx = ctx
+				return v, nil
+			})
+		}, 300, 200)
+		defer assertTesterClean(t, tt)
+		done := make(chan error, 1)
+		go func() { _, err := m.MutateAsync(context.Background(), 1); done <- err }()
+		synctest.Wait()
+		tt.Frame()
+		synctest.Wait()
+		if workerCtx == nil || !m.Pending().Peek() {
+			t.Fatal("expected worker result awaiting UI settlement")
+		}
+		c.Close()
+		tt.Frame()
+		if err := receive(t, done); err != context.Canceled {
+			t.Fatalf("caller error = %v", err)
+		}
+		select {
+		case <-workerCtx.Done():
+		default:
+			t.Fatal("worker context survived client close")
+		}
+	})
+}
+
+func TestActivationBindsNewKeyBeforeFetching(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := query.NewClient()
+		defer c.Close()
+		active := ui.NewSignal(false)
+		key := ui.NewSignal(1)
+		fetched := make(chan int, 4)
+		d := query.Define(query.Spec[int, int]{Fetch: func(_ context.Context, k int) (int, error) {
+			fetched <- k
+			return k, nil
+		}})
+		tt := ui.NewTester(func() {
+			query.Use(c.WithActive(active), d, key.Get, query.WithRefetchInterval(time.Second))
+			query.UseKey(c.WithActive(ui.NewSignal(false)), d, 1)
+			ui.Button("Switch").OnClick(func() { active.Set(true); key.Set(2) })
+		}, 300, 200)
+		defer assertTesterClean(t, tt)
+		if err := tt.Click("Switch"); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if len(fetched) != 1 || <-fetched != 2 || tt.Timers() != 1 {
+			t.Fatal("activation refreshed the wrong key or lost polling")
+		}
+	})
+}
+
+func TestEnsureCanceledInTagsSkipsFetch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := query.NewClient()
+		defer c.Close()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var fetched bool
+		d := query.Define(query.Spec[int, int]{
+			Tags:  func(int) []query.Tag { cancel(); return nil },
+			Fetch: func(context.Context, int) (int, error) { fetched = true; return 1, nil },
+		})
+		_, err := c.Ensure(ctx, d, 1)
+		synctest.Wait()
+		if !errors.Is(err, context.Canceled) || fetched {
+			t.Fatalf("Ensure error = %v, fetched = %v", err, fetched)
+		}
+	})
+}
+
+func TestTypedPlaceholdersShareCommonOptions(t *testing.T) {
+	c := query.NewClient()
+	defer c.Close()
+	c.SetOnline(false)
+	opts := []query.Option{query.KeepPreviousData(), query.WithRefetchOnFocus(false)}
+	count := query.WithPlaceholder(func() int { return 42 })
+	label := query.WithPlaceholder(func() string { return "waiting" })
+	tt := ui.NewTester(func() {
+		n := count.UseKey(c, new(query.QueryDef[int, int]), 1, opts...)
+		s := label.UseKey(c, new(query.QueryDef[int, string]), 1, opts...)
+		ui.Text(func() string { return fmt.Sprintf("%s %d", s.Data(), n.Data()) })
+	}, 300, 200)
+	defer assertTesterClean(t, tt)
+	if !tt.HasText("waiting 42") {
+		t.Fatalf("placeholders: %v", tt.Texts())
 	}
 }

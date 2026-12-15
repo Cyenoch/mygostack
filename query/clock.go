@@ -53,7 +53,7 @@ func (m *ManualClock) Now() time.Time {
 func (m *ManualClock) AfterFunc(d time.Duration, fn func()) func() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	mt := &manualTimer{at: m.now.Add(d), fn: fn}
+	mt := &manualTimer{at: m.now.Add(max(d, 0)), fn: fn}
 	m.timers = append(m.timers, mt)
 	return func() bool {
 		m.mu.Lock()
@@ -103,7 +103,9 @@ func (m *ManualClock) Advance(d time.Duration) {
 		fn()
 		m.mu.Lock()
 	}
-	m.now = end
+	if m.now.Before(end) {
+		m.now = end
+	}
 	m.timers = slices.DeleteFunc(m.timers, func(t *manualTimer) bool {
 		return t.stopped || t.fired
 	})

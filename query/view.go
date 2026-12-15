@@ -14,7 +14,7 @@ const (
 type Render[V any] struct {
 	Loading func()
 	Error   func(err error, retry func())
-	Content func()
+	Content func(data ui.Reader[V]) ui.Element
 }
 
 // View maps the 6-state query Phase into 3 coarse UI slots via ui.DynamicOn so that
@@ -34,16 +34,23 @@ func View[V any](q *Result[V], r Render[V]) {
 		switch slot {
 		case slotLoading:
 			if r.Loading != nil {
-				r.Loading()
+				ui.Show(func() bool { return q.FetchStatus() != FetchIdle }, r.Loading)
 			}
 		case slotError:
 			if r.Error != nil {
-				r.Error(q.PeekErr(), q.Refetch)
+				ui.Dynamic(func() {
+					if err := q.Err(); err != nil {
+						r.Error(err, q.Refetch)
+					}
+				})
 			}
 		case slotContent:
 			if r.Content != nil {
-				r.Content()
+				r.Content(q.dataSig)
 			}
 		}
 	})
 }
+
+// View mounts content with optional loading and error slots.
+func (q *Result[V]) View(r Render[V]) { View(q, r) }
