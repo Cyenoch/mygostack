@@ -2,9 +2,31 @@
 
 Headless, zero-reflection application primitives for [MyGo](https://github.com/egoist/mygo) (`v1.0.0-beta.13+`) and Go `1.27+`.
 
-`MyGo Stack` (`github.com/Cyenoch/mygostack`) depends directly on `github.com/egoist/mygo` alone—with zero styling opinions, zero reflection, zero `regexp`, and **zero cross-imports** among its three core packages (`router`, `query`, `form`).
+`MyGo Stack` (`github.com/Cyenoch/mygostack`) depends directly on `github.com/egoist/mygo` alone—with zero styling opinions, zero direct `reflect` or `regexp` imports, and **zero cross-imports** among all 11 top-level packages.
 
-## Packages
+## Ecosystem Matrix
+
+| Layer | Package | Import Path | Purpose |
+| --- | --- | --- | --- |
+| **Core App Triad** | `router` | `github.com/Cyenoch/mygostack/router` | Type-safe declarative routing, search codecs, keep-alive hooks, and navigation guards |
+| **Core App Triad** | `query` | `github.com/Cyenoch/mygostack/query` | Shared async cache, tag/predicate invalidation, SWR views, and optimistic mutations |
+| **Core App Triad** | `form` | `github.com/Cyenoch/mygostack/form` | Windowless typed form state machine, validators, and server `FieldErrors` mapping |
+| **Local Data & Persistence** | `db` | `github.com/Cyenoch/mygostack/db` | Reactive local `Collection`, `Hub`/`UseLive` queries, and schema-migrated `Persist` bindings |
+| **Local Data & Persistence** | `db/persist` | `github.com/Cyenoch/mygostack/db/persist` | Cross-platform preference stores (`OpenFile`, `OpenWebStorage` on `js/wasm`, `OpenMemory`) |
+| **Local Data & Persistence** | `db/sqltx` | `github.com/Cyenoch/mygostack/db/sqltx` | Isolated `database/sql` transaction bridge publishing `db.Changes` after commit |
+| **Local Data & Persistence** | `examples/db-sqlite` | `examples/db-sqlite` (standalone module) | Desktop WAL SQLite + `sqlc`-style queries + `db.UseLive` example (isolated `go.mod`) |
+| **Headless DX** | `pace` | `github.com/Cyenoch/mygostack/pace` | Deterministic `Debouncer`, `Throttler`, `RateLimiter`, `AsyncQueuer`, and `Batcher` |
+| **Headless DX** | `table` | `github.com/Cyenoch/mygostack/table` | Memoized filtering, sorting, grouping/tree, faceting, pagination, and `ui.Table` layout |
+| **Headless DX** | `action` | `github.com/Cyenoch/mygostack/action` | Unified command registry, scope stack, dynamic chord trie, menus, and command palette |
+| **Headless DX** | `history` | `github.com/Cyenoch/mygostack/history` | Snapshot (`Stack[S]`) and `Commands` undo/redo with savepoints and merge windows |
+| **Headless DX** | `fsm` | `github.com/Cyenoch/mygostack/fsm` | Typed enum state machine with state-scoped `context.Context`, `After`, and `Gen` guards |
+| **Headless DX** | `selection` | `github.com/Cyenoch/mygostack/selection` | Multi-selection, range anchor, 1D/2D keys, and list sync bridging `ui.Set` |
+| **Headless DX** | `fuzzy` | `github.com/Cyenoch/mygostack/fuzzy` | Zero-alloc UTF-8 subsequence matcher with `ui.Spans` and `ui.TextRange` helpers |
+| **Optional Codegen** | `cmd/mygostackgen` | `github.com/Cyenoch/mygostack/cmd/mygostackgen` | Opt-in `//go:generate` helper for `form`, `router`, and search codecs (dev-only tool) |
+
+---
+
+## Core App Triad
 
 ### `router` (`github.com/Cyenoch/mygostack/router`)
 
@@ -48,9 +70,9 @@ var (
 		WithTransition(ui.PageSlide)
 
 	// Single-parameter shorthands avoid struct boilerplate for 1-param routes:
-	quickNote = router.Route("quick-note", router.IntPath("/notes/:id"))
-	userRoute = router.Route("user", router.StringPath("/users/:slug"))
-	itemRoute = router.Route("item", router.Int64Path("/items/{id}/edit"))
+	quickNote  = router.Route("quick-note", router.IntPath("/notes/:id"))
+	userRoute  = router.Route("user", router.StringPath("/users/:slug"))
+	itemRoute  = router.Route("item", router.Int64Path("/items/{id}/edit"))
 	badgeRoute = router.Route("badge", router.ParamPath("/badges/:code", parseBadge, formatBadge))
 
 	home = router.Route("home", router.Path[router.NoParams]()).
@@ -195,9 +217,241 @@ f.SubmitWith(func() func(context.Context) error {
 
 ---
 
+## Local Data & Persistence
+
+### `db` (`github.com/Cyenoch/mygostack/db`, `db/persist`, `db/sqltx`)
+
+Reactive local collections, live queries, SQL transaction invalidation, and cross-platform preferences—with strict **zero-SQLite / zero-WASM-pollution isolation**:
+
+- **Zero SQLite/WASM Pollution Architecture**: Neither `db` nor `db/persist` imports `database/sql`, `modernc.org/sqlite`, `ncruces/go-sqlite3`, or `sqlc`. `db/sqltx` is an isolated `database/sql` bridge (`sqltx.Tx`), and [`examples/db-sqlite`](examples/db-sqlite) lives in its own standalone `go.mod` module so root `go.mod` and `GOOS=js GOARCH=wasm` builds stay completely clean.
+- **Reactive `Collection[K, T]` & `UseLive`**: Insertion-ordered immutable snapshots with atomic optimistic `Tx` (`Batch[K, T]`, returning `ErrConflict` on concurrent writes), `Hub` / `Table[K]` row- or table-level invalidation (`Table.Row(k)` / `Table.All()`), and `UseLive(win, hub, keyFn, depFn, runFn, active...)` with `Optimistic(apply)` rollback and route-activity pausing.
+- **Cross-Platform `Persist[T]`**: Returns a reactive `*ui.Signal[T]` backed by `persist.OpenFile` (atomic temp-file + fsync + file-watch on desktop/mobile), `persist.OpenWebStorage` (`localStorage` + `storage` events on `js/wasm`), or `persist.OpenMemory` / `persist.NewMemory`, with `Debounce`, `Equal`, `Codec`, and `Migrate`.
+
+```go
+// 1. In-memory reactive collection + UseLive query (also works with db/sqltx + SQLite):
+todos := db.NewCollection(func(t Todo) int64 { return t.ID })
+todos.Upsert(Todo{ID: 1, Title: "Write docs"})
+
+live := db.UseLive(ui.Current(), todos.Hub(), selectedID.Get, todos.Table().Row,
+	func(_ context.Context, id int64) (Todo, error) {
+		t, _ := todos.Get(id)
+		return t, nil
+	},
+)
+ui.Text(func() string { return live.Get().Value.Title })
+
+// 2. Persistent preference signal (desktop/mobile OpenFile, js/wasm OpenWebStorage):
+store := persist.OpenMemory() // or persist.OpenFile("") / persist.OpenWebStorage("myapp")
+theme := db.Persist(store, "theme", "light", db.Debounce[string](200*time.Millisecond))
+```
+
+```go
+// 3. Optional SQL transaction invalidation bridge (db/sqltx):
+err := sqltx.Tx(ctx, sqlDB, &hub, func(tx *sql.Tx, changes *db.Changes) error {
+	if _, err := tx.ExecContext(ctx, "UPDATE todos SET title=? WHERE id=?", title, id); err != nil {
+		return err
+	}
+	changes.Touch(todosTable.Row(id))
+	return nil
+})
+```
+
+---
+
+## High-Frequency Headless DX Packages
+
+### `pace` (`github.com/Cyenoch/mygostack/pace`)
+
+Deterministic, zero-reflection flow control for MyGo reactive UIs and background work:
+
+- **Five Primitives + Reactive Hooks**: `Debouncer[T]`, `Throttler[T]`, `RateLimiter` (`TokenBucket` / `SlidingWindow`), `AsyncQueuer[In, Out]` (`FIFO`/`LIFO`, `DropNone`/`DropOldest`/`DropNewest`, `KeepAll`/`CancelOlderInFlight`/`DiscardOlderResults`, `Wait` spacing, `QueueStatus` signal), and `Batcher[T]`, plus owner-scoped `UseDebouncer`, `UseDebouncedValue`, `UseDebouncedValueFunc`, `UseThrottler`, `UseThrottledValue`, `UseAsyncQueuer`, and `UseBatcher`.
+- **Deterministic Clock Contract**: Every timer primitive uses `Clock`—`RealClock()`, `NewManualClock(start)`, or `ContextClock(ui.Current())` delegating directly to `ui.Context.Now()` and `ui.Context.After()` so `ui.Tester.Advance` drives timers without wall-clock sleeps.
+
+```go
+query := ui.NewSignal("")
+debounced := pace.UseDebouncedValue(query, 150*time.Millisecond)
+
+results := ui.NewSignalFunc([]string(nil), slices.Equal)
+searchQ := pace.UseAsyncQueuer(
+	func(ctx context.Context, q string) ([]string, error) {
+		return searchAPI(ctx, q)
+	},
+	pace.AsyncQueueOptions[[]string]{
+		Stale:     pace.CancelOlderInFlight,
+		OnSuccess: results.Set,
+	},
+)
+ui.Watch(debounced.Get, func(q, _ string) { searchQ.Enqueue(q) })
+```
+
+---
+
+### `table` (`github.com/Cyenoch/mygostack/table`)
+
+Zero-reflection headless row pipeline for `ui.Table` and custom data grids:
+
+- **Memoized Pipeline**: `Ordered` / `By` typed fields, `Searchable` / `Display` / `GroupKey` columns, `Filtering` / `GlobalFilter`, `Sorting` / `ParseSortSpecs` / `FormatSortSpecs`, `Faceting` (`Facet`, `FacetedValues`, `MinMax`), `Grouping` / `GroupThenSort` / `Tree` / `Expanding`, `Avg`/`Count`/`Min`/`Max`/`Sum` aggregates, `Pagination` / `ManualPagination`, `ColumnLayout` (`SetPin`, `SetVisible`, `SetWidth`), and `RowSelection`.
+- **Native `ui.Table` Wiring**: Shares `grid.Rows`, `grid.Selected()`, `grid.Layout()`, and `grid.SortBy()` directly with `ui.Table` with zero extra filter/sort passes on resize or selection.
+
+```go
+team := table.Ordered("team", func(r Record) string { return r.Team })
+cost := table.Ordered("cost", func(r Record) int64 { return r.Cents })
+grid := table.New(records.Get, Record.Key,
+	[]table.Column[Record]{table.Searchable(team), table.Sum(cost).Column()},
+	table.Filtering(), table.GlobalFilter(), table.Sorting(), table.Faceting(),
+	table.Pagination(50), table.ColumnLayout(), table.RowSelection(),
+)
+teams := table.Facet(grid, team)
+
+ui.Table(grid.Rows, table.Row[Record].ID, ui.Untrack(grid.UIColumns), renderCell).
+	Header(table.Row[Record].IsGroup).
+	SelectMany(grid.Selected()).
+	Columns(grid.Layout()).
+	SortBy(grid.SortBy())
+```
+
+---
+
+### `action` (`github.com/Cyenoch/mygostack/action`)
+
+Unified command registry, dynamic chord dispatcher, scope stack, and multi-surface outputs:
+
+- **Single Definition, Multiple Surfaces**: Register `Spec` once to power `command.Palette` (`r.CommandItems()`, `r.PaletteChoose()`), native menus (`r.FillMenu`, `r.FillMenuGroups`), toolbar button states (`r.Binding(id)`), `CheatSheet`, dynamic shortcut rebinding (`SetShortcuts`, `ValidateShortcut`), multi-stroke chords (`MustChord("g i")`), and inline parameter prompts (`ParamSpec`, `Prompt`, `SubmitPrompt`).
+- **Component Scopes**: `UseScope(r, "editor")` and `UseScopeWhen(r, "selection", hasSelection)` bind scope lifetimes automatically to MyGo components.
+- **Explicit IME & Input Wiring (`mygo@v1.0.0-beta.13`)**: `action.Mount(r)` uses the window root's single `ObserveInput` slot for IME composition tracking and pointer chord cancellation. When the host owns `Root().ObserveInput`, set `RegistryOptions{WithoutRootObserver: true}` and forward `ev` via `r.HandleInputEvent(ev)`; inside `ui.Overlay`, bind each text field's composition state via `action.UseComposition(r, field.Composing)` so focus hops between editors never leak stale composition state.
+
+```go
+r := action.NewRegistry(action.RegistryOptions{WithoutRootObserver: true})
+r.RegisterAll(
+	action.Spec{ID: "save", Label: "Save", Shortcuts: []action.Chord{action.MustChord("Mod+S")}, Run: saveDoc},
+	action.Spec{ID: "goto.inbox", Label: "Go to Inbox", Shortcuts: []action.Chord{action.MustChord("g i")}, Run: openInbox},
+)
+
+// Root input forwarding + overlay IME binding in mygo@v1.0.0-beta.13:
+ui.Current().Root().ObserveInput(func(ev ui.InputEvent) {
+	r.HandleInputEvent(ev)
+	handleAppInput(ev)
+})
+action.Mount(r)
+action.UseScope(r, "workspace")
+
+ui.Overlay(func() {
+	field := ui.TextInput(filterText)
+	action.UseComposition(r, field.Composing)
+	command.Palette(paletteState, r.CommandItems(), r.PaletteChoose())
+})
+```
+
+---
+
+### `history` (`github.com/Cyenoch/mygostack/history`)
+
+Headless undo/redo with monotonic savepoints, merge-window coalescing, and atomic transactions:
+
+- **Two Complementary Models**: `Stack[S]` for immutable value snapshots (`WithClone`, `WithEqual`, `Jump`, `Update`, rollback `Transaction`) and `Commands` for forward/inverse operations (`FuncCommand`, `Execute`, `Record`, zero-reflection `MergeableCommand`, composite `Transaction`).
+- **Exact Savepoints & Reactive Signals**: Monotonic revisions keep `IsDirty()` / `DirtySignal()` exact across undo/redo, branch truncation, and `WithLimit` eviction; `*ui.Context` satisfies `history.Clock` directly via `(*ui.Context).Now()` for deterministic `WithMergeWindow` tests.
+
+```go
+h := history.NewStack(initialDoc,
+	history.WithLimit(100),
+	history.WithMergeWindow(500*time.Millisecond),
+	history.WithClock(ui.Current()),
+)
+
+h.Push(editedDoc, history.WithLabel("Rename"), history.WithMergeKey("title"))
+ui.Button("Undo").Disabled(func() bool { return !h.CanUndo() }).OnClick(func() { h.Undo() })
+ui.Text(func() string {
+	if h.IsDirty() {
+		return "* Unsaved"
+	}
+	return "Saved"
+})
+```
+
+---
+
+### `fsm` (`github.com/Cyenoch/mygostack/fsm`)
+
+Zero-reflection, type-safe enum finite state machine with state-scoped `context.Context` cancellation:
+
+- **Validated Immutable Definitions**: `New[S, E](initial).State(...).Build()` checks for undeclared targets and duplicate unguarded edges once at build time, exports `Mermaid` diagrams, and detects `UnreachableStates`.
+- **State-Scoped Contexts & Generation Guards**: Leaving a state or calling `Stop()` immediately cancels the state's `context.Context` and `After[S](d, ev)` timer (driven by `ui.Context.After` via `UseMachine`) before `OnExit` runs; `Transition.PostSend` and `SendIfGen` drop stale async completions; `State()` returns read-only `ui.Reader[S]`, `Is(s)` uses `ui.Selector`, and `Can(ev)` reactively tracks `Guard()` reads.
+
+```go
+def := fsm.New[state, event](stIdle).
+	State(stIdle, fsm.On(evFetch, stLoading)).
+	State(stLoading,
+		fsm.OnEnter(func(ctx context.Context, tr fsm.Transition[state, event]) {
+			go func() {
+				if err := fetch(ctx); err == nil {
+					tr.PostSend(evDone)
+				}
+			}()
+		}),
+		fsm.After[state](5*time.Second, evTimeout),
+		fsm.On(evDone, stReady),
+		fsm.On(evTimeout, stTimedOut),
+	).
+	MustBuild()
+
+m := fsm.UseMachine(def)
+ui.Button("Load").Disabled(func() bool { return !m.Can(evFetch) }).OnClick(func() { _ = m.Send(evFetch) })
+```
+
+---
+
+### `selection` (`github.com/Cyenoch/mygostack/selection`)
+
+Headless multi-selection, range anchor, 1D/2D keyboard navigation, and list reconciliation:
+
+- **Zero-Copy MyGo Collection Bridge**: `Model[K]` directly exposes `*ui.Set[K]` (`Set()`) and `*ui.Signal[K]` (`FocusSignal()`), plugging straight into `ui.List`, `ui.GridView`, `ui.Table`, and `ui.Tree` via `.SelectMany(sel.Set()).Select(sel.FocusSignal())`.
+- **Zero-Value Key Safe & Input-Guarded**: Tracks `Focused() (K, bool)` so zero-value keys (`0` / `""`) never collide with "no focus", reconciles filtered/sorted lists via `Sync` / `SyncDisabled` / zero-alloc `SyncItems` (`PruneMissing`/`KeepMissing`, `RepairNearest`/`RepairClear`, `DisallowEmpty`), computes tri-state `CheckState`, and skips key navigation in `OnKey` whenever `ui.Context.FocusTakesText()` is true.
+
+```go
+sel := selection.New[int](selection.Options{
+	Mode:        selection.Multiple,
+	FocusRepair: selection.RepairNearest,
+})
+selection.SyncItems(sel, items.Get(), func(it Item) int { return it.ID }, func(it Item) bool { return it.Disabled })
+
+ui.Column().OnKey(sel.OnKey(openItem)).Children(func() {
+	ui.List(items, func(it Item) int { return it.ID }, func(it Item, _ ui.ListRow) {
+		ui.Text(it.Name)
+	}).SelectMany(sel.Set()).Select(sel.FocusSignal())
+})
+```
+
+---
+
+### `fuzzy` (`github.com/Cyenoch/mygostack/fuzzy`)
+
+Zero-allocation UTF-8 fuzzy subsequence matcher with coalesced byte ranges and MyGo rich-text helpers:
+
+- **Two-Phase Matcher**: Combines an ASCII fast path + `unicode.SimpleFold` Unicode/CJK path with bounded fzf-v2 style dynamic programming (`WithCaseSensitive`, `WithMaxResults`, `WithMultiTerm`, `WithWeights`); reuse `Compile` + `NewMatcher()` (`SearchInto` / `SearchFieldsInto`) for **0 allocs/op** in steady state.
+- **Native MyGo Highlighting**: Convert coalesced UTF-8 byte `Range` slices directly into `[]ui.Span` (`Spans` / `SpansInto`) for `ui.Spans` or rune-indexed `[]ui.TextRange` (`TextRanges` / `TextRangesInto`) for `ui.TextInput.TextRanges`.
+
+```go
+matcher := fuzzy.NewMatcher()
+hl := style.Of(style.FontWeight(style.Semibold), style.TextColor(style.Palette.Accent))
+var spanBuf []ui.Span
+
+ui.Spans(func() []ui.Span {
+	pat := fuzzy.Compile(query.Get())
+	_, ranges, ok := matcher.Match(pat, label)
+	if !ok {
+		spanBuf = fuzzy.SpansInto(spanBuf, label, nil, hl)
+		return spanBuf
+	}
+	spanBuf = fuzzy.SpansInto(spanBuf, label, ranges, hl)
+	return spanBuf
+})
+```
+
+---
+
 ## Optional Codegen (`cmd/mygostackgen`)
 
-`cmd/mygostackgen` is **100% optional** and introduces **zero runtime intrusion and zero WASM binary overhead**—core packages (`router`, `query`, `form`) never import `cmd/mygostackgen`, `go/ast`, or `regexp`.
+`cmd/mygostackgen` is **100% optional** and introduces **zero runtime intrusion and zero WASM binary overhead**—runtime packages never import `cmd/mygostackgen`, `go/ast`, or `regexp`.
 
 This repository registers it as a Go `tool` in `go.mod`. External modules can register it with:
 
@@ -211,50 +465,95 @@ Add `//go:generate go tool mygostackgen` to a package and annotate non-generic s
 - `//mygostack:route /pattern [search=SearchType]`: Supports `:param` (`string`, `int`, `int64`), trailing `*rest` (`string`), `path:"key"` tags, and one embedded parent route struct repeating its full prefix. Generates `<Name>Path`, `<Name>Route` (plus `<Name>Layout` and index leaf when child routes exist), `Handlers`, and `BindRoutes(Handlers) (*router.Tree, error)`.
 - `//mygostack:search`: Supports `string`, `int`, `int64`, `bool`, and repeated `[]string` keys with `query:"key"` and scalar `default:"val"` tags. Generates `<Name>Codec` omitting default values during encoding.
 
-## End-to-End Example (`examples/notes`)
+## Examples
 
-[`examples/notes`](examples/notes) provides side-by-side Notes CRUD applications exercising all three packages together (with zero core cross-imports), verified deterministically with `ui.Tester` and `-race`:
+### Notes CRUD (`examples/notes`)
 
-- [`examples/notes/manual`](examples/notes/manual): Handwritten v0.3 `router`, `query`, and `form` APIs (including `StringPath` parent layout).
+[`examples/notes`](examples/notes) provides side-by-side Notes CRUD applications exercising `router`, `query`, and `form` together (with zero core cross-imports), verified deterministically with `ui.Tester` and `-race`:
+
+- [`examples/notes/manual`](examples/notes/manual): Handwritten `router`, `query`, and `form` APIs (including `StringPath` parent layout).
 - [`examples/notes/generated`](examples/notes/generated): Same flows driven by `//go:generate go tool mygostackgen` ([`models.go`](examples/notes/generated/models.go) -> [`models_mygostack_gen.go`](examples/notes/generated/models_mygostack_gen.go)).
 - [`examples/notes/notesapi`](examples/notes/notesapi): Shared concurrency-safe in-memory Notes store simulating 422 `FieldErrors` and controllable fetch/update gates.
 
-Both implementations verify:
-1. Nested URLs `/orgs/:org/notes/:id?tab=edit` (parent org layout + child note + `tab` search query parameter).
-2. `query.UseKey` detail loading with `QueryDef.WithPlaceholder`.
-3. `ResetTo` form hydration on load, while protecting dirty in-progress user edits from background refreshes.
-4. `router.UseLeaveGuard` bound to `form.Dirty` blocking unsaved exits (`Stay` / `Leave anyway`).
-5. `query.UseMutation` + `client.SetDataRollback` optimistic updates with exact atomic rollback on server errors.
-6. Client cross-field validation (`AddValidator`) and server 422 `form.FieldErrors` mapping onto fields.
-7. Automatic `AutoRebase` on save (clearing dirty state so `UseLeaveGuard` permits exit) plus `InvalidateTag` refreshing both detail and list caches.
+### Desktop SQLite + `sqltx` (`examples/db-sqlite`)
+
+[`examples/db-sqlite`](examples/db-sqlite) is a standalone Go module (`github.com/Cyenoch/mygostack/examples/db-sqlite`) pairing `modernc.org/sqlite` (WAL mode + `sqlc`-compatible queries in [`queries.go`](examples/db-sqlite/queries.go)) with `db/sqltx.Tx` and `db.UseLive` ([`todos.go`](examples/db-sqlite/todos.go), [`todos_test.go`](examples/db-sqlite/todos_test.go)), keeping SQLite drivers completely out of the root `go.mod` and WASM builds.
 
 ## Architecture Guarantees
 
-- **Single Direct Runtime Dependency**: `go.mod` directly requires only `github.com/egoist/mygo@v1.0.0-beta.13` (`tool github.com/Cyenoch/mygostack/cmd/mygostackgen` is dev-only).
-- **Zero `reflect` / `regexp`**: Neither `reflect` nor `regexp` is imported by `router`, `query`, or `form`.
-- **Zero Cross-Imports**: `router`, `query`, and `form` have zero dependencies on one another.
+- **Single Direct Runtime Dependency**: Root `go.mod` directly requires only `github.com/egoist/mygo@v1.0.0-beta.13` (`tool github.com/Cyenoch/mygostack/cmd/mygostackgen` is dev-only; `examples/db-sqlite` is an isolated submodule).
+- **Zero `reflect` / `regexp` Direct Imports**: None of the 11 top-level packages import `reflect` or `regexp`.
+- **Zero Cross-Imports**: All 11 top-level packages (`router`, `query`, `form`, `db`, `pace`, `table`, `action`, `history`, `fsm`, `selection`, `fuzzy`) have zero dependencies on one another.
+- **Strict WASM Isolation**: `GOOS=js GOARCH=wasm CGO_ENABLED=0 go list -deps` across all 11 packages plus `db/persist` contains zero `modernc`, `ncruces`, `sqlc`, `database/sql`, `cmd/mygostackgen`, `go/ast`, or `regexp`.
 
 ## Verification & Benchmarks
 
-Verified on `darwin/arm64` (Apple M5 Pro):
+Verified on `darwin/arm64` (Apple M5 Pro, Go `1.27.5`):
 
 ```sh
-go test -count=1 -race -v ./...
+go test -count=1 -race ./...
 go vet ./...
-GOOS=js GOARCH=wasm go build ./router ./query ./form
-GOOS=js GOARCH=wasm go list -deps ./router ./query ./form
-go test -bench=. -benchmem ./router ./query ./form
+GOOS=js GOARCH=wasm CGO_ENABLED=0 go build ./router ./query ./form ./db ./db/persist ./pace ./table ./action ./history ./fsm ./selection ./fuzzy
+GOOS=js GOARCH=wasm CGO_ENABLED=0 go list -deps ./router ./query ./form ./db ./db/persist ./pace ./table ./action ./history ./fsm ./selection ./fuzzy
+(cd examples/db-sqlite && CGO_ENABLED=0 go test -count=1 -v ./... && go test -count=1 -race -v ./... && go vet ./...)
+go test -run='^$' -bench=. -benchmem ./router ./query ./form ./db ./pace ./table ./action ./history ./fsm ./selection ./fuzzy
 ```
 
 | Package | Benchmark | Time / op | Bytes / op | Allocs / op |
 | --- | --- | ---: | ---: | ---: |
-| `form` | `BenchmarkFormFieldSetAndValidate` | 18.12 ns/op | 0 B/op | 0 allocs/op |
-| `form` | `BenchmarkFormDirty50Fields` | 169.2 ns/op | 0 B/op | 0 allocs/op |
-| `form` | `BenchmarkFormSubmitSync` | 324.4 ns/op | 299 B/op | 10 allocs/op |
-| `query` | `BenchmarkQueryGetSet` | 137.2 ns/op | 176 B/op | 3 allocs/op |
-| `query` | `BenchmarkQueryInvalidateTag` | 272.8 ns/op | 0 B/op | 0 allocs/op |
-| `query` | `BenchmarkQueryEnsureHot` | 36.67 ns/op | 0 B/op | 0 allocs/op |
-| `router` | `BenchmarkTrieMatch` | 239.4 ns/op | 384 B/op | 8 allocs/op |
-| `router` | `BenchmarkTrieMatchSingleParam` | 210.9 ns/op | 304 B/op | 6 allocs/op |
-| `router` | `BenchmarkSearchDecode` | 52.87 ns/op | 96 B/op | 2 allocs/op |
-| `router` | `BenchmarkTypedLinkSelector` | 111.9 ns/op | 8 B/op | 1 allocs/op |
+| `router` | `BenchmarkTrieMatch` | 231.3 ns/op | 384 B/op | 8 allocs/op |
+| `router` | `BenchmarkTrieMatchSingleParam` | 202.9 ns/op | 304 B/op | 6 allocs/op |
+| `router` | `BenchmarkSearchDecode` | 52.85 ns/op | 96 B/op | 2 allocs/op |
+| `router` | `BenchmarkTypedLinkSelector` | 116.7 ns/op | 8 B/op | 1 allocs/op |
+| `query` | `BenchmarkQueryGetSet` | 131.3 ns/op | 176 B/op | 3 allocs/op |
+| `query` | `BenchmarkQueryInvalidateTag` | 288.0 ns/op | 0 B/op | 0 allocs/op |
+| `query` | `BenchmarkQueryEnsureHot` | 37.49 ns/op | 0 B/op | 0 allocs/op |
+| `form` | `BenchmarkFormFieldSetAndValidate` | 18.20 ns/op | 0 B/op | 0 allocs/op |
+| `form` | `BenchmarkFormDirty50Fields` | 162.2 ns/op | 0 B/op | 0 allocs/op |
+| `form` | `BenchmarkFormSubmitSync` | 301.5 ns/op | 299 B/op | 10 allocs/op |
+| `db` | `BenchmarkCollection/Get10k` | 5.638 ns/op | 0 B/op | 0 allocs/op |
+| `db` | `BenchmarkCollection/Rows10k` | 33,331 ns/op | 245,760 B/op | 1 allocs/op |
+| `db` | `BenchmarkCollection/Upsert10k` | 165.7 ns/op | 480 B/op | 4 allocs/op |
+| `db` | `BenchmarkPublishRow` | 122.5 ns/op | 0 B/op | 0 allocs/op |
+| `pace` | `BenchmarkRateLimiterAllowTokenBucket` | 7.563 ns/op | 0 B/op | 0 allocs/op |
+| `pace` | `BenchmarkRateLimiterAllowSlidingWindow` | 10.13 ns/op | 0 B/op | 0 allocs/op |
+| `pace` | `BenchmarkBatcherAddNonTriggering` | 4.471 ns/op | 0 B/op | 0 allocs/op |
+| `pace` | `BenchmarkDebouncerTrigger` | 33.28 ns/op | 72 B/op | 2 allocs/op |
+| `pace` | `BenchmarkThrottlerTrigger` | 6.152 ns/op | 0 B/op | 0 allocs/op |
+| `pace` | `BenchmarkAsyncQueuerEnqueue` | 419.1 ns/op | 312 B/op | 8 allocs/op |
+| `table` | `BenchmarkTable/10000/Filter` | 60,453 ns/op | 82,888 B/op | 4 allocs/op |
+| `table` | `BenchmarkTable/10000/MultiSort` | 1,850,594 ns/op | 82,864 B/op | 3 allocs/op |
+| `table` | `BenchmarkTable/10000/Page` | 178.5 ns/op | 896 B/op | 1 allocs/op |
+| `table` | `BenchmarkTable/10000/Layout` | 260.6 ns/op | 656 B/op | 6 allocs/op |
+| `table` | `BenchmarkTable/10000/Select` | 37.07 ns/op | 0 B/op | 0 allocs/op |
+| `table` | `BenchmarkTable/100000/Filter` | 598,727 ns/op | 803,786 B/op | 4 allocs/op |
+| `table` | `BenchmarkTable/100000/MultiSort` | 24,579,536 ns/op | 803,760 B/op | 3 allocs/op |
+| `table` | `BenchmarkTable/100000/Page` | 129.3 ns/op | 896 B/op | 1 allocs/op |
+| `table` | `BenchmarkTable/100000/Layout` | 239.3 ns/op | 656 B/op | 6 allocs/op |
+| `table` | `BenchmarkTable/100000/Select` | 37.69 ns/op | 0 B/op | 0 allocs/op |
+| `action` | `BenchmarkTrieDispatch` | 18.10 ns/op | 0 B/op | 0 allocs/op |
+| `history` | `BenchmarkStackPush` | 25.04 ns/op | 0 B/op | 0 allocs/op |
+| `history` | `BenchmarkStackPushLimit1000` | 26.39 ns/op | 0 B/op | 0 allocs/op |
+| `history` | `BenchmarkStackUndoRedo` | 44.83 ns/op | 0 B/op | 0 allocs/op |
+| `history` | `BenchmarkCommandsExecute` | 23.60 ns/op | 0 B/op | 0 allocs/op |
+| `history` | `BenchmarkCommandsExecuteLimit1000` | 22.84 ns/op | 0 B/op | 0 allocs/op |
+| `history` | `BenchmarkCommandsUndoRedo` | 41.89 ns/op | 0 B/op | 0 allocs/op |
+| `fsm` | `BenchmarkCanUnguarded` | 7.459 ns/op | 0 B/op | 0 allocs/op |
+| `fsm` | `BenchmarkCanGuarded` | 14.39 ns/op | 0 B/op | 0 allocs/op |
+| `fsm` | `BenchmarkSendOnInternal` | 23.84 ns/op | 0 B/op | 0 allocs/op |
+| `fsm` | `BenchmarkSendNormalTransition` | 75.35 ns/op | 0 B/op | 0 allocs/op |
+| `selection` | `BenchmarkIsSelected` | 2.380 ns/op | 0 B/op | 0 allocs/op |
+| `selection` | `BenchmarkIsFocused` | 2.010 ns/op | 0 B/op | 0 allocs/op |
+| `selection` | `BenchmarkClick` | 215.3 ns/op | 192 B/op | 2 allocs/op |
+| `selection` | `BenchmarkMoveFocus` | 87.99 ns/op | 0 B/op | 0 allocs/op |
+| `selection` | `BenchmarkSync10kSteady` | 7,509 ns/op | 0 B/op | 0 allocs/op |
+| `selection` | `BenchmarkSync10kUpdated` | 111,063 ns/op | 0 B/op | 0 allocs/op |
+| `selection` | `BenchmarkSyncItems10k` | 122,092 ns/op | 0 B/op | 0 allocs/op |
+| `selection` | `BenchmarkSelectAllToggle2kWithWatcher` | 56,822 ns/op | 73,939 B/op | 10 allocs/op |
+| `selection` | `BenchmarkDeselect10kDisallowEmpty` | 561,622 ns/op | 673,438 B/op | 70 allocs/op |
+| `fuzzy` | `BenchmarkSearchInto10k` | 359,486 ns/op | 0 B/op | 0 allocs/op |
+| `fuzzy` | `BenchmarkSearchInto10kSK` | 254,239 ns/op | 0 B/op | 0 allocs/op |
+| `fuzzy` | `BenchmarkSearchFieldsInto10k` | 631,417 ns/op | 0 B/op | 0 allocs/op |
+| `fuzzy` | `BenchmarkSearchInto10kUnicode` | 382,804 ns/op | 0 B/op | 0 allocs/op |
+| `fuzzy` | `BenchmarkSpansInto` | 23.88 ns/op | 0 B/op | 0 allocs/op |
+| `fuzzy` | `BenchmarkTextRangesInto` | 14.27 ns/op | 0 B/op | 0 allocs/op |
