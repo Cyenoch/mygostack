@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -566,6 +567,368 @@ func TestGuardGroupDenyRedirectCapAndActivePrefix(t *testing.T) {
 
 func TargetFromPrefix(l *router.LayoutDef[router.NoParams, router.NoSearch]) router.Target {
 	return l.Child("settings", router.Path[router.NoParams]()).To(router.NoParams{})
+}
+
+func TestRound1RouterRegressions(t *testing.T) {
+	t.Run("OldGuardInvalidatedByBlockerAndClose", func(t *testing.T) {
+		home := router.Route("home", router.Path[router.NoParams]())
+		guardStarted := make(chan struct{})
+		guardDone := make(chan struct{})
+		slow := router.Route("slow", router.Path[router.NoParams]().Lit("slow")).
+			WithAsyncGuard(func(ctx context.Context, _ *router.GuardContext) router.GuardResult {
+				close(guardStarted)
+				defer close(guardDone)
+				<-ctx.Done()
+				return router.Allow()
+			})
+		blockedDest := router.Route("blocked-dest", router.Path[router.NoParams]().Lit("dest"))
+
+		var blocker *router.Blocker
+		tree, err := router.NewTree(
+			router.Node(home, func(rc *router.Context[router.NoParams, router.NoSearch]) {
+				blocker = router.UseBlocker(rc, func(tx router.Transition) bool {
+					return tx.ToPath == "/dest"
+				})
+				ui.Text("Home")
+			}),
+			router.Node(slow, func(_ *router.Context[router.NoParams, router.NoSearch]) { ui.Text("Slow") }),
+			router.Node(blockedDest, func(_ *router.Context[router.NoParams, router.NoSearch]) { ui.Text("Dest") }),
+		)
+		if err != nil {
+			t.Fatalf("NewTree failed: %v", err)
+		}
+
+		nav := router.NewNavigator(tree)
+		tt := ui.NewTester(func() { nav.View() }, 400, 300)
+		defer assertTesterClean(t, tt)
+
+		nav.Push(slow.To(router.NoParams{}))
+		if nav.Phase() != router.NavCheckingGuards {
+			t.Fatalf("expected NavCheckingGuards, got %v", nav.Phase())
+		}
+		<-guardStarted
+		// New navigation pauses at blocker and must supersede & cancel the in-flight slow guard.
+		nav.Push(blockedDest.To(router.NoParams{}))
+		if nav.Phase() != router.NavBlocking || !blocker.IsBlocked() {
+			t.Fatalf("expected NavBlocking after superseding navigation, got phase=%v blocked=%v", nav.Phase(), blocker.IsBlocked())
+		}
+		<-guardDone
+		tt.Frame()
+		if loc := ui.Untrack(nav.UIRouter().Location); loc != "/" {
+			t.Fatalf("stale slow guard committed after being superseded by blocker: loc=%q", loc)
+		}
+		if nav.Phase() != router.NavBlocking {
+			t.Fatalf("expected NavBlocking preserved, got %v", nav.Phase())
+		}
+
+		// Close clears pending blocker state and resets to NavIdle.
+		nav.Close()
+		if nav.Phase() != router.NavIdle || blocker.IsBlocked() {
+			t.Fatalf("expected Close to reset phase & blocker, got phase=%v blocked=%v", nav.Phase(), blocker.IsBlocked())
+		}
+	})
+
+	t.Run("ReentrantGuardSupersedesOuterNavigation", func(t *testing.T) {
+		var nav *router.Navigator
+		home := router.Route("home", router.Path[router.NoParams]())
+		inner := router.Route("inner", router.Path[router.NoParams]().Lit("inner"))
+		outer := router.Route("outer", router.Path[router.NoParams]().Lit("outer")).
+			WithGuard(func(_ context.Context, _ *router.GuardContext) router.GuardResult {
+				nav.Push(inner.To(router.NoParams{}))
+				return router.Deny(errors.New("stale outer deny"))
+			})
+
+		tree, err := router.NewTree(
+			router.Node(home, func(_ *router.Context[router.NoParams, router.NoSearch]) { ui.Text("Home") }),
+			router.Node(outer, func(_ *router.Context[router.NoParams, router.NoSearch]) { ui.Text("Outer") }),
+			router.Node(inner, func(_ *router.Context[router.NoParams, router.NoSearch]) { ui.Text("Inner") }),
+		)
+		if err != nil {
+			t.Fatalf("NewTree failed: %v", err)
+		}
+		nav = router.NewNavigator(tree)
+		tt := ui.NewTester(func() { nav.View() }, 400, 300)
+		defer assertTesterClean(t, tt)
+
+		nav.Push(outer.To(router.NoParams{}))
+		tt.Frame()
+		if loc := ui.Untrack(nav.UIRouter().Location); loc != "/inner" {
+			t.Fatalf("expected reentrant navigation /inner to win, got %q", loc)
+		}
+		if nav.LastError() != nil || nav.Phase() != router.NavIdle {
+			t.Fatalf("expected clean state after reentrant win, got err=%v phase=%v", nav.LastError(), nav.Phase())
+		}
+	})
+
+	t.Run("HistoryNormalizationDedupAnd100Cap", func(t *testing.T) {
+		home := router.Route("home", router.Path[router.NoParams]())
+		item := router.Route("item", router.Path[noteParams]().Lit("items").Int64("id",
+			func(p noteParams) int64 { return p.NoteID },
+			func(p *noteParams, v int64) { p.NoteID = v },
+		))
+
+		var blockerSeen []string
+		tree, err := router.NewTree(
+			router.Node(home, func(rc *router.Context[router.NoParams, router.NoSearch]) {
+				router.UseBlocker(rc, func(tx router.Transition) bool {
+					blockerSeen = append(blockerSeen, tx.ToLocation)
+					return false
+				})
+				ui.Text("Home")
+			}),
+			router.Node(item, func(_ *router.Context[noteParams, router.NoSearch]) { ui.Text("Item") }),
+		)
+		if err != nil {
+			t.Fatalf("NewTree failed: %v", err)
+		}
+		nav := router.NewNavigator(tree)
+		tt := ui.NewTester(func() { nav.View() }, 400, 300)
+		defer assertTesterClean(t, tt)
+
+		// Normalized no-op ("/" or "/#frag") must not invoke blockers or push history.
+		nav.NavigateLocation("/#top")
+		if len(blockerSeen) != 0 {
+			t.Fatalf("expected no blocker invocation for normalized same-location /#top, got %v", blockerSeen)
+		}
+		// Fragment stripped and trailing slash cleaned before blocker sees target.
+		nav.NavigateLocation("/items/1/#sec")
+		tt.Frame()
+		if len(blockerSeen) != 1 || blockerSeen[0] != "/items/1" {
+			t.Fatalf("expected normalized blocker target /items/1, got %v", blockerSeen)
+		}
+
+		// Exceed 100 entries and verify history matches ui.Router's 100-entry window on Back.
+		for i := int64(2); i <= 105; i++ {
+			nav.Push(item.To(noteParams{NoteID: i}))
+		}
+		tt.Frame()
+		for range 99 {
+			nav.Back()
+		}
+		tt.Frame()
+		uiLoc := ui.Untrack(nav.UIRouter().Location)
+		if uiLoc != "/items/6" {
+			t.Fatalf("expected earliest retained history entry /items/6 after 99 backs on 105 pushes (cap 100), got %q", uiLoc)
+		}
+	})
+
+	t.Run("BackTriggeringRedirectCommitsTarget", func(t *testing.T) {
+		allowA := false
+		pageC := router.Route("c", router.Path[router.NoParams]().Lit("c"))
+		pageB := router.Route("b", router.Path[router.NoParams]().Lit("b"))
+		pageA := router.Route("a", router.Path[router.NoParams]().Lit("a")).
+			WithGuard(func(_ context.Context, _ *router.GuardContext) router.GuardResult {
+				if !allowA {
+					return router.Redirect(pageC.To(router.NoParams{}))
+				}
+				return router.Allow()
+			})
+
+		tree, err := router.NewTree(
+			router.Node(pageA, func(_ *router.Context[router.NoParams, router.NoSearch]) { ui.Text("A") }),
+			router.Node(pageB, func(_ *router.Context[router.NoParams, router.NoSearch]) { ui.Text("B") }),
+			router.Node(pageC, func(_ *router.Context[router.NoParams, router.NoSearch]) { ui.Text("C") }),
+		)
+		if err != nil {
+			t.Fatalf("NewTree failed: %v", err)
+		}
+		allowA = true
+		nav := router.NewNavigator(tree, router.WithInitialLocation("/a"))
+		tt := ui.NewTester(func() { nav.View() }, 400, 300)
+		defer assertTesterClean(t, tt)
+
+		nav.Push(pageB.To(router.NoParams{}))
+		tt.Frame()
+		allowA = false
+		nav.Back()
+		tt.Frame()
+		if loc := ui.Untrack(nav.UIRouter().Location); loc != "/c" {
+			t.Fatalf("expected Back redirect to commit /c, got %q", loc)
+		}
+		if nav.Phase() != router.NavIdle {
+			t.Fatalf("expected NavIdle after Back redirect, got %v", nav.Phase())
+		}
+
+		// Guard redirecting back to the current location must also settle back to NavIdle.
+		selfRedirect := router.Route("self-red", router.Path[router.NoParams]().Lit("self")).
+			WithGuard(func(_ context.Context, _ *router.GuardContext) router.GuardResult {
+				return router.Redirect(pageC.To(router.NoParams{}))
+			})
+		tree2, err := router.NewTree(
+			router.Node(pageC, func(_ *router.Context[router.NoParams, router.NoSearch]) { ui.Text("C") }),
+			router.Node(selfRedirect, func(_ *router.Context[router.NoParams, router.NoSearch]) { ui.Text("Self") }),
+		)
+		if err != nil {
+			t.Fatalf("NewTree2 failed: %v", err)
+		}
+		nav2 := router.NewNavigator(tree2, router.WithInitialLocation("/c"))
+		tt2 := ui.NewTester(func() { nav2.View() }, 400, 300)
+		defer assertTesterClean(t, tt2)
+		nav2.Push(selfRedirect.To(router.NoParams{}))
+		if nav2.Phase() != router.NavIdle || ui.Untrack(nav2.UIRouter().Location) != "/c" {
+			t.Fatalf("expected redirect back to /c to stay NavIdle, got phase=%v loc=%q", nav2.Phase(), ui.Untrack(nav2.UIRouter().Location))
+		}
+	})
+
+	t.Run("OrderedParentAsyncBeforeChildSyncAndFullChainPreload", func(t *testing.T) {
+		var mu sync.Mutex
+		var order []string
+		var preloaded []string
+		record := func(s string) {
+			mu.Lock()
+			order = append(order, s)
+			mu.Unlock()
+		}
+
+		parent := router.Layout("parent", router.Path[router.NoParams]().Lit("p")).
+			WithGuard(func(_ context.Context, _ *router.GuardContext) router.GuardResult {
+				record("parent-sync")
+				return router.Allow()
+			}).
+			WithAsyncGuard(func(_ context.Context, _ *router.GuardContext) router.GuardResult {
+				record("parent-async")
+				return router.Allow()
+			}).
+			WithPreload(func(_ context.Context, _ router.NoParams, _ router.NoSearch) {
+				preloaded = append(preloaded, "parent-preload")
+			})
+
+		child := parent.Child("child", router.Path[router.NoParams]().Lit("c")).
+			WithGuard(func(_ context.Context, _ *router.GuardContext) router.GuardResult {
+				record("child-sync")
+				return router.Allow()
+			}).
+			WithAsyncGuard(func(_ context.Context, _ *router.GuardContext) router.GuardResult {
+				record("child-async")
+				return router.Allow()
+			}).
+			WithPreload(func(_ context.Context, _ router.NoParams, _ router.NoSearch) {
+				preloaded = append(preloaded, "child-preload")
+			})
+
+		home := router.Route("home", router.Path[router.NoParams]())
+		tree, err := router.NewTree(
+			router.Node(home, func(_ *router.Context[router.NoParams, router.NoSearch]) { ui.Text("Home") }),
+			router.LayoutNode(parent, func(_ *router.Context[router.NoParams, router.NoSearch], o func() ui.Element) { o() },
+				router.Node(child, func(_ *router.Context[router.NoParams, router.NoSearch]) { ui.Text("Child") }),
+			),
+		)
+		if err != nil {
+			t.Fatalf("NewTree failed: %v", err)
+		}
+
+		nav := router.NewNavigator(tree)
+		tt := ui.NewTester(func() { nav.View() }, 400, 300)
+		defer assertTesterClean(t, tt)
+
+		nav.Push(child.To(router.NoParams{}))
+		deadline := time.Now().Add(2 * time.Second)
+		for nav.Phase() != router.NavIdle && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+			tt.Frame()
+		}
+
+		mu.Lock()
+		gotOrder := slices.Clone(order)
+		mu.Unlock()
+		wantOrder := []string{"parent-sync", "parent-async", "child-sync", "child-async"}
+		if !slices.Equal(gotOrder, wantOrder) {
+			t.Fatalf("expected strict parent->child sync+async guard order %v, got %v", wantOrder, gotOrder)
+		}
+		wantPreload := []string{"parent-preload", "child-preload"}
+		if !slices.Equal(preloaded, wantPreload) {
+			t.Fatalf("expected full-chain preload %v, got %v", wantPreload, preloaded)
+		}
+
+		preloaded = nil
+		nav.Preload(child.To(router.NoParams{}))
+		if !slices.Equal(preloaded, wantPreload) {
+			t.Fatalf("expected Navigator.Preload full-chain preload %v, got %v", wantPreload, preloaded)
+		}
+	})
+
+	t.Run("HiddenPageSearchIsolationAndImmutableUpdateSearch", func(t *testing.T) {
+		page1 := router.RouteWithSearch("p1", router.Path[router.NoParams]().Lit("p1"), noteSearchCodec).
+			WithGuard(func(_ context.Context, gc *router.GuardContext) router.GuardResult {
+				if gc.FromPath == "/p1" {
+					return router.Deny(errors.New("reject search update"))
+				}
+				return router.Allow()
+			})
+		page2 := router.RouteWithSearch("p2", router.Path[router.NoParams]().Lit("p2"), noteSearchCodec)
+
+		var p1RC, p2RC *router.Context[router.NoParams, noteSearch]
+		tree, err := router.NewTree(
+			router.Node(page1, func(rc *router.Context[router.NoParams, noteSearch]) {
+				p1RC = rc
+				ui.Text("P1")
+			}),
+			router.Node(page2, func(rc *router.Context[router.NoParams, noteSearch]) {
+				p2RC = rc
+				_ = rc.Search()
+				ui.Text("P2")
+			}),
+		)
+		if err != nil {
+			t.Fatalf("NewTree failed: %v", err)
+		}
+
+		nav := router.NewNavigator(tree, router.WithInitialLocation(
+			page1.To(router.NoParams{}, router.WithSearchVal(noteSearch{Tab: "comments", Tags: []string{"keep"}})).Location(),
+		))
+		tt := ui.NewTester(func() { nav.View() }, 400, 300)
+		defer assertTesterClean(t, tt)
+
+		// Force initial Memo read of p1, then navigate to p2 with different tags.
+		_ = p1RC.Search().Peek()
+		nav.Push(page2.To(router.NoParams{}, router.WithSearchVal(noteSearch{Tab: "history", Tags: []string{"other"}})))
+		tt.Frame()
+
+		// Even lazily reading p1RC.Search() while p1 is hidden in Keep-Alive must see p1's own snapshot, not p2's!
+		if got := p1RC.Search().Peek(); !slices.Equal(got.Tags, []string{"keep"}) || got.Tab != "comments" {
+			t.Fatalf("hidden page read leaked p2 search: got %+v", got)
+		}
+
+		// Navigate back to p1 via fresh page or use p2 with rejected UpdateSearch mutating slice in place.
+		_ = p2RC.Search().Peek()
+		nav.Back()
+		tt.Frame()
+
+		p1RC.UpdateSearch(func(s *noteSearch) {
+			s.Tags[0] = "MUTATED"
+		})
+		if got := p1RC.Search().Peek(); !slices.Equal(got.Tags, []string{"keep"}) {
+			t.Fatalf("rejected UpdateSearch mutated cached Search slice: got %v", got.Tags)
+		}
+	})
+
+	t.Run("PathBranchIsolationAndEscapedStaticLayoutAncestors", func(t *testing.T) {
+		base := router.Path[router.NoParams]().Lit("base")
+		branchA := router.Route("ba", base.Lit("a"))
+		branchB := router.Route("bb", base.Lit("b"))
+		if branchA.To(router.NoParams{}).Path() != "/base/a" || branchB.To(router.NoParams{}).Path() != "/base/b" {
+			t.Fatalf("shared PathBuilder aliased branches: a=%q b=%q", branchA.To(router.NoParams{}).Path(), branchB.To(router.NoParams{}).Path())
+		}
+
+		weirdLayout := router.Layout("weird", router.Path[router.NoParams]().Lit("a?b#c"))
+		weirdChild := weirdLayout.Child("weird-child", router.Path[router.NoParams]().Lit("leaf"))
+		target := weirdChild.To(router.NoParams{})
+		if target.Path() != "/a%3Fb%23c/leaf" {
+			t.Fatalf("expected escaped static layout ancestor path /a%%3Fb%%23c/leaf, got %q", target.Path())
+		}
+
+		tree, err := router.NewTree(
+			router.LayoutNode(weirdLayout, func(_ *router.Context[router.NoParams, router.NoSearch], o func() ui.Element) { o() },
+				router.Node(weirdChild, func(_ *router.Context[router.NoParams, router.NoSearch]) { ui.Text("Weird") }),
+			),
+		)
+		if err != nil {
+			t.Fatalf("NewTree failed: %v", err)
+		}
+		if id, ok := tree.Match(target.Location()); !ok || id != "weird-child" {
+			t.Fatalf("expected tree.Match to match weird-child for %q, got id=%q ok=%v", target.Location(), id, ok)
+		}
+	})
 }
 
 func BenchmarkTrieMatch(b *testing.B) {

@@ -12,7 +12,10 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-const maxRedirects = 8
+const (
+	maxRedirects = 8
+	maxHistory   = 100
+)
 
 // ErrTooManyRedirects is returned when route guards redirect more than maxRedirects times.
 var ErrTooManyRedirects = errors.New("router: exceeded maximum redirect limit")
@@ -92,16 +95,16 @@ const (
 
 // GuardResult is the explicit value returned by GuardFunc (never panic for control flow).
 type GuardResult struct {
-	Action   GuardAction
-	Target   Target
-	NavOpts  []NavOption
-	Err      error
+	Action  GuardAction
+	Target  Target
+	NavOpts []NavOption
+	Err     error
 }
 
 // Allow permits navigation to proceed.
 func Allow() GuardResult { return GuardResult{Action: GuardAllow} }
 
-// Redirect redirects navigation to target (defaults to Replace unless opts specify otherwise).
+// Redirect redirects navigation to target (pushing onto history unless Replace() is given).
 func Redirect(target Target, opts ...NavOption) GuardResult {
 	return GuardResult{
 		Action:  GuardRedirect,
@@ -145,15 +148,16 @@ type PageContext interface {
 // Context provides typed parameters, memoized search params, fine-grained Select,
 // and page-scoped active state to a route or layout component.
 type Context[P, S any] struct {
-	Params    P
-	Nav       *Navigator
-	UIRoute   *ui.Route
-	routeID   string
-	instID    uint64
-	active    ui.Reader[bool]
-	search    *ui.Memo[S]
-	codec     SearchCodec[S]
-	hasSearch bool
+	Params     P
+	Nav        *Navigator
+	UIRoute    *ui.Route
+	routeID    string
+	instID     uint64
+	active     ui.Reader[bool]
+	pageLocSig *ui.Signal[string]
+	search     *ui.Memo[S]
+	codec      SearchCodec[S]
+	hasSearch  bool
 }
 
 func newPageContext[P, S any](
@@ -164,6 +168,7 @@ func newPageContext[P, S any](
 	hasSearch bool,
 	codec SearchCodec[S],
 	instID uint64,
+	pageLocSig *ui.Signal[string],
 	active ui.Reader[bool],
 ) *Context[P, S] {
 	equal := codec.Equal
@@ -171,28 +176,26 @@ func newPageContext[P, S any](
 		equal = func(_, _ S) bool { return false }
 	}
 	parsed := ui.NewMemoFunc(func() S {
-		// Subscribe ONLY to this page's r.page.loc signal, then read full URL untracked
-		// so multi-value queries (?tag=a&tag=b) are preserved without subscribing to global Router.Location.
-		_ = r.Query("")
-		rawLoc := ui.Untrack(nav.uiRouter.Location)
-		return decodeSearchFromLocation(rawLoc, hasSearch, codec)
+		loc := pageLocSig.Get()
+		return decodeSearchFromLocation(loc, hasSearch, codec)
 	}, equal)
 
 	return &Context[P, S]{
-		Params:    params,
-		Nav:       nav,
-		UIRoute:   r,
-		routeID:   routeID,
-		instID:    instID,
-		active:    active,
-		search:    parsed,
-		codec:     codec,
-		hasSearch: hasSearch,
+		Params:     params,
+		Nav:        nav,
+		UIRoute:    r,
+		routeID:    routeID,
+		instID:     instID,
+		active:     active,
+		pageLocSig: pageLocSig,
+		search:     parsed,
+		codec:      codec,
+		hasSearch:  hasSearch,
 	}
 }
 
-func (c *Context[P, S]) navigator() *Navigator  { return c.Nav }
-func (c *Context[P, S]) pageID() uint64         { return c.instID }
+func (c *Context[P, S]) navigator() *Navigator   { return c.Nav }
+func (c *Context[P, S]) pageID() uint64          { return c.instID }
 func (c *Context[P, S]) Active() ui.Reader[bool] { return c.active }
 
 // Search returns the per-page single-parse memo for typed search parameters.
@@ -215,18 +218,17 @@ func (c *Context[P, S]) SelectFunc[V any](fn func(S) V, equal func(a, b V) bool)
 	}, equal)
 }
 
-// UpdateSearch functionally updates search params on the current path.
-// By default it pushes a new history entry (allowing Back to restore filters);
-// pass router.Replace() for live search-as-you-type updates.
+// UpdateSearch functionally updates search params on the current path using an
+// independent decoded copy so rejected navigations never mutate cached Search slices.
 func (c *Context[P, S]) UpdateSearch(fn func(*S), opts ...NavOption) {
 	if fn == nil || !c.hasSearch || c.codec.Encode == nil {
 		return
 	}
-	cur := c.search.Peek()
+	cur := decodeSearchFromLocation(c.pageLocSig.Peek(), c.hasSearch, c.codec)
 	fn(&cur)
 	w := NewQueryWriter()
 	c.codec.Encode(cur, w)
-	curPath := pathOfLocation(ui.Untrack(c.Nav.uiRouter.Location))
+	curPath := pathOfLocation(c.pageLocSig.Peek())
 	loc := curPath
 	if enc := w.Encode(); enc != "" {
 		loc += "?" + enc
@@ -235,10 +237,11 @@ func (c *Context[P, S]) UpdateSearch(fn func(*S), opts ...NavOption) {
 }
 
 type mountedPage struct {
-	instID    uint64
-	routeID   string
-	matchPath string
-	activeSig *ui.Signal[bool]
+	instID     uint64
+	routeID    string
+	matchPath  string
+	activeSig  *ui.Signal[bool]
+	pageLocSig *ui.Signal[string]
 }
 
 type blockerEntry struct {
@@ -367,7 +370,7 @@ func NewNavigator(tree *Tree, opts ...NavigatorOption) *Navigator {
 		initialLoc:   "/",
 		phaseSig:     ui.NewSignal(NavIdle),
 		activeIDs:    ui.NewSignalFunc([]string(nil), slices.Equal),
-		lastErrSig:   ui.NewSignalFunc[error](nil, func(a, b error) bool { return a == b }),
+		lastErrSig:   ui.NewSignalFunc[error](nil, func(a, b error) bool { return a == nil && b == nil }),
 		mountedPages: make(map[uint64]*mountedPage),
 	}
 	for _, opt := range opts {
@@ -458,9 +461,27 @@ func (n *Navigator) Go(delta int) {
 	}, false)
 }
 
-// Preload cancels any prior preload context and invokes target's preload hook if defined.
-// Safe to call from hover/focus/press handlers (never calls ui.NewAsync).
+// Preload cancels any prior preload context and invokes preload hooks across the full
+// matched chain (ancestor layouts + leaf) for target, falling back to target.preload.
 func (n *Navigator) Preload(target Target) {
+	normLoc, ok := resolveLocation(ui.Untrack(n.uiRouter.Location), target.Location())
+	if !ok {
+		return
+	}
+	m, err := n.tree.matchSegments(segmentsOfLocation(normLoc))
+	if err == nil && m != nil {
+		hasChainPreload := false
+		for _, s := range m.route.steps {
+			if s.preload != nil {
+				hasChainPreload = true
+				break
+			}
+		}
+		if hasChainPreload {
+			n.preloadMatched(m, normLoc)
+			return
+		}
+	}
 	if target.preload == nil {
 		return
 	}
@@ -475,12 +496,17 @@ func (n *Navigator) Preload(target Target) {
 	target.preload(ctx)
 }
 
-// Close cancels any in-flight preload/guard context and browser unload listeners.
+// Close cancels any in-flight preload/guard context, pending blocker state, and unload listeners.
 func (n *Navigator) Close() {
+	n.navGen++
 	if n.guardCan != nil {
 		n.guardCan()
 		n.guardCan = nil
 	}
+	n.pending = nil
+	n.clearBlockedSignals()
+	n.phaseSig.Set(NavIdle)
+
 	n.preloadMu.Lock()
 	if n.preloadCan != nil {
 		n.preloadCan()
@@ -516,14 +542,27 @@ func (n *Navigator) dispatchWithRedirects(p pendingNav, skipBlockers bool, initi
 	if fromLoc == "" {
 		fromLoc = "/"
 	}
-	if p.loc == "" {
-		p.loc = "/"
-	}
-	if p.kind != navGo && p.loc == fromLoc {
+	normLoc, ok := resolveLocation(fromLoc, p.loc)
+	if !ok {
 		return
 	}
+	if p.kind != navGo && normLoc == fromLoc {
+		if initialRedirects > 0 {
+			n.phaseSig.Set(NavIdle)
+		}
+		return
+	}
+	p.loc = normLoc
 
-	// Clear any previous pending blocker state when a fresh navigation supersedes it.
+	// Any new navigation invalidates prior async/sync guard evaluations immediately,
+	// even if this navigation ends up paused at NavBlocking.
+	if n.guardCan != nil {
+		n.guardCan()
+		n.guardCan = nil
+	}
+	n.navGen++
+	myGen := n.navGen
+
 	if !skipBlockers && n.pending != nil {
 		n.clearBlockedSignals()
 		n.pending = nil
@@ -546,196 +585,177 @@ func (n *Navigator) dispatchWithRedirects(p pendingNav, skipBlockers bool, initi
 				continue
 			}
 			if entry.shouldBlock != nil && entry.shouldBlock(tx) {
+				if n.navGen != myGen {
+					return
+				}
 				p.blockerID = entry.id
 				n.pending = &p
 				entry.blocker.blocked.Set(true)
 				n.phaseSig.Set(NavBlocking)
 				return
 			}
+			if n.navGen != myGen {
+				return
+			}
 		}
 	}
 
-	// Run route guards with redirect cap.
-	if n.guardCan != nil {
-		n.guardCan()
-		n.guardCan = nil
+	if initialRedirects > maxRedirects {
+		n.lastErrSig.Set(ErrTooManyRedirects)
+		n.phaseSig.Set(NavIdle)
+		return
 	}
-	n.navGen++
-	myGen := n.navGen
+
 	n.phaseSig.Set(NavCheckingGuards)
 	n.lastErrSig.Set(nil)
 
-	curLoc := p.loc
-	curKind := p.kind
-	curDelta := p.delta
-	curPreload := p.preloadFn
+	m, err := n.tree.matchSegments(segmentsOfLocation(p.loc))
+	if err != nil {
+		// Invalid param: allow committing to render ParamError/NotFound.
+		m = nil
+	}
+	if m == nil {
+		n.commitNavigation(myGen, p.loc, p.kind, p.delta, p.preloadFn, nil)
+		return
+	}
 
-	var matched *routeMatch
-	var lastGC *GuardContext
-	redirects := initialRedirects
-	for ; ; redirects++ {
-		if redirects > maxRedirects {
-			n.lastErrSig.Set(ErrTooManyRedirects)
-			n.phaseSig.Set(NavIdle)
+	gc := &GuardContext{
+		FromLocation: fromLoc,
+		FromPath:     fromPath,
+		ToLocation:   p.loc,
+		ToPath:       toPath,
+		RouteID:      m.route.id,
+		Values:       make(map[any]any),
+	}
+	n.evalStepsFrom(myGen, 0, p, m, gc, initialRedirects)
+}
+
+func (n *Navigator) evalStepsFrom(
+	myGen uint64,
+	stepIdx int,
+	p pendingNav,
+	m *routeMatch,
+	gc *GuardContext,
+	redirects int,
+) {
+	for ; stepIdx < len(m.route.steps); stepIdx++ {
+		if n.navGen != myGen {
 			return
 		}
-		curPath := pathOfLocation(curLoc)
-		segs := segmentsOfLocation(curLoc)
-		m, err := n.tree.matchSegments(segs)
-		if err != nil {
-			// Invalid param: allow committing to render ParamError/NotFound.
-			matched = nil
-			break
-		}
-		matched = m
-		if m == nil {
-			break
+		step := m.route.steps[stepIdx]
+
+		// 1. Run synchronous guards of this step in order.
+		for _, g := range step.guards {
+			res := g(context.Background(), gc)
+			if n.navGen != myGen {
+				return
+			}
+			if res.Action != GuardAllow {
+				n.handleGuardOutcome(myGen, res, p, redirects)
+				return
+			}
 		}
 
-		gc := &GuardContext{
-			FromLocation: fromLoc,
-			FromPath:     fromPath,
-			ToLocation:   curLoc,
-			ToPath:       curPath,
-			RouteID:      m.route.id,
-			Values:       make(map[any]any),
-		}
-		lastGC = gc
-
-		redirected := false
-		for _, step := range m.route.steps {
-			for _, g := range step.guards {
-				res := g(context.Background(), gc)
-				switch res.Action {
-				case GuardAllow:
-				case GuardDeny:
-					n.lastErrSig.Set(res.Err)
-					n.phaseSig.Set(NavIdle)
-					return
-				case GuardRedirect:
-					curLoc = res.Target.Location()
-					curPreload = res.Target.preload
-					for _, opt := range res.NavOpts {
-						if opt != nil {
-							var c navCallConfig
-							c.kind = curKind
-							opt(&c)
-							curKind = c.kind
+		// 2. Run this step's asynchronous guard BEFORE proceeding to child step guards.
+		if len(step.asyncGuards) > 0 {
+			if n.uiCtx != nil {
+				ctx, cancel := context.WithCancel(context.Background())
+				n.guardCan = cancel
+				uiCtx := n.uiCtx
+				asyncList := step.asyncGuards
+				nextStep := stepIdx + 1
+				go func() {
+					finalRes := Allow()
+					for _, ag := range asyncList {
+						if ctx.Err() != nil {
+							return
+						}
+						res := ag(ctx, gc)
+						if res.Action != GuardAllow {
+							finalRes = res
+							break
 						}
 					}
-					curDelta = 0
-					redirected = true
-				}
-				if redirected {
-					break
-				}
+					uiCtx.Post(func() {
+						cancel()
+						if n.navGen != myGen {
+							return
+						}
+						n.guardCan = nil
+						if finalRes.Action != GuardAllow {
+							n.handleGuardOutcome(myGen, finalRes, p, redirects)
+							return
+						}
+						n.evalStepsFrom(myGen, nextStep, p, m, gc, redirects)
+					})
+				}()
+				return
 			}
-			if redirected {
-				break
-			}
-		}
-		if !redirected {
-			break
-		}
-	}
 
-	// Collect any asynchronous guards on the matched chain.
-	var asyncList []AsyncGuardFunc
-	if matched != nil {
-		for _, step := range matched.route.steps {
-			asyncList = append(asyncList, step.asyncGuards...)
-		}
-	}
-	if len(asyncList) > 0 && n.uiCtx != nil {
-		ctx, cancel := context.WithCancel(context.Background())
-		n.guardCan = cancel
-		uiCtx := n.uiCtx
-		gc := lastGC
-		go func() {
-			var finalRes = Allow()
-			for _, ag := range asyncList {
-				if ctx.Err() != nil {
-					return
-				}
-				res := ag(ctx, gc)
-				if res.Action != GuardAllow {
-					finalRes = res
-					break
-				}
-			}
-			uiCtx.Post(func() {
+			for _, ag := range step.asyncGuards {
+				res := ag(context.Background(), gc)
 				if n.navGen != myGen {
 					return
 				}
-				cancel()
-				n.guardCan = nil
-				switch finalRes.Action {
-				case GuardAllow:
-					n.commitNavigation(curLoc, curKind, curDelta, curPreload, matched)
-				case GuardDeny:
-					n.lastErrSig.Set(finalRes.Err)
-					n.phaseSig.Set(NavIdle)
-				case GuardRedirect:
-					nextKind := curKind
-					for _, opt := range finalRes.NavOpts {
-						if opt != nil {
-							var c navCallConfig
-							c.kind = nextKind
-							opt(&c)
-							nextKind = c.kind
-						}
-					}
-					n.dispatchWithRedirects(pendingNav{
-						loc:       finalRes.Target.Location(),
-						kind:      nextKind,
-						preloadFn: finalRes.Target.preload,
-					}, true, redirects+1)
-				}
-			})
-		}()
-		return
-	}
-	for _, ag := range asyncList {
-		res := ag(context.Background(), lastGC)
-		if res.Action == GuardDeny {
-			n.lastErrSig.Set(res.Err)
-			n.phaseSig.Set(NavIdle)
-			return
-		}
-		if res.Action == GuardRedirect {
-			nextKind := curKind
-			for _, opt := range res.NavOpts {
-				if opt != nil {
-					var c navCallConfig
-					c.kind = nextKind
-					opt(&c)
-					nextKind = c.kind
+				if res.Action != GuardAllow {
+					n.handleGuardOutcome(myGen, res, p, redirects)
+					return
 				}
 			}
-			n.dispatchWithRedirects(pendingNav{
-				loc:       res.Target.Location(),
-				kind:      nextKind,
-				preloadFn: res.Target.preload,
-			}, true, redirects+1)
-			return
 		}
 	}
 
-	n.commitNavigation(curLoc, curKind, curDelta, curPreload, matched)
+	if n.navGen != myGen {
+		return
+	}
+	n.commitNavigation(myGen, p.loc, p.kind, p.delta, p.preloadFn, m)
+}
+
+func (n *Navigator) handleGuardOutcome(myGen uint64, res GuardResult, p pendingNav, redirects int) {
+	if n.navGen != myGen {
+		return
+	}
+	switch res.Action {
+	case GuardDeny:
+		n.lastErrSig.Set(res.Err)
+		n.phaseSig.Set(NavIdle)
+	case GuardRedirect:
+		nextKind := p.kind
+		if nextKind == navGo {
+			nextKind = navPush
+		}
+		for _, opt := range res.NavOpts {
+			if opt != nil {
+				var c navCallConfig
+				c.kind = nextKind
+				opt(&c)
+				nextKind = c.kind
+			}
+		}
+		n.dispatchWithRedirects(pendingNav{
+			loc:       res.Target.Location(),
+			kind:      nextKind,
+			preloadFn: res.Target.preload,
+		}, true, redirects+1)
+	}
 }
 
 func (n *Navigator) commitNavigation(
+	myGen uint64,
 	curLoc string,
 	curKind navKind,
 	curDelta int,
 	curPreload func(context.Context),
 	matched *routeMatch,
 ) {
+	if n.navGen != myGen {
+		return
+	}
 	n.phaseSig.Set(NavCommitting)
-	if curPreload != nil {
-		n.Preload(Target{preload: curPreload})
-	} else if matched != nil {
+	if matched != nil {
 		n.preloadMatched(matched, curLoc)
+	} else if curPreload != nil {
+		n.Preload(Target{preload: curPreload})
 	}
 
 	n.committing = true
@@ -755,10 +775,11 @@ func (n *Navigator) commitNavigation(
 	}
 	n.committing = false
 
-	finalPath := pathOfLocation(ui.Untrack(n.uiRouter.Location))
+	finalLoc := ui.Untrack(n.uiRouter.Location)
+	finalPath := pathOfLocation(finalLoc)
 	n.pathSig.Set(finalPath)
 	n.syncActiveIDs(finalPath)
-	n.updateMountedActive(finalPath)
+	n.updateMountedActive(finalLoc, finalPath)
 	n.phaseSig.Set(NavIdle)
 }
 
@@ -831,6 +852,24 @@ func (n *Navigator) removeBlocker(id uint64) {
 	n.refreshUnloadHook()
 }
 
+func (n *Navigator) shouldPreventUnload() bool {
+	curLoc := ui.Untrack(n.uiRouter.Location)
+	curPath := pathOfLocation(curLoc)
+	tx := Transition{
+		FromLocation: curLoc,
+		FromPath:     curPath,
+	}
+	for _, b := range n.blockers {
+		if b.active != nil && !b.active.Peek() {
+			continue
+		}
+		if b.shouldBlock != nil && b.shouldBlock(tx) {
+			return true
+		}
+	}
+	return false
+}
+
 func (n *Navigator) refreshUnloadHook() {
 	hasActive := false
 	for _, b := range n.blockers {
@@ -840,7 +879,7 @@ func (n *Navigator) refreshUnloadHook() {
 		}
 	}
 	if hasActive && n.unloadStop == nil {
-		n.unloadStop = syncBeforeUnload(true)
+		n.unloadStop = syncBeforeUnload(true, n.shouldPreventUnload)
 	} else if !hasActive && n.unloadStop != nil {
 		n.unloadStop()
 		n.unloadStop = nil
@@ -854,6 +893,9 @@ func (n *Navigator) recordHistoryPush(loc string) {
 		return
 	}
 	n.history = append(n.history[:n.historyAt+1], loc)
+	if extra := len(n.history) - maxHistory; extra > 0 {
+		n.history = append([]string(nil), n.history[extra:]...)
+	}
 	n.historyAt = len(n.history) - 1
 }
 
@@ -891,7 +933,7 @@ func (n *Navigator) syncExternalLocation(loc string) {
 	p := pathOfLocation(loc)
 	n.pathSig.Set(p)
 	n.syncActiveIDs(p)
-	n.updateMountedActive(p)
+	n.updateMountedActive(loc, p)
 }
 
 func (n *Navigator) syncActiveIDs(curPath string) {
@@ -908,7 +950,7 @@ func (n *Navigator) syncActiveIDs(curPath string) {
 	n.activeIDs.Set(ids)
 }
 
-func (n *Navigator) updateMountedActive(curPath string) {
+func (n *Navigator) updateMountedActive(curLoc, curPath string) {
 	segs := segmentsOfLocation(curPath)
 	m, err := n.tree.matchSegments(segs)
 	activeKeys := make(map[string]bool)
@@ -926,6 +968,9 @@ func (n *Navigator) updateMountedActive(curPath string) {
 	}
 	for _, mp := range n.mountedPages {
 		want := activeKeys[mp.routeID+"|"+mp.matchPath]
+		if want {
+			mp.pageLocSig.Set(curLoc)
+		}
 		if mp.activeSig.Peek() != want {
 			mp.activeSig.Set(want)
 		}
@@ -933,21 +978,23 @@ func (n *Navigator) updateMountedActive(curPath string) {
 	n.refreshUnloadHook()
 }
 
-func (n *Navigator) registerMountedPage(routeID, matchPath string) (uint64, *ui.Signal[bool]) {
+func (n *Navigator) registerMountedPage(routeID, matchPath, rawLoc string) (uint64, *ui.Signal[string], *ui.Signal[bool]) {
 	id := n.nextSeq.Add(1)
-	sig := ui.NewSignal(true)
+	activeSig := ui.NewSignal(true)
+	pageLocSig := ui.NewSignal(rawLoc)
 	mp := &mountedPage{
-		instID:    id,
-		routeID:   routeID,
-		matchPath: matchPath,
-		activeSig: sig,
+		instID:     id,
+		routeID:    routeID,
+		matchPath:  matchPath,
+		activeSig:  activeSig,
+		pageLocSig: pageLocSig,
 	}
 	n.mountedPages[id] = mp
 	ui.OnCleanup(func() {
 		delete(n.mountedPages, id)
 		n.refreshUnloadHook()
 	})
-	return id, sig
+	return id, pageLocSig, activeSig
 }
 
 // View mounts the router into the current MyGo view tree, preserving ui.Router's
@@ -1016,7 +1063,7 @@ func (n *Navigator) renderLevel(r *ui.Route, stepIdx int, preMatched *routeMatch
 		}
 	}
 	matchPath := "/" + strings.Join(allSegs[:consumed], "/")
-	instID, activeSig := n.registerMountedPage(step.routeID, matchPath)
+	instID, pageLocSig, activeSig := n.registerMountedPage(step.routeID, matchPath, rawLoc)
 
 	if step.isLayout {
 		outlet := func() ui.Element {
@@ -1024,11 +1071,11 @@ func (n *Navigator) renderLevel(r *ui.Route, stepIdx int, preMatched *routeMatch
 				n.renderLevel(childR, stepIdx+1, nil)
 			})
 		}
-		step.renderShell(n, r, m.stepParams[stepIdx], instID, rawLoc, activeSig, outlet)
+		step.renderShell(n, r, m.stepParams[stepIdx], instID, pageLocSig, activeSig, outlet)
 		return
 	}
 
-	step.renderLeaf(n, r, m.stepParams[stepIdx], instID, rawLoc, activeSig)
+	step.renderLeaf(n, r, m.stepParams[stepIdx], instID, pageLocSig, activeSig)
 }
 
 // IsActivePrefix reports whether routeID or targetPath prefix is currently active.

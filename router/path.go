@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"path"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -52,7 +54,7 @@ func (b PathBuilder[P]) appendSeg(seg segmentSpec[P]) PathBuilder[P] {
 		b.err = fmt.Errorf("router: rest segment %q must be the final segment", b.segments[len(b.segments)-1].name)
 		return b
 	}
-	b.segments = append(b.segments, seg)
+	b.segments = append(slices.Clip(b.segments), seg)
 	return b
 }
 
@@ -186,6 +188,39 @@ func (b PathBuilder[P]) Rest(name string, get func(P) string, set func(*P, strin
 func escapeSegment(s string) string {
 	u := url.URL{Path: "/" + s}
 	return strings.ReplaceAll(u.EscapedPath()[1:], "/", "%2F")
+}
+
+// escapeParts mirrors ui.Router.escapeParts so multi-segment targets normalize identically.
+func escapeParts(escaped string) string {
+	parts := strings.Split(escaped, "/")
+	for i, s := range parts {
+		if unescaped, err := url.PathUnescape(s); err == nil {
+			parts[i] = escapeSegment(unescaped)
+		}
+	}
+	return strings.Join(parts, "/")
+}
+
+// resolveLocation normalizes target relative to baseLoc identically to ui.Router.resolve:
+// resolves references, cleans path, normalizes segment escaping, strips #fragment, and keeps ?query.
+func resolveLocation(baseLoc, target string) (loc string, ok bool) {
+	ref, err := url.Parse(target)
+	if err != nil {
+		return "", false
+	}
+	base := &url.URL{Path: "/"}
+	if baseLoc != "" {
+		if b, err := url.Parse(baseLoc); err == nil {
+			base = b
+		}
+	}
+	u := base.ResolveReference(ref)
+	p := path.Clean("/" + escapeParts(u.EscapedPath()))
+	loc = p
+	if u.RawQuery != "" {
+		loc += "?" + u.RawQuery
+	}
+	return loc, true
 }
 
 // segmentsOfLocation extracts unescaped path segments from a URL location,

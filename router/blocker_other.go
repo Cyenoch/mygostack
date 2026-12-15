@@ -2,6 +2,6 @@
 
 package router
 
-func syncBeforeUnload(_ bool) func() {
+func syncBeforeUnload(_ bool, _ func() bool) func() {
 	return nil
 }

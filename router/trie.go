@@ -37,12 +37,12 @@ type leafTreeNode struct {
 	guards     []GuardFunc
 	asyncGuard AsyncGuardFunc
 	decode     func(segs []string, parentVal any) (any, error)
-	preload  func(ctx context.Context, p any, loc string)
-	render   func(nav *Navigator, r *ui.Route, p any, pageID uint64, loc string, active ui.Reader[bool])
-	uiPat    string
-	routeID  string
-	titleFn  func(p any, loc string) string
-	hideTabs bool
+	preload    func(ctx context.Context, p any, loc string)
+	render     func(nav *Navigator, r *ui.Route, p any, pageID uint64, pageLocSig *ui.Signal[string], active ui.Reader[bool])
+	uiPat      string
+	routeID    string
+	titleFn    func(p any, loc string) string
+	hideTabs   bool
 }
 
 func (leafTreeNode) isTreeNode() {}
@@ -52,11 +52,11 @@ type layoutTreeNode struct {
 	guards     []GuardFunc
 	asyncGuard AsyncGuardFunc
 	decode     func(segs []string, parentVal any) (any, error)
-	preload  func(ctx context.Context, p any, loc string)
-	render   func(nav *Navigator, r *ui.Route, p any, pageID uint64, loc string, active ui.Reader[bool], outlet func() ui.Element)
-	uiPat    string
-	routeID  string
-	children []TreeNode
+	preload    func(ctx context.Context, p any, loc string)
+	render     func(nav *Navigator, r *ui.Route, p any, pageID uint64, pageLocSig *ui.Signal[string], active ui.Reader[bool], outlet func() ui.Element)
+	uiPat      string
+	routeID    string
+	children   []TreeNode
 }
 
 func (layoutTreeNode) isTreeNode() {}
@@ -94,9 +94,9 @@ func Node[P, S any](def *RouteDef[P, S], render func(*Context[P, S])) TreeNode {
 			s := decodeSearchFromLocation(loc, def.hasSearch, def.search)
 			def.preload(ctx, p, s)
 		},
-		render: func(nav *Navigator, r *ui.Route, rawP any, pageID uint64, loc string, active ui.Reader[bool]) {
+		render: func(nav *Navigator, r *ui.Route, rawP any, pageID uint64, pageLocSig *ui.Signal[string], active ui.Reader[bool]) {
 			p := rawP.(P)
-			rc := newPageContext(nav, r, def.id, p, def.hasSearch, def.search, pageID, active)
+			rc := newPageContext(nav, r, def.id, p, def.hasSearch, def.search, pageID, pageLocSig, active)
 			if def.title != nil {
 				s := rc.Search()
 				r.Title(func() string { return def.title(p, s.Get()) })
@@ -145,9 +145,9 @@ func LayoutNode[LP, LS any](
 			s := decodeSearchFromLocation(loc, def.hasSearch, def.search)
 			def.preload(ctx, p, s)
 		},
-		render: func(nav *Navigator, r *ui.Route, rawP any, pageID uint64, loc string, active ui.Reader[bool], outlet func() ui.Element) {
+		render: func(nav *Navigator, r *ui.Route, rawP any, pageID uint64, pageLocSig *ui.Signal[string], active ui.Reader[bool], outlet func() ui.Element) {
 			p := rawP.(LP)
-			rc := newPageContext(nav, r, def.id, p, def.hasSearch, def.search, pageID, active)
+			rc := newPageContext(nav, r, def.id, p, def.hasSearch, def.search, pageID, pageLocSig, active)
 			if def.title != nil {
 				s := rc.Search()
 				r.Title(func() string { return def.title(p, s.Get()) })
@@ -230,8 +230,8 @@ type compiledStep struct {
 	asyncGuards []AsyncGuardFunc
 	decode      func(segs []string, parentVal any) (any, error)
 	preload     func(ctx context.Context, p any, loc string)
-	renderLeaf  func(nav *Navigator, r *ui.Route, p any, pageID uint64, loc string, active ui.Reader[bool])
-	renderShell func(nav *Navigator, r *ui.Route, p any, pageID uint64, loc string, active ui.Reader[bool], outlet func() ui.Element)
+	renderLeaf  func(nav *Navigator, r *ui.Route, p any, pageID uint64, pageLocSig *ui.Signal[string], active ui.Reader[bool])
+	renderShell func(nav *Navigator, r *ui.Route, p any, pageID uint64, pageLocSig *ui.Signal[string], active ui.Reader[bool], outlet func() ui.Element)
 }
 
 type compiledRoute struct {

@@ -351,7 +351,7 @@ func (l *LayoutDef[LP, LS]) staticSegments() []string {
 	}
 	for _, seg := range l.path.segments {
 		if seg.kind == segLiteral {
-			parts = append(parts, seg.name)
+			parts = append(parts, escapeSegment(seg.name))
 		}
 	}
 	return parts
