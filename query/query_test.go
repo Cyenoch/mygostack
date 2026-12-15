@@ -775,7 +775,7 @@ func TestRound1QueryRegressions(t *testing.T) {
 			Retry: query.NoRetry(),
 			Fetch: func(context.Context, int) (int, error) {
 				errCalls.Add(1)
-				return 0, fmt.Errorf("wrap: %w", &nonCompErrWrapper{m: map[string]string{"k": "v"}})
+				return 0, nonCompMapErr{"k": "v"}
 			},
 		})
 		var res *query.Result[int]
@@ -897,9 +897,9 @@ func TestRound1QueryRegressions(t *testing.T) {
 	})
 }
 
-type nonCompErrWrapper struct{ m map[string]string }
+type nonCompMapErr map[string]string
 
-func (e *nonCompErrWrapper) Error() string { return "non-comp" }
+func (e nonCompMapErr) Error() string { return "non-comp" }
 
 func TestRound2QueryRegressions(t *testing.T) {
 	t.Run("PollingJoinsSlowFlight", func(t *testing.T) {
@@ -1053,6 +1053,93 @@ func TestRound2QueryRegressions(t *testing.T) {
 		if runs != before {
 			t.Fatalf("SWR start woke Data-only subscriber with nil Equal: %d -> %d", before, runs)
 		}
+	})
+}
+
+func TestRound3QueryRegressions(t *testing.T) {
+	t.Run("SetDataEqualChecksEntryIdentity", func(t *testing.T) {
+		c := query.NewClient()
+		defer c.Close()
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		started := make(chan struct{})
+		var first atomic.Bool
+		first.Store(true)
+
+		d := query.Define(query.Spec[int, int]{
+			Equal: func(a, b int) bool {
+				if first.CompareAndSwap(true, false) {
+					close(entered)
+					<-release
+				}
+				return a == b
+			},
+			Fetch: func(ctx context.Context, _ int) (int, error) {
+				close(started)
+				<-ctx.Done()
+				return 0, ctx.Err()
+			},
+		})
+
+		c.SetData(d, 1, 10)
+		done := make(chan struct{})
+		go func() {
+			c.SetData(d, 1, 10)
+			close(done)
+		}()
+		<-entered
+
+		c.EvictUnused()
+		c.SetData(d, 1, 20)
+		ensureVal := make(chan int, 1)
+		go func() {
+			v, _ := c.Ensure(t.Context(), d, 1)
+			ensureVal <- v
+		}()
+		<-started
+
+		close(release)
+		<-done
+		gotWaiter := <-ensureVal
+		gotCached, ok := c.GetData(d, 1)
+		if !ok || gotWaiter != gotCached || gotCached != 10 {
+			t.Fatalf("SetData reused stale Equal on replaced entry: waiter=%d cached=%d ok=%v", gotWaiter, gotCached, ok)
+		}
+	})
+
+	t.Run("PrefetchAbortedByOfflineDuringTagsDoesNotLeak", func(t *testing.T) {
+		clk := query.NewManualClock(time.Now())
+		c := query.NewClient(query.ClientOptions{Clock: clk})
+		defer c.Close()
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		done := make(chan struct{})
+		tag := query.NewTag[int]("row")
+
+		d := query.Define(query.Spec[int, int]{
+			GCTime: time.Second,
+			Tags: func(i int) []query.Tag {
+				close(entered)
+				<-release
+				return []query.Tag{tag.Of(i)}
+			},
+		})
+
+		go func() {
+			c.Prefetch(t.Context(), d, 1)
+			close(done)
+		}()
+		<-entered
+		c.SetOnline(false)
+		close(release)
+		<-done
+
+		clk.Advance(time.Minute)
+		c.InvalidateWhere(d, func(k int) bool {
+			t.Fatalf("aborted offline Prefetch leaked entry key=%d past GCTime", k)
+			return false
+		})
 	})
 }
 

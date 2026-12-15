@@ -842,6 +842,7 @@ func (c *Client) SetData[K comparable, V any](def *QueryDef[K, V], key K, val V)
 	}
 	same := false
 	for e.hasData && def.equal != nil {
+		origEntry := e
 		snapVer := e.dataVer
 		snapData := e.data
 		c.mu.Unlock()
@@ -856,7 +857,7 @@ func (c *Client) SetData[K comparable, V any](def *QueryDef[K, V], key K, val V)
 			c.mu.Unlock()
 			return
 		}
-		if !e.hasData || e.dataVer == snapVer {
+		if e == origEntry && (!e.hasData || e.dataVer == snapVer) {
 			same = eq
 			break
 		}
@@ -999,8 +1000,17 @@ func (c *Client) Prefetch[K comparable, V any](ctx context.Context, def *QueryDe
 		return
 	}
 	tbl := bucketOf(c, def)
-	e, ok := getOrCreateEntryLocked(c, tbl, key, nil)
-	if !ok || !c.online || (c.opts.SkipPrefetchMetered && c.metered) {
+	e, ok := getOrCreateEntryLocked(c, tbl, key, func() bool {
+		return !c.online || (c.opts.SkipPrefetchMetered && c.metered)
+	})
+	if !ok {
+		c.mu.Unlock()
+		return
+	}
+	if !c.online || (c.opts.SkipPrefetchMetered && c.metered) {
+		if len(e.observers) == 0 && e.activeFlight == nil {
+			c.scheduleGCLocked(tbl, e)
+		}
 		c.mu.Unlock()
 		return
 	}
