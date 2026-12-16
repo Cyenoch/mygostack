@@ -1,0 +1,65 @@
+name: Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'site/**'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+env:
+  GOWORK: 'off'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: site/go.mod
+          cache-dependency-path: site/go.sum
+      - name: Verify site tests & WASM hygiene
+        working-directory: site
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+          if GOOS=js GOARCH=wasm CGO_ENABLED=0 go list -deps ./cmd/site | sort -u | grep -E '^(testing|flag|runtime/trace|database/sql|os/exec)$'; then
+            echo "Prohibited dependency found in cmd/site WASM graph"
+            exit 1
+          fi
+      - name: Build static web distribution
+        working-directory: site
+        env:
+          CGO_ENABLED: '0'
+        run: go run ./cmd/webdist -out "$PWD/dist/web"
+      - uses: actions/configure-pages@v5
+        with:
+          enablement: true
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site/dist/web
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
