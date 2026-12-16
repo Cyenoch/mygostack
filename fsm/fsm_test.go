@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Cyenoch/mygostack/fsm"
@@ -715,6 +716,134 @@ func TestReentrancyGuardAndMicroQueue(t *testing.T) {
 		err := m.Send(evStart)
 		if !errors.Is(err, fsm.ErrMaxQueuedSteps) {
 			t.Fatalf("expected ErrMaxQueuedSteps, got %v", err)
+		}
+	})
+}
+
+func TestRunNilAsyncWork(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := fsm.New[testState, testEvent](stIdle)
+		b.State(stIdle).On(evStart, stLoading).Action(func(tr fsm.Transition[testState, testEvent]) {
+			tr.Run(nil)
+		})
+		b.State(stLoading)
+		m := fsm.Start(b.MustBuild())
+		defer m.Stop()
+		m.Run(nil)
+		synctest.Wait()
+		if err := m.Send(evStart); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if m.Peek() != stLoading {
+			t.Fatal(m.Peek())
+		}
+	})
+}
+
+func TestWizardRunCancelsAndDropsStaleResults(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started := make(chan context.Context, 2)
+		release := make(chan struct{})
+		verify := func(ctx context.Context) testEvent {
+			started <- ctx
+			<-release
+			return evSuccess
+		}
+		b := fsm.New[testState, testEvent](stIdle)
+		b.State(stIdle).On(evStart, stLoading).Action(func(tr fsm.Transition[testState, testEvent]) {
+			tr.Run(verify)
+		})
+		b.State(stLoading).On(evReset, stIdle).On(evSuccess, stReady)
+		b.State(stReady)
+		tt := ui.NewTester(func() {
+			m := fsm.UseMachine(b.MustBuild())
+			ui.Button("Next").OnClick(func() { _ = m.Send(evStart) })
+			ui.Button("Back").OnClick(func() { _ = m.Send(evReset) })
+			ui.Text(func() string { return m.Current().String() })
+		}, 300, 200)
+		click := func(label string) {
+			t.Helper()
+			if err := tt.Click(label); err != nil {
+				t.Fatal(err)
+			}
+		}
+		click("Next")
+		old := <-started
+		click("Back")
+		click("Next")
+		fresh := <-started
+		if old.Err() == nil || fresh.Err() != nil {
+			t.Fatal(old.Err(), fresh.Err())
+		}
+		tt.Close()
+		close(release)
+		synctest.Wait()
+		if fresh.Err() == nil {
+			t.Fatal("unmount left verification running")
+		}
+	})
+}
+
+func TestRunDropsAlreadyPostedWizardEvent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var entered context.Context
+		b := fsm.New[testState, testEvent](stLoading)
+		b.State(stLoading).OnEnter(func(ctx context.Context, _ fsm.Transition[testState, testEvent]) {
+			entered = ctx
+		}).On(evReset, stLoading).On(evSuccess, stReady)
+		b.State(stReady)
+		var machine *fsm.Machine[testState, testEvent]
+		tt := ui.NewTester(func() { machine = fsm.UseMachine(b.MustBuild()) }, 300, 200)
+		defer tt.Close()
+		work := func(ctx context.Context) testEvent {
+			if ctx != entered {
+				t.Error("worker lost entry context")
+			}
+			return evSuccess
+		}
+		machine.Run(work)
+		synctest.Wait()
+		if err := machine.Send(evReset); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+		if machine.Peek() != stLoading {
+			t.Fatal("posted event advanced the next entry")
+		}
+		machine.Run(work)
+		synctest.Wait()
+		tt.Frame()
+		if machine.Peek() != stReady {
+			t.Fatal("current event did not advance wizard")
+		}
+	})
+}
+
+func TestRunContextHeadlessReentry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := fsm.New[testState, testEvent](stLoading)
+		b.State(stLoading).On(evReset, stLoading).On(evSuccess, stReady)
+		b.State(stReady)
+		m := fsm.Start(b.MustBuild())
+		defer m.Stop()
+		for range 20 {
+			m.Run(func(ctx context.Context) testEvent {
+				<-ctx.Done()
+				return evSuccess
+			})
+			if err := m.Send(evReset); err != nil {
+				t.Fatal(err)
+			}
+		}
+		synctest.Wait()
+		if m.Peek() != stLoading {
+			t.Fatal("stale worker advanced wizard")
+		}
+		m.Run(func(context.Context) testEvent { return evSuccess })
+		synctest.Wait()
+		if m.Peek() != stReady {
+			t.Fatal("current worker result missing")
 		}
 	})
 }

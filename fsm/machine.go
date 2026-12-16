@@ -66,6 +66,7 @@ type Machine[S, E comparable] struct {
 	guardDepth      int
 	stateEntered    bool
 	cur             S
+	stateCtx        context.Context // nil during exit, parent until the first scoped task
 	stateCancel     context.CancelFunc
 	afterStopVoid   func()
 	afterStopBool   func() bool
@@ -143,7 +144,7 @@ func startMachine[S, E comparable](def *Def[S, E], opt MachineOptions[S, E]) *Ma
 	}
 
 	initSpec := def.states[def.initial]
-	var initCtx context.Context
+	initCtx := parentCtx
 	var initCancel context.CancelFunc
 	if len(initSpec.onEnter) > 0 {
 		initCtx, initCancel = context.WithCancel(parentCtx)
@@ -151,6 +152,7 @@ func startMachine[S, E comparable](def *Def[S, E], opt MachineOptions[S, E]) *Ma
 
 	m.opMu.Lock()
 	m.phase = phaseTransitioning
+	m.stateCtx = initCtx
 	m.stateCancel = initCancel
 	m.opMu.Unlock()
 
@@ -240,6 +242,41 @@ func UseMachine[S, E comparable](def *Def[S, E], opts ...MachineOptions[S, E]) *
 	m := startMachine(def, opt)
 	ui.OnCleanup(m.Stop)
 	return m
+}
+
+// Run starts work in a goroutine for the current state entry. Capture plain
+// values before calling Run. Work shares the OnEnter context, canceled on exit
+// or Stop. Its returned event is sent only for that entry, via the UI thread
+// when bound. Use OnRejected to observe rejected events.
+func (m *Machine[S, E]) Run(work func(context.Context) E) {
+	m.run(m.Gen(), work)
+}
+
+func (m *Machine[S, E]) run(gen uint64, work func(context.Context) E) {
+	if work == nil {
+		return
+	}
+	m.opMu.Lock()
+	if m.stateCtx == nil || m.stopped.Load() || m.gen.Load() != gen || m.parentCtx.Err() != nil {
+		m.opMu.Unlock()
+		return
+	}
+	if m.stateCancel == nil {
+		m.stateCtx, m.stateCancel = context.WithCancel(m.parentCtx)
+	}
+	ctx := m.stateCtx
+	m.opMu.Unlock()
+	go func() {
+		ev := work(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		if m.uiCtx != nil {
+			m.postSendIfGen(gen, ev)
+		} else {
+			_, _ = m.SendIfGen(gen, ev)
+		}
+	}()
 }
 
 func (m *Machine[S, E]) postSendIfGen(gen uint64, ev E) {
@@ -476,8 +513,7 @@ func (m *Machine[S, E]) step(ev E) error {
 	// 2. stop(prevAfterTimer)
 	// 3. mark stateEntered=false and run OnExit(from)
 	m.opMu.Lock()
-	cancel := m.stateCancel
-	m.stateCancel = nil
+	cancel := m.takeStateCancel()
 	afterVoid := m.afterStopVoid
 	afterBool := m.afterStopBool
 	m.afterStopVoid = nil
@@ -514,7 +550,7 @@ func (m *Machine[S, E]) step(ev E) error {
 
 	// 4. new stateCtx (only if target state defines OnEnter hooks) and gen++
 	toSpec := m.def.states[to]
-	var nextCtx context.Context
+	nextCtx := m.parentCtx
 	var nextCancel context.CancelFunc
 	if len(toSpec.onEnter) > 0 {
 		nextCtx, nextCancel = context.WithCancel(m.parentCtx)
@@ -533,6 +569,7 @@ func (m *Machine[S, E]) step(ev E) error {
 		return nil
 	}
 	nextGen := m.gen.Add(1)
+	m.stateCtx = nextCtx
 	m.stateCancel = nextCancel
 	m.cur = to
 	sig := m.stateSig
@@ -609,8 +646,7 @@ func (m *Machine[S, E]) Stop() {
 	afterBool := m.afterStopBool
 	m.afterStopVoid = nil
 	m.afterStopBool = nil
-	cancel := m.stateCancel
-	m.stateCancel = nil
+	cancel := m.takeStateCancel()
 
 	runExitNow := false
 	var cur S
@@ -661,10 +697,17 @@ func (m *Machine[S, E]) runExitHooks(from, to S, gen uint64) {
 	}
 }
 
+// Called with opMu held. Cancel outside the lock.
+func (m *Machine[S, E]) takeStateCancel() context.CancelFunc {
+	cancel := m.stateCancel
+	m.stateCtx = nil
+	m.stateCancel = nil
+	return cancel
+}
+
 func (m *Machine[S, E]) cancelStateContext() {
 	m.opMu.Lock()
-	cancel := m.stateCancel
-	m.stateCancel = nil
+	cancel := m.takeStateCancel()
 	m.opMu.Unlock()
 	if cancel != nil {
 		cancel()

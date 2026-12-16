@@ -19,6 +19,14 @@ type Transition[S, E comparable] struct {
 	machine  *Machine[S, E]
 }
 
+// Run is Machine.Run bound to this transition's entry. Call it from an
+// Action or OnEnter hook. An exited or stopped entry starts no work.
+func (t Transition[S, E]) Run(work func(context.Context) E) {
+	if t.machine != nil {
+		t.machine.run(t.Gen, work)
+	}
+}
+
 // PostSend marshals ev back to the UI thread only if the machine is still in this Gen.
 // It is a no-op when the machine is stopped, has moved to another generation, or has no UIContext.
 func (t Transition[S, E]) PostSend(ev E) {

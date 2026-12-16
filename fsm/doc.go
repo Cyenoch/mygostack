@@ -6,7 +6,8 @@
 // by guards and actions. Guards only read. Stage synchronous input on the owner
 // thread before Send and commit it in the accepted action.
 //
-// For async work use the OnEnter context for cancellation. Transition.PostSend
+// Machine.Run and Transition.Run send a worker's returned event only while its
+// state entry is current. For other async work use the OnEnter context. Transition.PostSend
 // posts a generation-checked UI event. For a result, post to the owning window,
 // check the entry context before staging, then call SendIfGen with the captured
 // generation and discard rejected data. Headless workers use synchronized storage
