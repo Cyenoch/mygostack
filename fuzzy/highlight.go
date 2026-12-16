@@ -66,6 +66,30 @@ func SpansInto(dst []ui.Span, text string, ranges []Range, highlight style.Attr)
 	return dst
 }
 
+// HighlightSpans matches every term in p against text and splits text into
+// alternating plain and highlighted [ui.Span] values for routine UI rendering.
+//
+// Like [Matcher.FieldRangesInto], terms that match in text are highlighted even
+// when other terms in p only match elsewhere. Unmatched or empty queries
+// return a single plain span (or nil for empty text).
+func HighlightSpans(text string, p Pattern, highlight style.Attr) []ui.Span {
+	return HighlightSpansInto(nil, text, p, highlight)
+}
+
+// HighlightSpansInto matches every term in p against text and appends
+// alternating plain and highlighted [ui.Span] values into dst[:0], reusing dst
+// across renders to minimize allocations.
+func HighlightSpansInto(dst []ui.Span, text string, p Pattern, highlight style.Attr) []ui.Span {
+	if text == "" || p.Empty() {
+		return SpansInto(dst, text, nil, highlight)
+	}
+	m := matcherPool.Get().(*Matcher)
+	m.rangeSlab = m.FieldRangesInto(m.rangeSlab, text, p)
+	out := SpansInto(dst, text, m.rangeSlab, highlight)
+	matcherPool.Put(m)
+	return out
+}
+
 // TextRanges converts UTF-8 byte ranges in text into rune-indexed
 // [ui.TextRange] values based on tmpl for use with [ui.TextInputElement.TextRanges]
 // and [ui.TextAreaElement.TextRanges].

@@ -61,6 +61,7 @@ func DefaultWeights() Weights {
 }
 
 type config struct {
+	compiled        bool
 	caseSensitive   bool
 	multiTerm       bool
 	crossFieldTerms bool
@@ -71,6 +72,7 @@ type config struct {
 
 func defaultConfig() config {
 	return config{
+		compiled:  true,
 		multiTerm: true,
 		minScore:  math.MinInt,
 		weights:   DefaultWeights(),

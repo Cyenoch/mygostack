@@ -82,10 +82,10 @@ func BenchmarkSearchInto10kSK(b *testing.B) {
 func BenchmarkFieldRangesInto(b *testing.B) {
 	p := fuzzy.Compile("open workspace 置 🚀 设置", fuzzy.WithCrossFieldTerms(true))
 	m := fuzzy.NewMatcher()
-	dst := m.FieldRangesInto(nil, "设置🚀 Open", &p)
+	dst := m.FieldRangesInto(nil, "设置🚀 Open", p)
 	b.ReportAllocs()
 	for b.Loop() {
-		dst = m.FieldRangesInto(dst, "设置🚀 Open", &p)
+		dst = m.FieldRangesInto(dst, "设置🚀 Open", p)
 	}
 }
 
@@ -98,12 +98,12 @@ func BenchmarkMatchFields(b *testing.B) {
 		}
 		return "工作区🚀", 3
 	}
-	if _, ok := m.MatchFields(&p, 2, field, fuzzy.WithCrossFieldTerms(true)); !ok {
+	if _, ok := m.MatchFields(p, 2, field, fuzzy.WithCrossFieldTerms(true)); !ok {
 		b.Fatal("expected cross-field match")
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		m.MatchFields(&p, 2, field, fuzzy.WithCrossFieldTerms(true))
+		m.MatchFields(p, 2, field, fuzzy.WithCrossFieldTerms(true))
 	}
 }
 
@@ -182,6 +182,20 @@ func BenchmarkSpansInto(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		dst = fuzzy.SpansInto(dst, text, m.Ranges, hl)
+	}
+}
+
+func BenchmarkHighlightSpansInto(b *testing.B) {
+	text := "ui/components/nav_button_0040.go"
+	p := fuzzy.Compile("navbtn")
+	hl := style.Of(style.FontWeight(style.Semibold), style.TextColor(style.Palette.Accent))
+	dst := make([]ui.Span, 0, 16)
+	dst = fuzzy.HighlightSpansInto(dst, text, p, hl)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		dst = fuzzy.HighlightSpansInto(dst, text, p, hl)
 	}
 }
 

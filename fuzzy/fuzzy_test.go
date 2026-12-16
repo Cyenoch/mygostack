@@ -486,7 +486,7 @@ func TestFieldRangesInto(t *testing.T) {
 	if len(hits) != 1 || hits[0].Field != 1 {
 		t.Fatalf("expected keywords to win, got %+v", hits)
 	}
-	ranges := m.FieldRangesInto([]fuzzy.Range{{Start: 1, End: 2}}, title, &p)
+	ranges := m.FieldRangesInto([]fuzzy.Range{{Start: 1, End: 2}}, title, p)
 	assertRangeInvariants(t, title, ranges)
 	hl := style.Of(style.FontWeight(style.Bold))
 	spans := fuzzy.SpansInto(nil, title, ranges, hl)
@@ -497,13 +497,16 @@ func TestFieldRangesInto(t *testing.T) {
 	if len(tr) != 2 || tr[0].Start != 0 || tr[0].End != 3 || tr[1].Start != 4 || tr[1].End != 8 {
 		t.Fatalf("title rune ranges = %+v", tr)
 	}
-	other := m.FieldRangesInto(nil, fields[1], &p)
+	other := m.FieldRangesInto(nil, fields[1], p)
 	if highlightedText(title, ranges) != "设置🚀Open" || highlightedText(fields[1], other) != "workspace" {
 		t.Fatal("caller-owned highlights changed across fields")
 	}
 	empty := fuzzy.Compile(" ")
-	if len(m.FieldRangesInto(ranges, title, &empty)) != 0 || len(m.FieldRangesInto(ranges, "", &p)) != 0 || len(m.FieldRangesInto(ranges, "xyz", &p)) != 0 {
+	if len(m.FieldRangesInto(ranges, title, empty)) != 0 || len(m.FieldRangesInto(ranges, "", p)) != 0 || len(m.FieldRangesInto(ranges, "xyz", p)) != 0 {
 		t.Fatal("empty or unmatched input retained highlights")
+	}
+	if len(m.FieldRangesInto(ranges, title, fuzzy.Pattern{})) != 0 {
+		t.Fatal("zero-value Pattern retained highlights")
 	}
 }
 
@@ -512,10 +515,10 @@ func TestMatchFields(t *testing.T) {
 	fields := []string{"Open", "工作区🚀", "Open 工作区🚀"}
 	field := func(i int) (string, int) { return fields[i], []int{1, 3, 0}[i] }
 	p := fuzzy.Compile("open 工作区")
-	if _, ok := m.MatchFields(&p, len(fields), field); ok {
+	if _, ok := m.MatchFields(p, len(fields), field); ok {
 		t.Fatal("the only field matching the full query is disabled")
 	}
-	got, ok := m.MatchFields(&p, len(fields), field, fuzzy.WithCrossFieldTerms(true))
+	got, ok := m.MatchFields(p, len(fields), field, fuzzy.WithCrossFieldTerms(true))
 	if !ok || got.Index != 0 || got.Field != 1 || highlightedText(fields[1], got.Ranges) != "工作区" {
 		t.Fatalf("unexpected winning field: %+v", got)
 	}
@@ -524,24 +527,24 @@ func TestMatchFields(t *testing.T) {
 	if len(want) != 1 || got.Score != want[0].Score {
 		t.Fatalf("single score %d, batch result %+v", got.Score, want)
 	}
-	if _, ok := m.MatchFields(&p, len(fields), field); ok {
+	if _, ok := m.MatchFields(p, len(fields), field); ok {
 		t.Fatal("call options leaked into the compiled pattern")
 	}
 	p = fuzzy.Compile("open")
-	if got, ok := m.MatchFields(&p, 3, field); !ok || got.Field != 0 || highlightedText(fields[0], got.Ranges) != "Open" {
+	if got, ok := m.MatchFields(p, 3, field); !ok || got.Field != 0 || highlightedText(fields[0], got.Ranges) != "Open" {
 		t.Fatalf("stale field or ranges: %+v", got)
 	}
 	p = fuzzy.Compile("")
-	if got, ok := m.MatchFields(&p, 3, field); !ok || got.Field != 1 || len(got.Ranges) != 0 {
+	if got, ok := m.MatchFields(p, 3, field); !ok || got.Field != 1 || len(got.Ranges) != 0 {
 		t.Fatalf("empty query should select highest weight: %+v", got)
 	}
-	if _, ok := m.MatchFields(&p, 0, nil); ok {
+	if _, ok := m.MatchFields(p, 0, nil); ok {
 		t.Fatal("matched without fields")
 	}
-	if _, ok := m.MatchFields(&p, 1, func(int) (string, int) { return "", 0 }); ok {
+	if _, ok := m.MatchFields(p, 1, func(int) (string, int) { return "", 0 }); ok {
 		t.Fatal("empty query matched a disabled field")
 	}
-	if got, ok := m.MatchFields(&cross, 3, field); !ok || got.Field != 1 || highlightedText(fields[1], got.Ranges) != "工作区" {
+	if got, ok := m.MatchFields(cross, 3, field); !ok || got.Field != 1 || highlightedText(fields[1], got.Ranges) != "工作区" {
 		t.Fatalf("reused matcher lost cross-field ranges: %+v", got)
 	}
 }
@@ -549,11 +552,11 @@ func TestMatchFields(t *testing.T) {
 func TestMatchFieldsOptions(t *testing.T) {
 	m := fuzzy.NewMatcher()
 	field := func(i int) (string, int) { return "Open", i + 1 }
-	if got, ok := m.MatchFields(nil, 2, field, fuzzy.WithMultiTerm(true), fuzzy.WithMinScore(1)); !ok || got.Field != 1 || got.Index != 0 || len(got.Ranges) != 0 {
-		t.Fatalf("nil pattern should match as an empty query: %+v", got)
+	if got, ok := m.MatchFields(fuzzy.Pattern{}, 2, field, fuzzy.WithMultiTerm(true), fuzzy.WithMinScore(1)); !ok || got.Field != 1 || got.Index != 0 || len(got.Ranges) != 0 {
+		t.Fatalf("zero-value pattern should match as an empty query: %+v", got)
 	}
 	p := fuzzy.Compile("Open", fuzzy.WithCaseSensitive(true), fuzzy.WithMultiTerm(false))
-	if _, ok := m.MatchFields(&p, 2, field, fuzzy.WithCaseSensitive(true), fuzzy.WithMultiTerm(false)); !ok {
+	if _, ok := m.MatchFields(p, 2, field, fuzzy.WithCaseSensitive(true), fuzzy.WithMultiTerm(false)); !ok {
 		t.Fatal("matching compile-time options should be accepted")
 	}
 	for name, option := range map[string]fuzzy.Option{
@@ -566,7 +569,7 @@ func TestMatchFieldsOptions(t *testing.T) {
 					t.Fatal("expected panic when changing a compile-time option")
 				}
 			}()
-			m.MatchFields(&p, 2, field, option)
+			m.MatchFields(p, 2, field, option)
 		})
 	}
 }
@@ -625,14 +628,14 @@ func TestMinScoreUsesFinalFieldScore(t *testing.T) {
 	field := func(f int) (string, int) { return fields[f], 2 }
 	// Each weighted term scores 21. Only the sum clears the threshold.
 	p := fuzzy.Compile("a b", fuzzy.WithWeights(fuzzy.Weights{Match: 10}), fuzzy.WithCrossFieldTerms(true), fuzzy.WithMinScore(42))
-	if got, ok := m.MatchFields(&p, 2, field); !ok || got.Score != 42 {
+	if got, ok := m.MatchFields(p, 2, field); !ok || got.Score != 42 {
 		t.Fatalf("expected aggregate score of 42, got %+v", got)
 	}
-	if _, ok := m.MatchFields(&p, 2, field, fuzzy.WithMinScore(43)); ok {
+	if _, ok := m.MatchFields(p, 2, field, fuzzy.WithMinScore(43)); ok {
 		t.Fatal("score below minimum passed")
 	}
 	p = fuzzy.Compile("", fuzzy.WithMinScore(43))
-	if _, ok := m.MatchFields(&p, 2, field); !ok {
+	if _, ok := m.MatchFields(p, 2, field); !ok {
 		t.Fatal("empty query filtered by minimum")
 	}
 }
@@ -924,5 +927,69 @@ func TestUITesterRenderSpansAndTextRanges(t *testing.T) {
 	}
 	if got := tt.StaticEffects(); len(got) > 0 {
 		t.Fatalf("unexpected StaticEffects: %v", got)
+	}
+}
+
+func TestHighlightSpans(t *testing.T) {
+	hl := style.Of(style.FontWeight(style.Bold))
+	title := "设置🚀 Open"
+	p := fuzzy.Compile("open workspace 置 🚀 设置", fuzzy.WithCrossFieldTerms(true))
+
+	spans := fuzzy.HighlightSpans(title, p, hl)
+	if len(spans) != 3 || spans[0].Text != "设置🚀" || spans[0].Style != hl || spans[1].Text != " " || spans[1].Style != (style.Attr{}) || spans[2].Text != "Open" || spans[2].Style != hl {
+		t.Fatalf("HighlightSpans = %+v", spans)
+	}
+
+	// Empty, zero-value, and unmatched patterns return plain text without highlight.
+	for _, tc := range []struct {
+		name string
+		text string
+		pat  fuzzy.Pattern
+	}{
+		{"zero pattern", title, fuzzy.Pattern{}},
+		{"empty compile", title, fuzzy.Compile(" ")},
+		{"no match", title, fuzzy.Compile("zzz")},
+	} {
+		got := fuzzy.HighlightSpans(tc.text, tc.pat, hl)
+		if len(got) != 1 || got[0].Text != tc.text || got[0].Style != (style.Attr{}) {
+			t.Fatalf("%s: got %+v", tc.name, got)
+		}
+	}
+	if got := fuzzy.HighlightSpans("", p, hl); len(got) != 0 {
+		t.Fatalf("empty text = %+v", got)
+	}
+
+	// HighlightSpansInto reuses dst cleanly across renders.
+	buf := make([]ui.Span, 0, 8)
+	buf = fuzzy.HighlightSpansInto(buf, title, p, hl)
+	if len(buf) != len(spans) {
+		t.Fatalf("HighlightSpansInto len = %d, want %d: %+v", len(buf), len(spans), buf)
+	}
+	for i := range spans {
+		if buf[i].Text != spans[i].Text || buf[i].Style != spans[i].Style {
+			t.Fatalf("HighlightSpansInto[%d] = %+v, want %+v", i, buf[i], spans[i])
+		}
+	}
+	buf = fuzzy.HighlightSpansInto(buf, title, fuzzy.Pattern{}, hl)
+	if len(buf) != 1 || buf[0].Text != title || buf[0].Style != (style.Attr{}) {
+		t.Fatalf("HighlightSpansInto zero pattern = %+v", buf)
+	}
+
+	// Verify inside ui.Spans with ui.Tester.
+	query := ui.NewSignal("open")
+	var liveSpans []ui.Span
+	tt := ui.NewTester(func() {
+		ui.Spans(func() []ui.Span {
+			liveSpans = fuzzy.HighlightSpansInto(liveSpans, title, fuzzy.Compile(query.Get()), hl)
+			return liveSpans
+		})
+	}, 300, 100)
+	defer tt.Close()
+	tt.Frame()
+	if texts := tt.Texts(); len(texts) != 1 || texts[0] != title {
+		t.Fatalf("ui.Spans rendered = %v, want [%q]", texts, title)
+	}
+	if len(tt.Untracked())+len(tt.OwnedWrites())+len(tt.StoreWrites())+len(tt.StaticEffects()) != 0 {
+		t.Fatal(tt.Untracked(), tt.OwnedWrites(), tt.StoreWrites(), tt.StaticEffects())
 	}
 }

@@ -76,14 +76,14 @@ func (m *Matcher) Match(p Pattern, text string) (score int, ranges []Range, ok b
 // FieldRangesInto writes the merged UTF-8 byte ranges of every matching term
 // into dst[:0], even if other terms only match in another field. The result
 // belongs to the caller and can be reused with [SpansInto] or [TextRangesInto].
-func (m *Matcher) FieldRangesInto(dst []Range, text string, pattern *Pattern) []Range {
+func (m *Matcher) FieldRangesInto(dst []Range, text string, p Pattern) []Range {
 	dst = dst[:0]
-	if pattern == nil || text == "" {
+	if text == "" || p.Empty() {
 		return dst
 	}
 	m.termRanges = m.termRanges[:0]
-	for i := range pattern.terms {
-		m.matchTerm(&pattern.terms[i], text, &pattern.cfg, &m.termRanges)
+	for i := range p.terms {
+		m.matchTerm(&p.terms[i], text, &p.cfg, &m.termRanges)
 	}
 	coalesceRangeSlice(m.termRanges, &dst)
 	return dst
@@ -135,15 +135,12 @@ func (m *Matcher) SearchInto(dst []Match, p Pattern, n int, text func(i int) str
 }
 
 // MatchFields matches one item using the scoring rules of [Matcher.SearchFieldsInto].
-// A nil pattern matches like an empty query. Field identifies the winning
-// field and Index is zero. Ranges remain valid until the next call on m.
+// An empty or zero-value [Pattern] matches like an empty query. Field identifies
+// the winning field and Index is zero. Ranges remain valid until the next call on m.
 // Options apply to this call only. Changing case sensitivity or term splitting
 // after [Compile] panics.
-func (m *Matcher) MatchFields(pattern *Pattern, nFields int, field func(fieldIdx int) (text string, weight int), opts ...Option) (FieldMatch, bool) {
-	var p Pattern
-	if pattern != nil {
-		p = *pattern
-	} else {
+func (m *Matcher) MatchFields(p Pattern, nFields int, field func(fieldIdx int) (text string, weight int), opts ...Option) (FieldMatch, bool) {
+	if !p.cfg.compiled {
 		p.cfg = defaultConfig()
 	}
 	if len(opts) > 0 {

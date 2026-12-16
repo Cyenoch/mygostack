@@ -15,5 +15,7 @@
 //
 // Highlight ranges can be converted directly into MyGo [ui.Span] slices via
 // [Spans] / [SpansInto] or into rune-indexed [ui.TextRange] slices via
-// [TextRanges] / [TextRangesInto].
+// [TextRanges] / [TextRangesInto]. For routine UI rendering against a compiled
+// [Pattern], [HighlightSpans] and [HighlightSpansInto] highlight matching terms
+// in a single call.
 package fuzzy
