@@ -6,38 +6,48 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-type stackConfig[S any] struct {
-	base  config
+// Snapshots configures typed defensive cloning and equality deduplication
+// for constructing a Stack[S] via WithClone / WithEqual chains.
+type Snapshots[S any] struct {
 	clone func(S) S
 	equal func(a, b S) bool
 }
 
-// StackOption configures a typed Stack[S] instance.
-type StackOption[S any] func(*stackConfig[S])
-
 // WithClone configures a defensive clone function used when storing or
 // reading snapshots, protecting slice, map, or pointer models from aliasing.
-func WithClone[S any](clone func(S) S) StackOption[S] {
-	return func(c *stackConfig[S]) {
-		c.clone = clone
-	}
+func WithClone[S any](clone func(S) S) Snapshots[S] {
+	return Snapshots[S]{clone: clone}
 }
 
 // WithEqual configures an equality predicate to skip no-op Push and Update calls.
-func WithEqual[S any](equal func(a, b S) bool) StackOption[S] {
-	return func(c *stackConfig[S]) {
-		c.equal = equal
-	}
+func WithEqual[S any](equal func(a, b S) bool) Snapshots[S] {
+	return Snapshots[S]{equal: equal}
 }
 
-// WithOptions lifts shared history Option values into StackOption[S] for NewStackWith.
-func WithOptions[S any](opts ...Option) StackOption[S] {
-	return func(c *stackConfig[S]) {
-		for _, opt := range opts {
-			if opt != nil {
-				opt(&c.base)
-			}
-		}
+// WithClone returns a copy of p with clone configured.
+func (p Snapshots[S]) WithClone(clone func(S) S) Snapshots[S] {
+	p.clone = clone
+	return p
+}
+
+// WithEqual returns a copy of p with equal configured.
+func (p Snapshots[S]) WithEqual(equal func(a, b S) bool) Snapshots[S] {
+	p.equal = equal
+	return p
+}
+
+// NewStack creates a snapshot history initialized at initial with the
+// configured clone/equal callbacks and shared history options.
+func (p Snapshots[S]) NewStack(initial S, opts ...Option) *Stack[S] {
+	core := newHistoryCore(applyOptions(opts))
+	return &Stack[S]{
+		core:  core,
+		clone: p.clone,
+		equal: p.equal,
+		entries: []stackEntry[S]{
+			{state: cloneValue(p.clone, initial), rev: 1},
+		},
+		state: ui.NewSignalFunc(cloneValue(p.clone, initial), p.equal),
 	}
 }
 
@@ -63,38 +73,8 @@ type Stack[S any] struct {
 
 // NewStack creates a snapshot history initialized at initial with shared options.
 func NewStack[S any](initial S, opts ...Option) *Stack[S] {
-	cfg := defaultConfig()
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&cfg)
-		}
-	}
-	return newStack(initial, stackConfig[S]{base: cfg})
-}
-
-// NewStackWith creates a snapshot history initialized at initial with typed options.
-func NewStackWith[S any](initial S, opts ...StackOption[S]) *Stack[S] {
-	sc := stackConfig[S]{base: defaultConfig()}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&sc)
-		}
-	}
-	return newStack(initial, sc)
-}
-
-func newStack[S any](initial S, sc stackConfig[S]) *Stack[S] {
-	core := newHistoryCore(sc.base)
-	s := &Stack[S]{
-		core:  core,
-		clone: sc.clone,
-		equal: sc.equal,
-		entries: []stackEntry[S]{
-			{state: cloneValue(sc.clone, initial), rev: 1},
-		},
-		state: ui.NewSignalFunc(cloneValue(sc.clone, initial), sc.equal),
-	}
-	return s
+	var zero Snapshots[S]
+	return zero.NewStack(initial, opts...)
 }
 
 func cloneValue[S any](clone func(S) S, v S) S {
@@ -146,9 +126,9 @@ func (s *Stack[S]) Peek() S {
 	return s.cloneVal(s.state.Peek())
 }
 
-// StateSignal returns the underlying reactive reader for the current state.
+// StateSignal returns a read-only reactive reader for the current state.
 func (s *Stack[S]) StateSignal() ui.Reader[S] {
-	return s.state
+	return reader[S]{s.state}
 }
 
 func applyPushOptions(opts []PushOption) pushConfig {
@@ -464,17 +444,17 @@ func (s *Stack[S]) CanRedo() bool { return s.core.canRedo.Get() }
 // IsDirty reactively reports whether the current state differs from the last savepoint.
 func (s *Stack[S]) IsDirty() bool { return s.core.dirty.Get() }
 
-// DirtySignal returns the underlying reactive bool signal for dirty state.
-// Treat the returned signal as read-only; do not call Set on it directly.
-func (s *Stack[S]) DirtySignal() *ui.Signal[bool] { return s.core.dirty }
+// DirtySignal returns a read-only reactive bool reader for dirty state.
+// Pass s.IsDirty or s.DirtySignal().Get to ui.Show and other ui.BoolValue bindings.
+func (s *Stack[S]) DirtySignal() ui.Reader[bool] { return reader[bool]{s.core.dirty} }
 
-// CanUndoSignal returns the underlying reactive bool signal for undo availability.
-// Treat the returned signal as read-only; do not call Set on it directly.
-func (s *Stack[S]) CanUndoSignal() *ui.Signal[bool] { return s.core.canUndo }
+// CanUndoSignal returns a read-only reactive bool reader for undo availability.
+// Pass s.CanUndo or s.CanUndoSignal().Get to ui.Show and other ui.BoolValue bindings.
+func (s *Stack[S]) CanUndoSignal() ui.Reader[bool] { return reader[bool]{s.core.canUndo} }
 
-// CanRedoSignal returns the underlying reactive bool signal for redo availability.
-// Treat the returned signal as read-only; do not call Set on it directly.
-func (s *Stack[S]) CanRedoSignal() *ui.Signal[bool] { return s.core.canRedo }
+// CanRedoSignal returns a read-only reactive bool reader for redo availability.
+// Pass s.CanRedo or s.CanRedoSignal().Get to ui.Show and other ui.BoolValue bindings.
+func (s *Stack[S]) CanRedoSignal() ui.Reader[bool] { return reader[bool]{s.core.canRedo} }
 
 // Meta reactively returns the current history navigation snapshot.
 func (s *Stack[S]) Meta() Meta { return s.core.meta.Get() }

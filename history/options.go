@@ -36,6 +36,20 @@ func defaultConfig() config {
 	}
 }
 
+func applyOptions(opts []Option) config {
+	cfg := defaultConfig()
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return cfg
+}
+
+type reader[T any] struct {
+	ui.Reader[T]
+}
+
 // Option configures a Stack or Commands history instance.
 type Option func(*config)
 

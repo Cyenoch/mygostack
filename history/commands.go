@@ -68,14 +68,8 @@ type Commands struct {
 
 // NewCommands creates a command history stack configured with opts.
 func NewCommands(opts ...Option) *Commands {
-	cfg := defaultConfig()
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&cfg)
-		}
-	}
 	return &Commands{
-		core:    newHistoryCore(cfg),
+		core:    newHistoryCore(applyOptions(opts)),
 		baseRev: 1,
 	}
 }
@@ -466,17 +460,17 @@ func (c *Commands) CanRedo() bool { return c.core.canRedo.Get() }
 // IsDirty reactively reports whether the current state differs from the last savepoint.
 func (c *Commands) IsDirty() bool { return c.core.dirty.Get() }
 
-// DirtySignal returns the underlying reactive bool signal for dirty state.
-// Treat the returned signal as read-only; do not call Set on it directly.
-func (c *Commands) DirtySignal() *ui.Signal[bool] { return c.core.dirty }
+// DirtySignal returns a read-only reactive bool reader for dirty state.
+// Pass c.IsDirty or c.DirtySignal().Get to ui.Show and other ui.BoolValue bindings.
+func (c *Commands) DirtySignal() ui.Reader[bool] { return reader[bool]{c.core.dirty} }
 
-// CanUndoSignal returns the underlying reactive bool signal for undo availability.
-// Treat the returned signal as read-only; do not call Set on it directly.
-func (c *Commands) CanUndoSignal() *ui.Signal[bool] { return c.core.canUndo }
+// CanUndoSignal returns a read-only reactive bool reader for undo availability.
+// Pass c.CanUndo or c.CanUndoSignal().Get to ui.Show and other ui.BoolValue bindings.
+func (c *Commands) CanUndoSignal() ui.Reader[bool] { return reader[bool]{c.core.canUndo} }
 
-// CanRedoSignal returns the underlying reactive bool signal for redo availability.
-// Treat the returned signal as read-only; do not call Set on it directly.
-func (c *Commands) CanRedoSignal() *ui.Signal[bool] { return c.core.canRedo }
+// CanRedoSignal returns a read-only reactive bool reader for redo availability.
+// Pass c.CanRedo or c.CanRedoSignal().Get to ui.Show and other ui.BoolValue bindings.
+func (c *Commands) CanRedoSignal() ui.Reader[bool] { return reader[bool]{c.core.canRedo} }
 
 // Meta reactively returns the current history navigation snapshot.
 func (c *Commands) Meta() Meta { return c.core.meta.Get() }

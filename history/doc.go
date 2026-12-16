@@ -11,7 +11,9 @@
 //
 // Both models track dirty state via monotonic revision numbers so savepoints
 // remain exact across undo/redo, branch truncation, and capacity eviction, and
-// expose atomic Meta and ui.BoolValue-compatible signals for reactive UI bindings.
+// expose atomic Meta, ui.BoolValue-compatible methods (CanUndo, CanRedo,
+// IsDirty), and read-only ui.Reader signals for reactive UI bindings (for
+// example, pass s.IsDirty or s.DirtySignal().Get to ui.Show).
 //
 // Like MyGo signals, Stack and Commands are intended for single-goroutine / UI
 // thread use; marshal background updates onto the UI thread with (*ui.Context).Post.

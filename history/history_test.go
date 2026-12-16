@@ -131,12 +131,9 @@ func TestStackBasicNavigationAndLabels(t *testing.T) {
 
 func TestStackCloneAndEqual(t *testing.T) {
 	initial := map[string]int{"a": 1}
-	s := history.NewStackWith(
-		initial,
-		history.WithClone(maps.Clone[map[string]int]),
-		history.WithEqual(maps.Equal[map[string]int]),
-		history.WithOptions[map[string]int](history.WithLimit(10)),
-	)
+	s := history.WithClone(maps.Clone[map[string]int]).
+		WithEqual(maps.Equal[map[string]int]).
+		NewStack(initial, history.WithLimit(10))
 
 	// Mutating initial after construction must not affect baseline.
 	initial["a"] = 999
@@ -292,7 +289,9 @@ func TestStackMergeWindowAndSavepointProtection(t *testing.T) {
 }
 
 func TestStackTransactions(t *testing.T) {
-	s := history.NewStackWith([]int{1}, history.WithClone(slices.Clone[[]int]), history.WithEqual(slices.Equal[[]int]))
+	s := history.WithClone(slices.Clone[[]int]).
+		WithEqual(slices.Equal[[]int]).
+		NewStack([]int{1})
 
 	// Empty transaction pushes nothing.
 	if err := s.Transaction("noop", func(tx *history.StackTx[[]int]) error {
@@ -973,13 +972,13 @@ func TestUITesterVirtualClockAndReactiveBindings(t *testing.T) {
 			dirtyShown++
 			ui.Text("Unsaved")
 		})
-		ui.Show(s.DirtySignal(), func() {
+		ui.Show(s.DirtySignal().Get, func() {
 			ui.Text("DirtySignal")
 		})
-		ui.Show(s.CanUndoSignal(), func() {
+		ui.Show(s.CanUndoSignal().Get, func() {
 			ui.Text("CanUndo")
 		})
-		ui.Show(s.CanRedoSignal(), func() {
+		ui.Show(s.CanRedoSignal().Get, func() {
 			ui.Text("CanRedo")
 		})
 		ui.Text(func() string {
@@ -1035,8 +1034,233 @@ func TestUITesterVirtualClockAndReactiveBindings(t *testing.T) {
 		t.Fatalf("Cmd+Shift+Z Redo failed: state=%q meta=%+v", s.Peek(), s.PeekMeta())
 	}
 
+	s.MarkSaved()
+	tt.Frame()
+	if s.IsDirty() || s.DirtySignal().Peek() || dirtyShown != 2 {
+		t.Fatalf("MarkSaved failed in UI tester: dirty=%v sig=%v dirtyShown=%d", s.IsDirty(), s.DirtySignal().Peek(), dirtyShown)
+	}
+
 	if len(metaObserved) == 0 {
 		t.Fatal("expected Meta Watch to observe updates")
+	}
+}
+
+func TestSignalAccessorsReadOnly(t *testing.T) {
+	s := history.NewStack("init")
+	c := history.NewCommands()
+
+	checkBoolReader := func(name string, r ui.Reader[bool]) {
+		t.Helper()
+		if _, ok := any(r).(*ui.Signal[bool]); ok {
+			t.Fatalf("%s unexpectedly exposed *ui.Signal[bool]", name)
+		}
+		if _, ok := any(r).(interface{ Set(bool) }); ok {
+			t.Fatalf("%s unexpectedly exposed Set(bool)", name)
+		}
+	}
+
+	checkBoolReader("Stack.CanUndoSignal", s.CanUndoSignal())
+	checkBoolReader("Stack.CanRedoSignal", s.CanRedoSignal())
+	checkBoolReader("Stack.DirtySignal", s.DirtySignal())
+	checkBoolReader("Commands.CanUndoSignal", c.CanUndoSignal())
+	checkBoolReader("Commands.CanRedoSignal", c.CanRedoSignal())
+	checkBoolReader("Commands.DirtySignal", c.DirtySignal())
+
+	stateSig := s.StateSignal()
+	if _, ok := any(stateSig).(*ui.Signal[string]); ok {
+		t.Fatal("Stack.StateSignal unexpectedly exposed *ui.Signal[string]")
+	}
+	if _, ok := any(stateSig).(interface{ Set(string) }); ok {
+		t.Fatal("Stack.StateSignal unexpectedly exposed Set(string)")
+	}
+	if stateSig.Peek() != "init" {
+		t.Fatalf("StateSignal.Peek() = %q, want %q", stateSig.Peek(), "init")
+	}
+
+	s.Push("next")
+	if !s.CanUndoSignal().Peek() || s.CanRedoSignal().Peek() || !s.DirtySignal().Peek() || stateSig.Peek() != "next" {
+		t.Fatalf("Stack readers out of sync after Push: undo=%v redo=%v dirty=%v state=%q",
+			s.CanUndoSignal().Peek(), s.CanRedoSignal().Peek(), s.DirtySignal().Peek(), stateSig.Peek())
+	}
+	s.Undo()
+	if s.CanUndoSignal().Peek() || !s.CanRedoSignal().Peek() || s.DirtySignal().Peek() || stateSig.Peek() != "init" {
+		t.Fatalf("Stack readers out of sync after Undo: undo=%v redo=%v dirty=%v state=%q",
+			s.CanUndoSignal().Peek(), s.CanRedoSignal().Peek(), s.DirtySignal().Peek(), stateSig.Peek())
+	}
+
+	val := 0
+	if err := c.Execute(&addCmd{label: "+1", target: &val, delta: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if !c.CanUndoSignal().Peek() || c.CanRedoSignal().Peek() || !c.DirtySignal().Peek() {
+		t.Fatalf("Commands readers out of sync after Execute: undo=%v redo=%v dirty=%v",
+			c.CanUndoSignal().Peek(), c.CanRedoSignal().Peek(), c.DirtySignal().Peek())
+	}
+	c.MarkSaved()
+	if c.DirtySignal().Peek() {
+		t.Fatal("Commands.DirtySignal().Peek() should be false after MarkSaved")
+	}
+}
+
+func TestSnapshotsBuilderChainingAndOptions(t *testing.T) {
+	buildBoth := []struct {
+		name string
+		make func(initial []int, clk *manualClock, opts ...history.Option) *history.Stack[[]int]
+	}{
+		{
+			name: "WithClone.WithEqual",
+			make: func(initial []int, clk *manualClock, opts ...history.Option) *history.Stack[[]int] {
+				all := append([]history.Option{
+					history.WithMergeWindow(500 * time.Millisecond),
+					history.WithClock(clk),
+				}, opts...)
+				return history.WithClone(slices.Clone[[]int]).
+					WithEqual(slices.Equal[[]int]).
+					NewStack(initial, all...)
+			},
+		},
+		{
+			name: "WithEqual.WithClone",
+			make: func(initial []int, clk *manualClock, opts ...history.Option) *history.Stack[[]int] {
+				all := append([]history.Option{
+					history.WithMergeWindow(500 * time.Millisecond),
+					history.WithClock(clk),
+				}, opts...)
+				return history.WithEqual(slices.Equal[[]int]).
+					WithClone(slices.Clone[[]int]).
+					NewStack(initial, all...)
+			},
+		},
+	}
+
+	for _, tc := range buildBoth {
+		t.Run(tc.name, func(t *testing.T) {
+			clk := &manualClock{now: time.Unix(5000, 0)}
+			init := []int{1, 2}
+			s := tc.make(init, clk, history.WithLimit(2))
+			init[0] = 999
+			if !slices.Equal(s.Peek(), []int{1, 2}) {
+				t.Fatalf("baseline was aliased to initial slice: %v", s.Peek())
+			}
+
+			// Equal push is skipped.
+			if s.Push([]int{1, 2}) {
+				t.Fatal("expected equal Push to return false")
+			}
+
+			// Merge window coalesces within 500ms.
+			s.Push([]int{1, 2, 3}, history.WithMergeKey("edit"), history.WithLabel("m1"))
+			clk.Advance(200 * time.Millisecond)
+			s.Push([]int{1, 2, 3, 4}, history.WithMergeKey("edit"), history.WithLabel("m2"))
+			if m := s.PeekMeta(); m.Len != 1 || m.UndoLabel != "m2" {
+				t.Fatalf("expected merged entry, got %+v", m)
+			}
+
+			// Advancing past merge window + pushing more tests WithLimit(2).
+			clk.Advance(600 * time.Millisecond)
+			s.Push([]int{5}, history.WithMergeKey("edit"))
+			clk.Advance(600 * time.Millisecond)
+			s.Push([]int{6}, history.WithMergeKey("edit"))
+			if m := s.PeekMeta(); m.Len != 2 {
+				t.Fatalf("expected Limit=2 to cap Len at 2, got %+v", m)
+			}
+
+			// WithLimit(0) preserves unlimited history.
+			unlim := tc.make([]int{0}, clk, history.WithLimit(0))
+			for i := 1; i <= 120; i++ {
+				clk.Advance(time.Second)
+				unlim.Push([]int{i})
+			}
+			if m := unlim.PeekMeta(); m.Len != 120 {
+				t.Fatalf("WithLimit(0) expected Len=120, got %+v", m)
+			}
+		})
+	}
+
+	// Value-receiver chaining must not mutate an earlier builder copy.
+	cloneOnly := history.WithClone(slices.Clone[[]int])
+	_ = cloneOnly.WithEqual(slices.Equal[[]int])
+	sNoEq := cloneOnly.NewStack([]int{1})
+	if !sNoEq.Push([]int{1}) {
+		t.Fatal("cloneOnly builder should not have inherited equal callback from derived copy")
+	}
+}
+
+func TestCommandsUITesterReactiveBindings(t *testing.T) {
+	var c *history.Commands
+	val := 0
+	var dirtyShown, undoShown, redoShown int
+	var metaObserved []history.Meta
+
+	tt := ui.NewTester(func() {
+		c = history.NewCommands(
+			history.WithMergeWindow(500*time.Millisecond),
+			history.WithClock(ui.Current()),
+		)
+
+		ui.Watch(c.Meta, func(m, _ history.Meta) {
+			metaObserved = append(metaObserved, m)
+		})
+
+		ui.Show(c.IsDirty, func() {
+			dirtyShown++
+			ui.Text("CmdDirty")
+		})
+		ui.Show(c.DirtySignal().Get, func() {
+			ui.Text("CmdDirtySig")
+		})
+		ui.Show(c.CanUndoSignal().Get, func() {
+			undoShown++
+			ui.Text("CmdUndo")
+		})
+		ui.Show(c.CanRedoSignal().Get, func() {
+			redoShown++
+			ui.Text("CmdRedo")
+		})
+		ui.Text(func() string {
+			m := c.Meta()
+			return fmt.Sprintf("%d|%v|%v|%v", val, m.Dirty, m.CanUndo, m.CanRedo)
+		})
+	}, 400, 300)
+	defer assertTesterClean(t, tt)
+
+	if dirtyShown != 0 || undoShown != 0 || redoShown != 0 {
+		t.Fatalf("expected all indicators hidden initially, got dirty=%d undo=%d redo=%d",
+			dirtyShown, undoShown, redoShown)
+	}
+
+	if err := c.Execute(&addCmd{label: "+1", key: "nudge", target: &val, delta: 1}); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if dirtyShown != 1 || undoShown != 1 || redoShown != 0 {
+		t.Fatalf("unexpected counts after Execute: dirty=%d undo=%d redo=%d",
+			dirtyShown, undoShown, redoShown)
+	}
+
+	c.MarkSaved()
+	tt.Frame()
+	if c.IsDirty() {
+		t.Fatal("expected clean after Commands.MarkSaved")
+	}
+
+	if err := c.Undo(); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !c.IsDirty() || c.CanUndo() || !c.CanRedo() || redoShown != 1 {
+		t.Fatalf("unexpected state after Undo past savepoint: meta=%+v redoShown=%d", c.PeekMeta(), redoShown)
+	}
+
+	if err := c.Redo(); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if c.IsDirty() || !c.CanUndo() || c.CanRedo() {
+		t.Fatalf("expected clean at savepoint after Redo: meta=%+v", c.PeekMeta())
+	}
+	if len(metaObserved) == 0 {
+		t.Fatal("expected Meta Watch to observe Commands updates")
 	}
 }
 
