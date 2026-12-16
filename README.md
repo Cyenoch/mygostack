@@ -39,7 +39,7 @@
 ## Install
 
 ```sh
-go get github.com/Cyenoch/mygostack@v0.3.0
+go get github.com/Cyenoch/mygostack@v0.4.0
 ```
 
 Requires Go `1.27.3+` and [`github.com/egoist/mygo`](https://github.com/egoist/mygo) (`v1.0.0-beta.13+`).
@@ -60,14 +60,14 @@ Requires Go `1.27.3+` and [`github.com/egoist/mygo`](https://github.com/egoist/m
 
 ## Packages
 
-| Layer | Package | Import Path | Capabilities (`v0.3.0`) |
+| Layer | Package | Import Path | Capabilities (`v0.4.0`) |
 | :--- | :--- | :--- | :--- |
 | **Core Triad** | **[`router`](https://cyenoch.github.io/mygostack/#/packages/router)** | `github.com/Cyenoch/mygostack/router` | Pointer-projected `Path[P]` / `Search[S]`, `StrCSV` & `PreserveOrder`, `NavPhase` guards, `KeepAlive` hooks, `Link` preload |
 | **Core Triad** | **[`query`](https://cyenoch.github.io/mygostack/#/packages/query)** | `github.com/Cyenoch/mygostack/query` | Shared async cache, singleflight dedupe, `Tag` invalidation, 3-slot `View`, `UseMutation` with `SetDataRollback` |
 | **Core Triad** | **[`form`](https://cyenoch.github.io/mygostack/#/packages/form)** | `github.com/Cyenoch/mygostack/form` | Windowless typed form FSM, 7 validators + `All`/`Trimmed` combinators, `Scope.ActiveWhen`, cancelable `UseSubmit`, server `FieldErrors` |
 | **Local Data** | **[`db`](https://cyenoch.github.io/mygostack/#/packages/db)** | `github.com/Cyenoch/mygostack/db` | Immutable `Collection[K, T]`, `Hub`/`UseLive`, cross-platform `db/persist` (`OpenApp`), isolated `db/sqltx` SQL bridge |
 | **Headless DX** | **[`table`](https://cyenoch.github.io/mygostack/#/packages/table)** | `github.com/Cyenoch/mygostack/table` | Memoized filtering, multi-term `GlobalFilter`, multi-sort, grouping/tree, faceting, `ColumnsVersion`, flex layout |
-| **Headless DX** | **[`action`](https://cyenoch.github.io/mygostack/#/packages/action)** | `github.com/Cyenoch/mygostack/action` | Unified command registry, chord trie, `Conflicts()`, `UseScope`, `UseOverlayInput` IME guards, palette/menu bindings |
+| **Headless DX** | **[`action`](https://cyenoch.github.io/mygostack/#/packages/action)** | `github.com/Cyenoch/mygostack/action` | Command registry, chord trie, `HeldKeys`/`HeldModifiers`, hold-to-reveal hints, overrides/reset, keycap `Parts()`, multi-step `Recorder`, `TriggerKeyUp`/`RequireReset` |
 | **Headless DX** | **[`fuzzy`](https://cyenoch.github.io/mygostack/#/packages/fuzzy)** | `github.com/Cyenoch/mygostack/fuzzy` | Zero-alloc UTF-8 subsequence matcher, cross-field multi-term scoring, `HighlightSpansInto` / `TextRangesInto` |
 | **Headless DX** | **[`selection`](https://cyenoch.github.io/mygostack/#/packages/selection)** | `github.com/Cyenoch/mygostack/selection` | Multi-selection, range anchor, 1D/2D keys, `BindFocus`, zero-alloc `SyncItems`, `FocusTakesText()` yield |
 | **Headless DX** | **[`fsm`](https://cyenoch.github.io/mygostack/#/packages/fsm)** | `github.com/Cyenoch/mygostack/fsm` | Typed enum FSM, state-scoped `context.Context`, `Machine.Run` workers, `After` timers, `Gen` guards, `Mermaid` |
@@ -424,12 +424,15 @@ func renderRecords(records *ui.Signal[[]Record], renderCell func(table.Row[Recor
 </details>
 
 <details>
-<summary><strong><code>action</code> + <code>fuzzy</code></strong> — Chords, <code>Conflicts()</code>, IME-safe overlays &amp; <code>0 B/op</code> span highlighting</summary>
+<summary><strong><code>action</code> + <code>fuzzy</code></strong> — Held keys, hints, overrides, keycap <code>Parts()</code>, multi-step <code>Recorder</code>, <code>TriggerKeyUp</code> &amp; <code>0 B/op</code> highlights</summary>
 
 ```go
 package example
 
 import (
+	"encoding/json"
+	"time"
+
 	"github.com/Cyenoch/mygostack/action"
 	"github.com/Cyenoch/mygostack/fuzzy"
 	"github.com/egoist/mygo/style"
@@ -437,20 +440,43 @@ import (
 	"github.com/egoist/mygo/ui/command"
 )
 
-func setupCommands(filterText *ui.Signal[string], paletteState *command.State, label string, onSave, onInbox, onToggle func(action.ExecContext)) {
-	r := action.NewRegistry(action.RegistryOptions{WithoutRootObserver: true})
+func setupCommands(filterText *ui.Signal[string], paletteState *command.State, label string, persistedJSON []byte, onSave, onInbox, onPanStart, onPanEnd, onToggle func(action.ExecContext)) {
+	r := action.NewRegistry(action.RegistryOptions{
+		HintMode:            action.HintMatching,
+		HintDelay:           250 * time.Millisecond,
+		WithoutRootObserver: true,
+	})
 	r.RegisterAll(
-		action.Spec{ID: "save", Label: "Save", Category: "File", Shortcuts: []action.Chord{action.MustChord("Mod+S")}, Run: onSave},
+		action.Spec{ID: "save", Label: "Save", Category: "File", RequireReset: true, Shortcuts: []action.Chord{action.MustChord("Mod+S")}, Run: onSave},
 		action.Spec{ID: "goto.inbox", Label: "Go to Inbox", Category: "Navigate", Shortcuts: []action.Chord{action.MustChord("g i")}, Run: onInbox},
+		action.Spec{ID: "pan.start", Label: "Pan Start", Trigger: action.TriggerKeyDown, RequireReset: true, Shortcuts: []action.Chord{action.Single(0, ui.KeySpace)}, Run: onPanStart},
+		action.Spec{ID: "pan.end", Label: "Pan End", Trigger: action.TriggerKeyUp, Shortcuts: []action.Chord{action.Single(0, ui.KeySpace)}, Run: onPanEnd},
 		action.Spec{ID: "palette.toggle", Label: "Command Palette", Category: "View", Shortcuts: []action.Chord{action.MustChord("Mod+K")}, Run: onToggle},
 	)
+	var overrides map[action.ID][]action.Chord
+	if len(persistedJSON) > 0 && json.Unmarshal(persistedJSON, &overrides) == nil {
+		_ = r.ApplyOverrides(overrides)
+	}
 	for _, c := range r.Conflicts() {
 		_ = c
 	}
 
-	ui.Current().Root().ObserveInput(func(ev ui.InputEvent) { r.HandleInputEvent(ev) })
+	ui.Current().Root().ObserveInput(r.HandleInputEvent)
 	action.Mount(r)
 	action.UseScope(r, "workspace")
+
+	rec := action.UseRecorder(r, action.RecorderOptions{MaxSteps: 2, AutoCommit: true, AllowUnbind: true})
+	_ = r.IsKeyHeld(ui.KeySpace).Get()
+	_ = r.HeldModifiers().Get()
+	_ = r.HeldKeys().Get()
+	_ = r.HintVisible("save").Get()
+	_ = r.Binding("save").Get().ShowHint
+	if chords := r.Shortcuts("save"); len(chords) > 0 {
+		_ = chords[0].Parts()
+	}
+	ui.Button("Rebind Inbox").OnClick(func() { rec.Start("goto.inbox") })
+	ui.Button("Reset Save").OnClick(func() { r.ResetShortcuts("save") })
+	_, _ = json.Marshal(r.Overrides())
 
 	matcher := fuzzy.NewMatcher()
 	hl := style.Of(style.FontWeight(style.Semibold), style.TextColor(style.Palette.Accent))
