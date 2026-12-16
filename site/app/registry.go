@@ -1,5 +1,10 @@
 package app
 
+import (
+	"github.com/Cyenoch/mygoicons/lucide"
+	"github.com/egoist/mygo/ui"
+)
+
 // PackageLayer groups packages into the three architectural layers of MyGo Stack.
 type PackageLayer string
 
@@ -16,6 +21,8 @@ type PackageEntry struct {
 	Title            string
 	ImportPath       string
 	Layer            PackageLayer
+	Icon             *ui.SVG
+	Capability       string
 	Tagline          string
 	Summary          string
 	Keywords         string
@@ -33,7 +40,9 @@ func buildPackageCatalog() []*PackageEntry {
 			Title:      "query",
 			ImportPath: "github.com/Cyenoch/mygostack/query",
 			Layer:      LayerCoreTriad,
-			Tagline:    "Shared async cache, ref-counted singleflight, SWR views, and optimistic mutations.",
+			Icon:       lucide.RefreshCw(),
+			Capability: "Singleflight · SWR",
+			Tagline:    "Share requests and roll back optimistic updates.",
 			Summary:    "Typed query families with tag/predicate invalidation, KeepPreviousData placeholders, offline pausing, and atomic SetDataRollback mutations.",
 			Keywords:   "query cache singleflight swr invalidation tag optimistic mutation offline refetch",
 			Highlights: []string{
@@ -92,7 +101,9 @@ res.View(query.Render[Repo]{
 			Title:      "form",
 			ImportPath: "github.com/Cyenoch/mygostack/form",
 			Layer:      LayerCoreTriad,
-			Tagline:    "Windowless typed form FSM, 9 validators, reactive scopes, and server FieldErrors.",
+			Icon:       lucide.FileCheck2(),
+			Capability: "9 validators",
+			Tagline:    "Validate typed fields and cancel stale checks.",
 			Summary:    "Construct forms and fields without ui.Current(), bind lazily via FormField or BoundField, cancel in-flight async checks via Scope.ActiveWhen, and map 422 errors.",
 			Keywords:   "form validation field scope async trimmed email match submit usesubmit fielderrors",
 			Highlights: []string{
@@ -149,7 +160,9 @@ ui.Column().BaseStyle(s.Gap(12)).Children(func() {
 			Title:      "router",
 			ImportPath: "github.com/Cyenoch/mygostack/router",
 			Layer:      LayerCoreTriad,
-			Tagline:    "Type-safe declarative routing, search codecs, keep-alive hooks, and guards.",
+			Icon:       lucide.Route(),
+			Capability: "Typed URLs",
+			Tagline:    "Encode search params and guard navigation.",
 			Summary:    "Pointer-projected Path[P] and Search[S] codecs layered on ui.Router with Static > Param > Rest trie matching, NavPhase FSM, and Link hover preload.",
 			Keywords:   "router route search codec params layout guard blocker keepalive link preload",
 			Highlights: []string{
@@ -185,7 +198,9 @@ nav.View()`,
 			Title:      "db",
 			ImportPath: "github.com/Cyenoch/mygostack/db",
 			Layer:      LayerLocalData,
-			Tagline:    "Reactive local Collection, Hub/UseLive queries, Persist bindings, and sqltx.",
+			Icon:       lucide.Database(),
+			Capability: "Atomic writes",
+			Tagline:    "Keep local queries in sync across transactions.",
 			Summary:    "Zero-SQLite-pollution local state: immutable Collection[K, T] snapshots, typed Hub invalidation, cross-platform Persist[T], and optional db/sqltx.",
 			Keywords:   "db collection hub uselive persist openapp openmemory sqltx preferences storage",
 			Highlights: []string{
@@ -224,7 +239,9 @@ ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8)).Child
 			Title:      "fsm",
 			ImportPath: "github.com/Cyenoch/mygostack/fsm",
 			Layer:      LayerDX,
-			Tagline:    "Typed enum state machine with state-scoped context cancellation, Run workers, and After timers.",
+			Icon:       lucide.GitBranch(),
+			Capability: "State graph",
+			Tagline:    "Cancel work on state transitions.",
 			Summary:    "Build-time validated state transitions with automatic context.Context and timer cancellation on exit, Gen guards against stale async completions, and Mermaid export.",
 			Keywords:   "fsm state machine enum context cancel run after gen guard mermaid",
 			Highlights: []string{
@@ -270,7 +287,9 @@ ui.Button("Validate").Disabled(func() bool { return !m.Can(evValidate) }).
 			Title:      "action",
 			ImportPath: "github.com/Cyenoch/mygostack/action",
 			Layer:      LayerDX,
-			Tagline:    "Unified command registry, scope stack, dynamic chord trie, and IME-safe overlays.",
+			Icon:       lucide.Command(),
+			Capability: "IME-safe",
+			Tagline:    "Resolve keyboard shortcut conflicts.",
 			Summary:    "Define commands once to drive command palettes, menus, toolbars, conflict inspection, dynamic shortcut rebinding, multi-stroke chords, and IME composition guards.",
 			Keywords:   "action command registry shortcut chord conflict scope menu palette ime overlay",
 			Highlights: []string{
@@ -305,7 +324,9 @@ for _, c := range r.Conflicts() {
 			Title:      "fuzzy",
 			ImportPath: "github.com/Cyenoch/mygostack/fuzzy",
 			Layer:      LayerDX,
-			Tagline:    "Zero-alloc UTF-8 subsequence matcher with HighlightSpansInto and TextRange helpers.",
+			Icon:       lucide.Search(),
+			Capability: "0-alloc matching",
+			Tagline:    "Rank APIs and highlight matches.",
 			Summary:    "Two-phase tight-window + fzf-v2 bounded DP matcher with multi-term and cross-field matching, achieving 0 heap allocations per search pass.",
 			Keywords:   "fuzzy search match subsequence highlight spans textrange utf8 multi term cross field",
 			Highlights: []string{
@@ -348,7 +369,9 @@ ui.For(rankedItems.Get, func(it CatalogItem) string { return it.ID }, func(it Ca
 			Title:      "table",
 			ImportPath: "github.com/Cyenoch/mygostack/table",
 			Layer:      LayerDX,
-			Tagline:    "Memoized filtering, sorting, grouping/tree, faceting, pagination, and ui.Table layout.",
+			Icon:       lucide.Table2(),
+			Capability: "10k rows",
+			Tagline:    "Filter and resize without remounts.",
 			Summary:    "Orthogonal ColumnOption pipeline compiling fields once into filtering, multi-sort, grouping with aggregates, faceting, and pinned flex column layouts.",
 			Keywords:   "table grid sort filter group aggregate facet pagination columns layout",
 			Highlights: []string{
@@ -382,7 +405,9 @@ stacktable.Pagination(grid, kit.PaginationOptions{Label: "Pages"})`,
 			Title:      "selection",
 			ImportPath: "github.com/Cyenoch/mygostack/selection",
 			Layer:      LayerDX,
-			Tagline:    "Multi-selection, range anchor, 1D/2D keyboard navigation, and list reconciliation.",
+			Icon:       lucide.ListChecks(),
+			Capability: "Range selection",
+			Tagline:    "Keep selection and focus in sync.",
 			Summary:    "Zero-copy bridge over *ui.Set[K] and *ui.Signal[K] with BindFocus for zero-value keys, SyncItems list reconciliation, and CheckState tri-state calculation.",
 			Keywords:   "selection multi select range anchor keyboard navigation focus list sync",
 			Highlights: []string{
@@ -418,7 +443,9 @@ ui.Column().OnKey(sel.OnKey(openItem)).Children(func() {
 			Title:      "history",
 			ImportPath: "github.com/Cyenoch/mygostack/history",
 			Layer:      LayerDX,
-			Tagline:    "Snapshot and command undo/redo with monotonic savepoints and merge windows.",
+			Icon:       lucide.History(),
+			Capability: "Savepoints",
+			Tagline:    "Merge edits and undo changes.",
 			Summary:    "Choose Stack[S] for immutable snapshot undo/redo or Commands for forward/inverse operations, with exact IsDirty() tracking across truncation and eviction.",
 			Keywords:   "history undo redo stack commands savepoint dirty merge window transaction",
 			Highlights: []string{
@@ -454,7 +481,9 @@ ui.Show(h.DirtySignal().Get, func() { ui.Text("* Unsaved") })`,
 			Title:      "pace",
 			ImportPath: "github.com/Cyenoch/mygostack/pace",
 			Layer:      LayerDX,
-			Tagline:    "Deterministic Debouncer, Throttler, RateLimiter, AsyncQueuer, and Batcher.",
+			Icon:       lucide.Activity(),
+			Capability: "Pulse timeline",
+			Tagline:    "Debounce or throttle event bursts.",
 			Summary:    "Five timing and concurrency primitives wired to ContextClock(ui.Current()) or ManualClock so ui.Tester.Advance drives every timer deterministically.",
 			Keywords:   "pace debounce throttle rate limit async queue batcher clock timer",
 			Highlights: []string{

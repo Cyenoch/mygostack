@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/Cyenoch/mygoicons/lucide"
 	"github.com/Cyenoch/mygostack/router"
 	kit "github.com/Cyenoch/mygoui"
 	s "github.com/egoist/mygo/style"
@@ -64,7 +65,6 @@ func renderRouterPlayground(state *SiteState) {
 	preserveOrder := ui.NewSignal(true)
 	safeComma := ui.NewSignal(true)
 	rawDecodeInput := ui.NewSignal("cat=wasm,core,wasm,invalid!&q=%20hello%20world%20")
-	decodeErrSig := ui.NewSignal("")
 
 	activeCodec := func() router.SearchCodec[demoSearch] {
 		return buildDemoSearchCodec(preserveOrder.Get(), safeComma.Get())
@@ -87,6 +87,22 @@ func renderRouterPlayground(state *SiteState) {
 		return codec.EncodeQuery(decoded)
 	}
 
+	type decodedQuery struct {
+		value demoSearch
+		err   string
+	}
+	decode := ui.NewMemo(func() decodedQuery {
+		vals, err := url.ParseQuery(strings.TrimPrefix(strings.TrimSpace(rawDecodeInput.Get()), "?"))
+		if err != nil {
+			return decodedQuery{err: err.Error()}
+		}
+		codec := activeCodec()
+		if err := codec.Err(); err != nil {
+			return decodedQuery{err: err.Error()}
+		}
+		return decodedQuery{value: codec.Decode(router.NewQueryReader(vals))}
+	})
+
 	// 2. Isolated memory Navigator + LeaveGuard
 	inboxRoute := router.Route("demo-inbox", router.Path[router.NoParams]().Lit("inbox"))
 	noteRoute := router.Route("demo-note", router.IntPath("/notes/:id"))
@@ -95,35 +111,61 @@ func renderRouterPlayground(state *SiteState) {
 	dirty := ui.NewSignal(false)
 	navEvents := ui.NewSignal(0)
 	historyTrace := newLogBuffer("/inbox")
-	var activeBlocker *router.Blocker
-	blockerActive := ui.NewSignal(false)
 
 	demoTree, err := router.NewTree(
 		router.Node(inboxRoute, func(rc *router.Context[router.NoParams, router.NoSearch]) {
-			ui.Text("Inbox Page (/inbox)").BaseStyle(s.FontSize(13), s.FontWeight(kit.TypeScale.LabelWeight))
+			ui.Column().BaseStyle(s.Width(s.Fill), s.Gap(10), s.Padding(16)).Children(func() {
+				ui.Text("Inbox Page (/inbox)").BaseStyle(s.FontSize(16), s.FontWeight(kit.TypeScale.HeadingWeight))
+				sectionLabel("Deployment review · 1 new note")
+				kit.Button("Open Note #42", kit.ButtonOptions{Variant: kit.Secondary, Size: kit.Small, Override: kit.Override{Trailing: func() { ui.Icon(lucide.ArrowRight()).BaseStyle(s.Size(14)).AccessHidden(true) }}}).OnClick(func() { rc.Nav.Push(noteRoute.To(42)) })
+			})
 		}),
 		router.Node(noteRoute, func(rc *router.Context[int, router.NoSearch]) {
 			blocker := router.UseLeaveGuard(rc, dirty.Get)
-			activeBlocker = blocker
-			ui.Watch(blocker.BlockedReader().Get, func(blocked, _ bool) {
-				blockerActive.Set(blocked)
+			ui.Watch(blocker.IsBlocked, func(blocked, _ bool) {
 				if blocked {
 					logs.Add("UseLeaveGuard blocked navigation (unsaved changes)")
 				}
 			})
-			ui.Column().BaseStyle(s.Gap(4)).Children(func() {
-				ui.Text(fmt.Sprintf("Note Editor (/notes/%d)", rc.Params)).
-					BaseStyle(s.FontSize(13), s.FontWeight(kit.TypeScale.LabelWeight))
-				ui.Text(func() string {
-					if dirty.Get() {
-						return "Leave Guard: ARMED (navigation blocked)"
-					}
-					return "Leave Guard: clear"
-				}).BaseStyle(s.FontSize(11)).Style(s.TextColor(func() s.Color { return tokens().TextSecondary }))
+			ui.Box().BaseStyle(s.Width(s.Fill), s.Height(172)).Children(func() {
+				ui.Column().BaseStyle(s.Width(s.Fill), s.Padding(16), s.Gap(12)).Hidden(blocker.IsBlocked).Children(func() {
+					ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Align(s.Center)).Children(func() {
+						ui.Text(fmt.Sprintf("Note Editor (/notes/%d)", rc.Params)).BaseStyle(s.FontSize(14), s.FontWeight(kit.TypeScale.HeadingWeight), s.SingleLine(true), s.MinWidth(0))
+						fixedBadge(func() string {
+							if dirty.Get() {
+								return "GUARD ARMED"
+							}
+							return "GUARD OFF"
+						}, 106, kit.BadgeOptions{Size: kit.Small, Pill: true, Tone: kit.BadgeInfo})
+					})
+					sectionLabel("Deployment review")
+					kit.Switch(dirty, "Unsaved Changes", kit.CheckOptions{}).Label("Unsaved Changes (Blocks leaving /notes/42)")
+				})
+				ui.Show(blocker.IsBlocked, func() {
+					ui.Column().BaseStyle(s.Width(s.Fill), s.Height(172), s.Padding(10), s.Align(s.Center), s.Justify(s.Center), s.Gap(10), s.Radius(10)).Style(s.Background(func() s.Color { return tokens().Warning.Alpha(.08) })).Children(func() {
+						ui.Text("Navigation blocked by UseLeaveGuard").BaseStyle(s.FontSize(13), s.FontWeight(kit.TypeScale.HeadingWeight))
+						ui.Text("Unsaved changes on /notes/42").BaseStyle(s.FontSize(12))
+						ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Gap(8)).Children(func() {
+							kit.Button("Stay", kit.ButtonOptions{Variant: kit.Secondary, Size: kit.Small}).Label("Stay on Page").OnClick(func() {
+								blocker.Reset()
+								logs.Add("Blocker.Reset() canceled navigation")
+							})
+							kit.Button("Discard & Leave", kit.ButtonOptions{Variant: kit.Danger, Size: kit.Small}).Label("Proceed Anyway").OnClick(func() {
+								dirty.Set(false)
+								blocker.Proceed()
+								logs.Add("Blocker.Proceed() committed pending navigation")
+							})
+						})
+					})
+				})
 			})
 		}),
 		router.Node(settingsRoute, func(rc *router.Context[router.NoParams, router.NoSearch]) {
-			ui.Text("Settings Page (/settings)").BaseStyle(s.FontSize(13), s.FontWeight(kit.TypeScale.LabelWeight))
+			ui.Column().BaseStyle(s.Width(s.Fill), s.Padding(16), s.Gap(10)).Children(func() {
+				ui.Text("Settings Page (/settings)").BaseStyle(s.FontSize(16), s.FontWeight(kit.TypeScale.HeadingWeight))
+				sectionLabel("Memory history")
+				kit.Button("Replace with Inbox", kit.ButtonOptions{Size: kit.Small, Variant: kit.Secondary}).OnClick(func() { rc.Nav.Replace(inboxRoute.Target()) })
+			})
 		}),
 	)
 	if err != nil {
@@ -147,19 +189,53 @@ func renderRouterPlayground(state *SiteState) {
 
 	allCats := []string{"core", "dx", "data", "ui", "wasm"}
 
+	querySuffix := func() string {
+		if q := canonicalQuery(); q != "" {
+			return "?" + q
+		}
+		return ""
+	}
+	address := func() string { return "app://mygostack" + demoNav.Location() + querySuffix() }
 	playgroundSplit(
 		func() {
-			surfaceCard("SearchCodec Builder & Isolated Memory Router", "Test StrNorm, StrCSV Sort/Dedupe/Filter, PreserveOrder, SafeChars, malformed decode, and UseLeaveGuard.", nil, func() {
-				// SearchCodec Controls
-				ui.Column().BaseStyle(s.Width(s.Fill), s.Gap(10)).Children(func() {
-					kit.TextInput(queryText, kit.InputOptions{
-						Label:       "Search query",
-						Placeholder: "Search query...",
+			playgroundStage("SearchCodec Builder & Isolated Memory Router", "", nil, func() {
+				ui.Column().BaseStyle(s.Width(s.Fill), s.Gap(6), s.Padding(6), s.Radius(12)).Style(s.Background(func() s.Color { return tokens().SurfaceMuted })).Children(func() {
+					ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Align(s.Center), s.Width(s.Fill), s.Gap(4)).Children(func() {
+						for _, item := range []struct {
+							label string
+							icon  *ui.SVG
+							click func()
+						}{{"Back", lucide.ArrowLeft(), demoNav.Back}, {"Forward", lucide.ArrowRight(), demoNav.Forward}, {"Replace /settings", lucide.Settings(), func() { demoNav.Replace(settingsRoute.Target()) }}} {
+							kit.Button("", kit.ButtonOptions{Variant: kit.Ghost, Size: kit.Small, Override: kit.Override{Content: kit.Slot{Render: func() ui.Element {
+								return ui.Icon(item.icon).BaseStyle(s.Size(16)).AccessHidden(true)
+							}}}}).Style(s.MinWidth(30), s.Width(30), s.Padding(0)).Label(item.label).Tooltip(item.label).OnClick(item.click)
+						}
+						ui.ButtonBase().Label("Copy address").Tooltip(address).OnClick(func() {
+							ui.Current().WriteClipboard(ui.Untrack(address))
+							logs.Add("Copied preview URL")
+						}).BaseStyle(s.Direction(s.Horizontal), s.Grow(1), s.MinWidth(0), s.Height(32), s.Radius(8), s.Align(s.Center), s.Padding(0, 8), s.FontSize(12), s.Font("monospace")).Style(s.Background(func() s.Color { return tokens().Surface })).Children(func() {
+							ui.Text("app://mygostack").BaseStyle(s.SingleLine(true), s.NoShrink(true)).Style(s.TextColor(func() s.Color { return tokens().TextMuted })).Hidden(isPhone)
+							ui.Text(demoNav.Location).BaseStyle(s.SingleLine(true), s.NoShrink(true), s.FontWeight(kit.TypeScale.HeadingWeight)).Style(s.TextColor(func() s.Color { return tokens().Accent }))
+							ui.Text(querySuffix).BaseStyle(s.SingleLine(true), s.MinWidth(0), s.Grow(1))
+							ui.Icon(lucide.Copy()).BaseStyle(s.Size(13), s.NoShrink(true)).AccessHidden(true)
+						})
 					})
-
-					ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Align(s.Center), s.Wrap(true), s.Gap(6)).Children(func() {
-						ui.Text("CSV Categories (cat):").BaseStyle(s.FontSize(kit.TypeScale.XS), s.FontWeight(kit.TypeScale.LabelWeight)).
-							Style(s.TextColor(func() s.Color { return tokens().TextMuted }))
+					ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(4)).Children(func() {
+						for _, target := range []router.Target{inboxRoute.Target(), noteRoute.To(42), settingsRoute.Target()} {
+							kit.Button(target.Path(), kit.ButtonOptions{Variant: kit.Ghost, Size: kit.Small}).Label("Push "+target.Path()).Style(s.Grow(1), s.MinWidth(0), s.Padding(0, 4), s.FontSize(12), s.Background(func() s.Color {
+								if demoNav.Location() == target.Path() {
+									return tokens().Surface
+								}
+								return s.Transparent
+							})).OnClick(func() { demoNav.Push(target) })
+						}
+					})
+					ui.Box().BaseStyle(s.Width(s.Fill), s.Height(172), s.Radius(10), s.Overflow(s.Clip)).Style(s.Background(func() s.Color { return tokens().Surface })).Children(func() { demoNav.View() })
+				})
+				ui.Column().BaseStyle(s.Width(s.Fill), s.Gap(8)).Children(func() {
+					ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(6), s.Align(s.Center), s.Wrap(true)).Children(func() {
+						sectionLabel("SearchCodec")
+						kit.TextInput(queryText, kit.InputOptions{Label: "Search query", Placeholder: "Search query…", Style: []s.Attr{s.Grow(1), s.Basis(100), s.MinWidth(96)}})
 						for _, cat := range allCats {
 							c := cat
 							checked := func() bool { return slices.Contains(selectedCats.Get(), c) }
@@ -189,8 +265,8 @@ func renderRouterPlayground(state *SiteState) {
 					})
 
 					ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Align(s.Center), s.Wrap(true), s.Gap(12)).Children(func() {
-						kit.Switch(preserveOrder, "Preserve Param Order", kit.CheckOptions{})
-						kit.Switch(safeComma, "Keep Commas Unescaped", kit.CheckOptions{})
+						kit.Switch(preserveOrder, "Preserve Order", kit.CheckOptions{}).Label("Preserve Param Order")
+						kit.Switch(safeComma, "Safe Commas", kit.CheckOptions{}).Label("Keep Commas Unescaped")
 					})
 
 					// Raw query decode tester (including malformed %ZZ)
@@ -198,24 +274,16 @@ func renderRouterPlayground(state *SiteState) {
 						kit.TextInput(rawDecodeInput, kit.InputOptions{
 							Label:       "Raw query string",
 							Placeholder: "e.g. cat=wasm,core,bad!&q=%ZZ",
-							Style:       []s.Attr{s.Grow(1), s.MinWidth(180)},
+							Style:       []s.Attr{s.Grow(1), s.Basis(130), s.MinWidth(120)},
 						})
 						kit.Button("Decode Raw", kit.ButtonOptions{Variant: kit.Secondary, Size: kit.Small}).
 							OnClick(func() {
-								raw := strings.TrimPrefix(strings.TrimSpace(rawDecodeInput.Peek()), "?")
-								vals, parseErr := url.ParseQuery(raw)
-								if parseErr != nil {
-									decodeErrSig.Set(parseErr.Error())
-									logs.Add("url.ParseQuery error: " + parseErr.Error())
+								result := decode.Peek()
+								if result.err != "" {
+									logs.Add("url.ParseQuery error: " + result.err)
 									return
 								}
-								codec := buildDemoSearchCodec(preserveOrder.Peek(), safeComma.Peek())
-								if codec.Err() != nil {
-									decodeErrSig.Set(codec.Err().Error())
-									return
-								}
-								decodeErrSig.Set("")
-								parsed := codec.Decode(router.NewQueryReader(vals))
+								parsed := result.value
 								queryText.Set(parsed.Query)
 								if parsed.Cats == "" {
 									selectedCats.Set(nil)
@@ -224,86 +292,24 @@ func renderRouterPlayground(state *SiteState) {
 								}
 								logs.Add(fmt.Sprintf("Decoded -> Query=%q Cats=%q", parsed.Query, parsed.Cats))
 							})
-						kit.Button("Test Malformed %ZZ", kit.ButtonOptions{Variant: kit.Ghost, Size: kit.Small}).
+						kit.Button("Test %ZZ", kit.ButtonOptions{Variant: kit.Ghost, Size: kit.Small}).Label("Test Malformed %ZZ").
 							OnClick(func() {
 								rawDecodeInput.Set("q=%ZZ&cat=dx")
-								_, parseErr := url.ParseQuery("q=%ZZ&cat=dx")
-								if parseErr != nil {
-									decodeErrSig.Set(parseErr.Error())
-									logs.Add("Malformed query caught safely: " + parseErr.Error())
-								}
+								logs.Add("Malformed query caught safely: " + decode.Peek().err)
 							})
 					})
 
-					ui.DynamicOn(decodeErrSig.Get, func(msg string) {
-						if msg != "" {
-							kit.Alert("Decode Error", kit.NoticeOptions{
-								Tone:        kit.ErrorTone,
-								Description: msg,
-							})
+					statusBanner(36, func() kit.NoticeTone {
+						if decode.Get().err != "" {
+							return kit.ErrorTone
 						}
-					})
-				})
-
-				kit.Separator()
-
-				// Isolated Navigator Controls + Embedded View
-				ui.Column().BaseStyle(s.Width(s.Fill), s.Gap(10)).Children(func() {
-					ui.Text("Isolated Memory Navigator & UseLeaveGuard").
-						BaseStyle(s.FontSize(kit.TypeScale.SM), s.FontWeight(kit.TypeScale.LabelWeight)).
-						Style(s.TextColor(func() s.Color { return tokens().Foreground }))
-
-					ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Align(s.Center), s.Wrap(true), s.Gap(6)).Children(func() {
-						kit.Button("Push /inbox", kit.ButtonOptions{Variant: kit.Secondary, Size: kit.Small}).
-							OnClick(func() { demoNav.Push(inboxRoute.Target()) })
-						kit.Button("Push /notes/42", kit.ButtonOptions{Variant: kit.Secondary, Size: kit.Small}).
-							OnClick(func() { demoNav.Push(noteRoute.To(42)) })
-						kit.Button("Push /settings", kit.ButtonOptions{Variant: kit.Secondary, Size: kit.Small}).
-							OnClick(func() { demoNav.Push(settingsRoute.Target()) })
-						kit.Button("Replace /settings", kit.ButtonOptions{Variant: kit.Ghost, Size: kit.Small}).
-							OnClick(func() { demoNav.Replace(settingsRoute.Target()) })
-						kit.Button("Back", kit.ButtonOptions{Variant: kit.Ghost, Size: kit.Small}).
-							OnClick(func() { demoNav.Back() })
-						kit.Button("Forward", kit.ButtonOptions{Variant: kit.Ghost, Size: kit.Small}).
-							OnClick(func() { demoNav.Forward() })
-					})
-
-					kit.Switch(dirty, "Unsaved Changes (Blocks leaving /notes/42)", kit.CheckOptions{})
-
-					ui.Show(blockerActive.Get, func() {
-						kit.Alert("Navigation blocked by UseLeaveGuard", kit.NoticeOptions{
-							Tone:        kit.WarningTone,
-							Description: "Unsaved changes guard is active on /notes/42.",
-						})
-						ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Gap(8)).Children(func() {
-							kit.Button("Proceed Anyway", kit.ButtonOptions{Variant: kit.Danger, Size: kit.Small}).
-								OnClick(func() {
-									if activeBlocker != nil {
-										dirty.Set(false)
-										activeBlocker.Proceed()
-										logs.Add("Blocker.Proceed() committed pending navigation")
-									}
-								})
-							kit.Button("Stay on Page", kit.ButtonOptions{Variant: kit.Secondary, Size: kit.Small}).
-								OnClick(func() {
-									if activeBlocker != nil {
-										activeBlocker.Reset()
-										logs.Add("Blocker.Reset() canceled navigation")
-									}
-								})
-						})
-					})
-
-					// Embedded isolated router viewport
-					ui.Column().
-						BaseStyle(s.Width(s.Fill), s.Height(78), s.Padding(12), s.Radius(12), s.BorderWidth(1)).
-						Style(s.Dynamic(func() s.Attr {
-							t := tokens()
-							return s.Of(s.Background(t.SurfaceMuted), s.BorderColor(t.Border))
-						})).
-						Children(func() {
-							demoNav.View()
-						})
+						return kit.SuccessTone
+					}, func() string {
+						if err := decode.Get().err; err != "" {
+							return "Decode Error · " + err
+						}
+						return "Decoded cleanly"
+					}, nil)
 				})
 			})
 		},
@@ -325,24 +331,13 @@ func renderRouterPlayground(state *SiteState) {
 				})
 
 				ui.Column().BaseStyle(s.Width(s.Fill), s.Gap(4)).Children(func() {
-					ui.Text("Canonical EncodeQuery").BaseStyle(s.FontSize(11), s.FontWeight(kit.TypeScale.LabelWeight)).
-						Style(s.TextColor(func() s.Color { return tokens().TextMuted }))
-					ui.Text(func() string {
-						q := canonicalQuery()
-						if q == "" {
-							return "(empty query)"
-						}
-						return "?" + q
-					}).BaseStyle(s.FontSize(12), s.Font("monospace")).
-						Style(s.TextColor(func() s.Color { return tokens().Accent }))
-				})
-
-				ui.Column().BaseStyle(s.Width(s.Fill), s.Gap(4)).Children(func() {
-					ui.Text("History Trace").BaseStyle(s.FontSize(11), s.FontWeight(kit.TypeScale.LabelWeight)).
-						Style(s.TextColor(func() s.Color { return tokens().TextMuted }))
-					ui.For(historyTrace.Reader().Get, func(e logEntry) int { return e.ID }, func(e logEntry) {
-						ui.Text(e.Text).BaseStyle(s.FontSize(11), s.Font("monospace")).
-							Style(s.TextColor(func() s.Color { return tokens().TextSecondary }))
+					sectionLabel("History Trace")
+					scrollWell("History Trace", 96, func() {
+						ui.Column().BaseStyle(s.Width(s.Fill), s.Gap(4), s.Padding(8), s.FontFeatures("tnum")).Children(func() {
+							ui.For(historyTrace.Reader().Get, func(e logEntry) int { return e.ID }, func(e logEntry) {
+								ui.Text(fmt.Sprintf("#%02d  %s", e.ID, e.Text)).BaseStyle(s.SingleLine(true), s.FontSize(12), s.Font("monospace")).Style(s.TextColor(func() s.Color { return tokens().TextSecondary }))
+							})
+						})
 					})
 				})
 			}, logs)

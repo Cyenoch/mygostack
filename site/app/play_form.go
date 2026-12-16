@@ -21,6 +21,12 @@ func renderFormPlayground(state *SiteState) {
 	var closed atomic.Bool
 	logs := newLogBuffer("Initialized form.Form (AutoRebase: true)")
 	needsBilling := ui.NewSignal(true)
+	vatCanceled := ui.NewSignal(false)
+	ui.Watch(vatCanceled.Get, func(show, _ bool) {
+		if show {
+			ui.OnCleanup(window.After(2*time.Second, func() { vatCanceled.Set(false) }))
+		}
+	})
 	simulate422 := ui.NewSignal(false)
 
 	postUI := func(fn func()) {
@@ -112,7 +118,12 @@ func renderFormPlayground(state *SiteState) {
 			select {
 			case <-timer.C:
 			case <-ctx.Done():
-				postUI(func() { logs.Add("async VAT verification canceled by Scope.ActiveWhen") })
+				postUI(func() {
+					if !needsBilling.Peek() {
+						vatCanceled.Set(true)
+						logs.Add("async VAT verification canceled by Scope.ActiveWhen")
+					}
+				})
 				return "", ctx.Err()
 			}
 			if len(trimmed) < 5 {
@@ -128,10 +139,6 @@ func renderFormPlayground(state *SiteState) {
 	})
 
 	submit := f.UseSubmit(func() func(context.Context) error {
-		hVal := strings.TrimSpace(handleField.Peek())
-		eVal := strings.TrimSpace(emailField.Peek())
-		vVal := strings.TrimSpace(vatField.Peek())
-		billingOn := needsBilling.Peek()
 		fail422 := simulate422.Peek()
 		return func(ctx context.Context) error {
 			timer := time.NewTimer(90 * time.Millisecond)
@@ -146,10 +153,6 @@ func renderFormPlayground(state *SiteState) {
 					"handle": "Server rejected handle (422 FieldErrors)",
 				}
 			}
-			_ = hVal
-			_ = eVal
-			_ = vVal
-			_ = billingOn
 			return nil
 		}
 	})
@@ -167,70 +170,98 @@ func renderFormPlayground(state *SiteState) {
 		return true
 	}
 
-	isValidating := func() bool {
-		if handleField.Phase() == form.FieldValidating {
-			return true
-		}
-		return needsBilling.Get() && vatField.Phase() == form.FieldValidating
+	inactive := func() bool { return !needsBilling.Get() }
+	field := func(label, placeholder, hint string, f *form.Field[string]) {
+		stableBoundField(label, f, hint, func() {
+			ui.Show(func() bool { return f.Phase() == form.FieldValidating }, func() {
+				kit.SpinnerWith(kit.Small, "Validating")
+			})
+			fixedBadge(func() string {
+				if f == vatField && inactive() {
+					if vatCanceled.Get() {
+						return "In-flight VAT ctx.Done() canceled!"
+					}
+					return "Skipped"
+				}
+				st := f.Status()
+				switch st.Phase {
+				case form.FieldDebouncing, form.FieldValidating:
+					return "Checking…"
+				case form.FieldValid:
+					if f == handleField {
+						return "Available"
+					}
+				case form.FieldInvalid:
+					if st.Source == form.ErrorAsync && f == handleField {
+						return "Taken"
+					}
+				}
+				return st.Phase.String()
+			}, 92, kit.BadgeOptions{Size: kit.Small, Pill: true, Override: kit.Override{Style: []s.Attr{s.Dynamic(func() s.Attr {
+				t := tokens()
+				color := t.TextMuted
+				switch f.Phase() {
+				case form.FieldValidating, form.FieldDebouncing:
+					color = t.Info
+				case form.FieldInvalid:
+					color = t.Danger
+				case form.FieldValid:
+					color = t.Success
+				}
+				if f == vatField && inactive() {
+					color = t.Warning
+				}
+				return s.Of(s.Background(color.Alpha(.1)), s.TextColor(color))
+			})}}})
+		}, func(sig *ui.Signal[string]) {
+			input := kit.TextInput(sig, kit.InputOptions{Label: label + " input", Placeholder: placeholder, Style: []s.Attr{s.Width(s.Fill)}})
+			if f == vatField {
+				input.Disabled(inactive)
+			}
+		})
 	}
 
 	playgroundSplit(
 		func() {
-			surfaceCard("Typed Form & Scoped Async Validation", `Try typing "admin" or "taken" in Handle, or toggle Billing OFF mid-VAT-check to cancel in-flight validation.`, nil, func() {
-				ui.Form(func() {
-					ui.Column().BaseStyle(s.Width(s.Fill), s.Gap(12), s.MinWidth(0)).Children(func() {
-						kit.BoundField("Handle", handleField, `Trimmed + Required + MinLen(3) + Async ("admin"/"taken" rejected)`, func(sig *ui.Signal[string]) {
-							kit.TextInput(sig, kit.InputOptions{
-								Label:       "Handle input",
-								Placeholder: "Try 'admin', 'taken', or 'gopher'",
-							})
+			playgroundStage("Typed Form & Scoped Async Validation", "", nil, func() {
+				ui.Column().BaseStyle(s.Width(s.Fill), s.Gap(8), s.MinWidth(0)).Children(func() {
+					field("Handle", "Try admin, taken, or gopher", "At least 3 characters · checks availability", handleField)
+					field("Email", "dev@example.com", "Leading and trailing spaces are trimmed", emailField)
+					ui.Column().BaseStyle(s.Width(s.Fill), s.Height(134), s.Gap(4), s.Justify(s.Center), s.Radius(12)).
+						Style(s.Background(func() s.Color {
+							if inactive() {
+								return tokens().SurfaceMuted
+							}
+							return tokens().Accent.Alpha(.05)
+						})).Children(func() {
+						ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+							kit.Switch(needsBilling, "Billing Scope", kit.CheckOptions{}).Label("Enable Billing Scope").OnChange(func() { vatCanceled.Set(false) })
+							sectionLabel("Scope.ActiveWhen").Hidden(isPhone)
+							fixedBadge(func() string {
+								if inactive() {
+									return "CANCELED & SKIPPED"
+								}
+								return "ACTIVE"
+							}, 146, kit.BadgeOptions{Tone: kit.BadgeInfo, Pill: true, Size: kit.Small}).Style(s.When(inactive, s.Opacity(.65)))
 						})
-
-						kit.BoundField("Email", emailField, "Trimmed + Required + Email", func(sig *ui.Signal[string]) {
-							kit.TextInput(sig, kit.InputOptions{
-								Label:       "Email input",
-								Placeholder: "dev@example.com",
-							})
+						field("VAT ID", "EU12345", "Billing only · 240 ms verification", vatField)
+					})
+					ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Width(s.Fill), s.Align(s.Center), s.Wrap(true), s.Gap(8)).Children(func() {
+						kit.ConfirmMorph("Save Changes", submit, kit.ConfirmMorphOptions{
+							ConfirmLabel: "Confirm Save", PendingLabel: "Saving…", DoneLabel: "Saved", ErrorLabel: "Check Errors", Size: kit.Small,
+							Style: []s.Attr{s.MinWidth(212), s.Justify(s.Center)},
 						})
-
-						ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Width(s.Fill), s.Wrap(true), s.Gap(10)).Children(func() {
-							kit.Switch(needsBilling, "Enable Billing Scope", kit.CheckOptions{})
-							kit.Switch(simulate422, "Simulate Server 422 Error", kit.CheckOptions{})
+						kit.Button("Test Async VAT", kit.ButtonOptions{Variant: kit.Secondary, Size: kit.Small}).Style(s.FontSize(12), s.Padding(0, 8)).Label("Start Async VAT Check").Disabled(inactive).OnClick(func() {
+							vatField.Set("EU99887")
+							vatField.Validate()
 						})
-
-						kit.BoundField("VAT ID", vatField, "Active only when Billing scope is ON (240ms async check)", func(sig *ui.Signal[string]) {
-							kit.TextInput(sig, kit.InputOptions{
-								Label:       "VAT ID input",
-								Placeholder: "EU12345",
-							})
-						}).Hidden(func() bool { return !needsBilling.Get() })
-
-						ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Align(s.Center), s.Wrap(true), s.Gap(8)).Children(func() {
-							kit.ConfirmMorph("Save Changes", submit, kit.ConfirmMorphOptions{
-								Prompt:       "Save changes?",
-								ConfirmLabel: "Confirm Save",
-								PendingLabel: "Saving...",
-								DoneLabel:    "Saved",
-								ErrorLabel:   "Check Errors",
-							})
-
-							kit.Button("Start Async VAT Check", kit.ButtonOptions{
-								Variant: kit.Secondary,
-								Size:    kit.Small,
-							}).Disabled(func() bool { return !needsBilling.Get() }).OnClick(func() {
-								vatField.Set("EU99887")
-								vatField.Validate()
-							})
-
-							kit.Button("Reset", kit.ButtonOptions{
-								Variant: kit.Ghost,
-								Size:    kit.Small,
-							}).OnClick(func() {
-								f.Reset()
-								logs.Add("f.Reset() restored baseline values")
-							})
+						kit.Switch(simulate422, "Simulate 422", kit.CheckOptions{}).Label("Simulate Server 422 Error")
+						kit.Button("Reset", kit.ButtonOptions{Variant: kit.Ghost, Size: kit.Small}).Style(s.Padding(0, 6)).OnClick(func() {
+							f.Reset()
+							logs.Add("f.Reset() restored baseline values")
 						})
 					})
+					ui.Text(f.FormError).BaseStyle(s.Height(20), s.FontSize(12), s.SingleLine(true), s.Width(s.Fill)).Style(s.TextColor(func() s.Color { return tokens().Danger })).Tooltip(f.FormError)
 				})
 			})
 		},
@@ -253,33 +284,31 @@ func renderFormPlayground(state *SiteState) {
 					})
 				})
 
-				ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Wrap(true), s.Gap(6)).Children(func() {
-					kit.BadgeWith(func() string {
-						if isValidating() {
-							return "Validating..."
-						}
-						return "Validators Idle"
-					}, kit.BadgeOptions{Tone: kit.BadgeInfo, Dot: true, Pill: true})
-
-					kit.BadgeWith(func() string {
-						if needsBilling.Get() {
-							return "Scopes: root, billing"
-						}
-						return "Scopes: root (billing off)"
-					}, kit.BadgeOptions{Tone: kit.BadgeNeutral, Pill: true})
-
-					kit.BadgeWith(func() string {
-						return "Handle: " + handleField.Phase().String()
-					}, kit.BadgeOptions{Tone: kit.BadgeNeutral, Pill: true})
-
-					kit.BadgeWith(func() string {
-						return "VAT: " + vatField.Phase().String()
-					}, kit.BadgeOptions{Tone: kit.BadgeNeutral, Pill: true})
-				})
-
-				ui.Show(func() bool { return f.FormError() != "" }, func() {
-					ui.Text(f.FormError).BaseStyle(s.FontSize(kit.TypeScale.XS)).
-						Style(s.TextColor(func() s.Color { return tokens().Danger }))
+				ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Width(s.Fill), s.Wrap(true), s.Gap(6)).Children(func() {
+					for _, item := range []struct {
+						label string
+						value func() string
+					}{
+						{"Handle", func() string { return handleField.Phase().String() }},
+						{"Email", func() string { return emailField.Phase().String() }},
+						{"VAT ID", func() string {
+							if inactive() {
+								return "Skipped"
+							}
+							return vatField.Phase().String()
+						}},
+						{"Billing", func() string {
+							if inactive() {
+								return "Inactive"
+							}
+							return "Active"
+						}},
+					} {
+						ui.Column().BaseStyle(s.Basis(s.Percent(45)), s.Grow(1), s.Gap(4), s.Align(s.Center)).Children(func() {
+							sectionLabel(item.label)
+							fixedBadge(item.value, 104, kit.BadgeOptions{Pill: true, Size: kit.Small})
+						})
+					}
 				})
 			}, logs)
 		},
@@ -289,5 +318,5 @@ func renderFormPlayground(state *SiteState) {
 
 type demoFieldErrorMap map[string]string
 
-func (e demoFieldErrorMap) Error() string               { return "422 Unprocessable Entity" }
+func (e demoFieldErrorMap) Error() string                  { return "422 Unprocessable Entity" }
 func (e demoFieldErrorMap) FieldErrors() map[string]string { return e }

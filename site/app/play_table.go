@@ -2,7 +2,9 @@ package app
 
 import (
 	"fmt"
-	"sync/atomic"
+	"time"
+
+	"github.com/Cyenoch/mygoicons/lucide"
 
 	"github.com/Cyenoch/mygostack/table"
 	kit "github.com/Cyenoch/mygoui"
@@ -44,9 +46,6 @@ func renderTablePlayground(state *SiteState) {
 	window := ui.Current()
 	tokens := kit.CurrentTokens()
 
-	var closed atomic.Bool
-	ui.OnCleanup(func() { closed.Store(true) })
-
 	rows100 := generateTenantRows(100)
 	rows10k := generateTenantRows(10000)
 
@@ -69,7 +68,7 @@ func renderTablePlayground(state *SiteState) {
 	savedReordered := false
 	savedWideMRR := false
 	savedAvailable := ui.NewSignal(false)
-	var mountCount atomic.Int64
+	var mountCount int
 	mountCountSig := ui.NewSignal(0)
 	logs := newLogBuffer("Mounted 100 rows with ColumnLayout + GlobalFilter + Faceting")
 
@@ -101,9 +100,24 @@ func renderTablePlayground(state *SiteState) {
 		table.RowSelection(),
 	)
 
+	flash := ui.NewSignal(kit.BadgeNeutral)
+	var stopFlash func()
+	pulse := func(tone kit.BadgeTone) {
+		if stopFlash != nil {
+			stopFlash()
+		}
+		flash.Set(tone)
+		stopFlash = window.After(1600*time.Millisecond, func() { flash.Set(kit.BadgeNeutral) })
+	}
+	ui.OnCleanup(func() {
+		if stopFlash != nil {
+			stopFlash()
+		}
+	})
 	statusFacets := table.Facet(m, statusField)
 	ui.Watch(m.ColumnsVersion().Get, func(v, prev uint64) {
 		if v > prev {
+			pulse(kit.BadgeWarning)
 			logs.Add(fmt.Sprintf("ColumnsVersion bumped v%d -> v%d (remount)", prev, v))
 		}
 	})
@@ -149,185 +163,204 @@ func renderTablePlayground(state *SiteState) {
 		}
 	}
 
+	tool := func(label func() string, icon func() *ui.SVG) ui.Element {
+		return kit.Button("", kit.ButtonOptions{Variant: kit.Ghost, Size: kit.Small, Override: kit.Override{Content: kit.Slot{Render: func() ui.Element {
+			return ui.Icon(icon).BaseStyle(s.Size(15)).AccessHidden(true)
+		}}}}).Style(s.MinWidth(30), s.Width(30), s.Padding(0)).Label(label).Tooltip(label)
+	}
 	playgroundSplit(
 		func() {
-			surfaceCard("Virtualized Table Pipeline & ColumnLayout", "Toggle 100 vs 10,000 rows, test multi-term search, facet chips, and compare structural ColumnsVersion bumps vs zero-remount width changes.", nil, func() {
-				// Dataset & Search row
-				ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Align(s.Center), s.Wrap(true), s.Gap(8), s.Width(s.Fill)).Children(func() {
-					kit.SegmentedControl(datasetIdx, kit.Choices{
-						Label: "Dataset size",
-						Items: []kit.Choice{
-							{Label: "100 rows"},
-							{Label: "10,000 rows"},
-						},
+			playgroundStage("Virtualized Table Pipeline & ColumnLayout", "", func() {
+				ui.Column().BaseStyle(s.Width(212), s.Align(s.Center), s.Gap(2), s.FontFeatures("tnum")).Children(func() {
+					ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(6)).Children(func() {
+						ui.Box().BaseStyle(s.Size(8), s.Radius(4)).Style(s.Background(func() s.Color {
+							switch flash.Get() {
+							case kit.BadgeWarning:
+								return tokens().Warning
+							case kit.BadgeSuccess:
+								return tokens().Success
+							default:
+								return tokens().TextMuted
+							}
+						}))
+						ui.Text(func() string {
+							return fmt.Sprintf("ColumnsVersion: v%d · Mounts: %d", m.ColumnsVersion().Get(), mountCountSig.Get())
+						}).BaseStyle(s.FontSize(12), s.SingleLine(true))
 					})
-
-					kit.SearchInput(globalQuery, kit.InputOptions{
-						Label:       "Global filter",
-						Placeholder: `Filter (e.g. acme west)`,
-						Style:       []s.Attr{s.Grow(1), s.MinWidth(180)},
-					})
+					ui.Text(func() string {
+						switch flash.Get() {
+						case kit.BadgeWarning:
+							return "Structure changed · remounted"
+						case kit.BadgeSuccess:
+							return "0-remount width update!"
+						default:
+							return ""
+						}
+					}).BaseStyle(s.Height(16), s.SingleLine(true), s.FontSize(11)).Style(s.TextColor(func() s.Color {
+						if flash.Get() == kit.BadgeSuccess {
+							return tokens().Success
+						}
+						return tokens().Warning
+					}))
 				})
-
-				// Preset search chips + multi-sort
-				ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Align(s.Center), s.Wrap(true), s.Gap(6)).Children(func() {
-					for _, preset := range []struct {
-						label string
-						query string
-					}{
-						{`Preset: "acme west"`, "acme west"},
-						{`Preset: "enterprise critical"`, "enterprise critical"},
-						{"Clear Search", ""},
-					} {
-						p := preset
-						kit.Button(p.label, kit.ButtonOptions{Variant: kit.Secondary, Size: kit.Small}).
-							OnClick(func() {
-								globalQuery.Set(p.query)
-								if p.query == "" {
-									logs.Add("cleared GlobalFilter")
-								} else {
-									logs.Add(fmt.Sprintf("GlobalFilter = %q", p.query))
-								}
+			}, func() {
+				ui.Column().BaseStyle(s.Width(s.Fill), s.Gap(6), s.FontFeatures("tnum")).Children(func() {
+					ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Align(s.Center), s.Wrap(true), s.Gap(4), s.Width(s.Fill)).Children(func() {
+						kit.SegmentedControl(datasetIdx, kit.Choices{
+							Label: "Dataset size",
+							Items: []kit.Choice{
+								{Label: "100 rows", Override: kit.Override{Style: []s.Attr{s.Padding(0, 6), s.FontSize(12)}}},
+								{Label: "10,000 rows", Override: kit.Override{Style: []s.Attr{s.Padding(0, 6), s.FontSize(12)}}},
+							},
+						})
+						kit.SearchInput(globalQuery, kit.InputOptions{Label: "Global filter", Placeholder: "Search…", ClearLabel: "Clear Search", Style: []s.Attr{s.Grow(1), s.Basis(116), s.MinWidth(116)}})
+						for _, preset := range []string{"acme west", "enterprise critical"} {
+							kit.Button(preset, kit.ButtonOptions{Variant: kit.Secondary, Size: kit.Small}).Style(s.Padding(0, 6), s.FontSize(12)).Label(fmt.Sprintf("Preset: %q", preset)).OnClick(func() {
+								globalQuery.Set(preset)
+								logs.Add(fmt.Sprintf("GlobalFilter = %q", preset))
 							})
-					}
-
-					kit.Button("Multi-Sort: Plan + MRR", kit.ButtonOptions{Variant: kit.Ghost, Size: kit.Small}).
-						OnClick(func() {
-							m.SortBy().Set([]ui.SortOrder{
-								{Column: "plan", Descending: false},
-								{Column: "mrr", Descending: true},
-							})
+						}
+						kit.Button("Multi-Sort", kit.ButtonOptions{Variant: kit.Ghost, Size: kit.Small}).Style(s.Padding(0, 6), s.FontSize(12)).Label("Multi-Sort: Plan + MRR").Tooltip("Plan ascending, then MRR descending").OnClick(func() {
+							if len(m.SortBy().Peek()) == 2 {
+								m.SortBy().Set(nil)
+								logs.Add("Cleared multi-sort")
+								return
+							}
+							m.SortBy().Set([]ui.SortOrder{{Column: "plan"}, {Column: "mrr", Descending: true}})
 							logs.Add("SortBy = [plan ASC, mrr DESC]")
 						})
-				})
-
-				// Facet status chips
-				ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Align(s.Center), s.Wrap(true), s.Gap(6)).Children(func() {
-					ui.Text("Status Facet:").BaseStyle(s.FontSize(kit.TypeScale.XS), s.FontWeight(kit.TypeScale.LabelWeight)).
-						Style(s.TextColor(func() s.Color { return tokens().TextMuted }))
-					for _, st := range []string{"", "Healthy", "Critical", "Degraded", "Trial"} {
-						cur := st
-						label := func() string {
-							if cur == "" {
-								return "All"
-							}
-							counts := statusFacets.FacetedValues()
-							return fmt.Sprintf("%s (%d)", cur, counts[cur])
-						}
-						active := func() bool { return statusFilter.Get() == cur }
-						ui.ButtonBase().Role(ui.RoleRadio).Label(label).Checked(active).
-							BaseStyle(s.Height(26), s.Padding(0, 10), s.Radius(999), s.BorderWidth(1), s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer)).
-							Style(s.Dynamic(func() s.Attr {
-								t := tokens()
-								if active() {
-									return s.Of(s.Background(t.Foreground), s.BorderColor(t.Foreground), s.TextColor(t.Background))
+					})
+					ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Align(s.Center), s.Wrap(true), s.Gap(4), s.Width(s.Fill)).Children(func() {
+						for i, cur := range []string{"", "Healthy", "Critical", "Degraded", "Trial"} {
+							label := func() string {
+								if cur == "" {
+									return "All"
 								}
-								return s.Of(s.Background(t.SurfaceMuted), s.BorderColor(t.Border), s.TextColor(t.TextSecondary))
-							})).
-							OnClick(func() { statusFilter.Set(cur) }).
-							Children(func() {
-								ui.Text(label).BaseStyle(s.FontSize(11), s.FontWeight(kit.TypeScale.LabelWeight), s.NoWrap(true))
+								counts := statusFacets.FacetedValues()
+								return fmt.Sprintf("%s %d", cur, counts[cur])
+							}
+							active := func() bool { return statusFilter.Get() == cur }
+							ui.ButtonBase().Role(ui.RoleRadio).Label(label).Checked(active).
+								BaseStyle(s.Height(28), s.Width([...]float32{32, 84, 80, 94, 64}[i]), s.Radius(999), s.BorderWidth(1), s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer)).
+								Style(s.Dynamic(func() s.Attr {
+									t := tokens()
+									if active() {
+										return s.Of(s.Background(t.Foreground), s.BorderColor(t.Foreground), s.TextColor(t.Background))
+									}
+									return s.Of(s.Background(t.SurfaceMuted), s.BorderColor(t.Border), s.TextColor(t.TextSecondary))
+								})).
+								OnClick(func() { statusFilter.Set(cur) }).
+								Children(func() {
+									ui.Text(label).BaseStyle(s.FontSize(11), s.FontWeight(kit.TypeScale.LabelWeight), s.SingleLine(true), s.FontFeatures("tnum"))
+								})
+						}
+						ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Align(s.Center), s.Padding(2), s.Radius(10)).Style(s.Background(func() s.Color { return tokens().SurfaceMuted })).Children(func() {
+							tool(func() string {
+								if regionVisible.Get() {
+									return "Hide Region Col"
+								}
+								return "Show Region Col"
+							}, func() *ui.SVG {
+								if regionVisible.Get() {
+									return lucide.Eye()
+								}
+								return lucide.EyeOff()
+							}).OnClick(func() {
+								next := !regionVisible.Peek()
+								regionVisible.Set(next)
+								m.SetVisible(regionField, next)
+								logs.Add(fmt.Sprintf("SetVisible(region, %v)", next))
 							})
-					}
-				})
 
-				// ColumnLayout controls
-				ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Align(s.Center), s.Wrap(true), s.Gap(6)).Children(func() {
-					kit.Button(func() string {
-						if regionVisible.Get() {
-							return "Hide Region Col"
-						}
-						return "Show Region Col"
-					}, kit.ButtonOptions{Variant: kit.Secondary, Size: kit.Small}).OnClick(func() {
-						next := !regionVisible.Peek()
-						regionVisible.Set(next)
-						m.SetVisible(regionField, next)
-						logs.Add(fmt.Sprintf("SetVisible(region, %v)", next))
-					})
+							tool(func() string {
+								if accountPinned.Get() {
+									return "Unpin Account"
+								}
+								return "Pin Account Left"
+							}, func() *ui.SVG {
+								if accountPinned.Get() {
+									return lucide.PinOff()
+								}
+								return lucide.Pin()
+							}).OnClick(func() {
+								next := !accountPinned.Peek()
+								accountPinned.Set(next)
+								if next {
+									m.SetPin(accountField, table.Left)
+								} else {
+									m.SetPin(accountField, table.Unpinned)
+								}
+								logs.Add(fmt.Sprintf("SetPin(account, %v)", next))
+							})
 
-					kit.Button(func() string {
-						if accountPinned.Get() {
-							return "Unpin Account"
-						}
-						return "Pin Account Left"
-					}, kit.ButtonOptions{Variant: kit.Secondary, Size: kit.Small}).OnClick(func() {
-						next := !accountPinned.Peek()
-						accountPinned.Set(next)
-						if next {
-							m.SetPin(accountField, table.Left)
-						} else {
-							m.SetPin(accountField, table.Unpinned)
-						}
-						logs.Add(fmt.Sprintf("SetPin(account, %v)", next))
-					})
+							tool(func() string { return "Reorder Columns" }, lucide.ArrowLeftRight).OnClick(func() {
+								next := !reordered.Peek()
+								reordered.Set(next)
+								if next {
+									m.SetOrder(mrrField, accountField, regionField, planField, statusField)
+								} else {
+									m.SetOrder(accountField, regionField, planField, statusField, mrrField)
+								}
+								logs.Add("SetOrder toggled")
+							})
 
-					kit.Button("Reorder Columns", kit.ButtonOptions{Variant: kit.Secondary, Size: kit.Small}).OnClick(func() {
-						next := !reordered.Peek()
-						reordered.Set(next)
-						if next {
-							m.SetOrder(mrrField, accountField, regionField, planField, statusField)
-						} else {
-							m.SetOrder(accountField, regionField, planField, statusField, mrrField)
-						}
-						logs.Add("SetOrder toggled")
-					})
+							tool(func() string { return "Resize MRR Width (0-Remount)" }, lucide.MoveHorizontal).OnClick(func() {
+								next := !wideMRR.Peek()
+								wideMRR.Set(next)
+								w := float32(80)
+								if next {
+									w = 130
+								}
+								m.SetWidth(mrrField, w)
+								pulse(kit.BadgeSuccess)
+								logs.Add(fmt.Sprintf("SetWidth(mrr, %.0f) -> ColumnsVersion still v%d (0 remount)", w, m.ColumnsVersion().Peek()))
+							})
 
-					kit.Button("Resize MRR Width (0-Remount)", kit.ButtonOptions{Variant: kit.Ghost, Size: kit.Small}).OnClick(func() {
-						next := !wideMRR.Peek()
-						wideMRR.Set(next)
-						w := float32(80)
-						if next {
-							w = 130
-						}
-						m.SetWidth(mrrField, w)
-						logs.Add(fmt.Sprintf("SetWidth(mrr, %.0f) -> ColumnsVersion still v%d (0 remount)", w, m.ColumnsVersion().Peek()))
-					})
+							tool(func() string { return "Save Layout" }, lucide.Save).OnClick(func() {
+								snap := m.Layout().Peek()
+								savedLayout = &snap
+								savedReordered = reordered.Peek()
+								savedWideMRR = wideMRR.Peek()
+								savedAvailable.Set(true)
+								logs.Add("SaveLayout captured order & widths")
+							})
 
-					kit.Button("Save Layout", kit.ButtonOptions{Variant: kit.Ghost, Size: kit.Small}).OnClick(func() {
-						snap := m.Layout().Peek()
-						savedLayout = &snap
-						savedReordered = reordered.Peek()
-						savedWideMRR = wideMRR.Peek()
-						savedAvailable.Set(true)
-						logs.Add("SaveLayout captured order & widths")
-					})
-
-					kit.Button("Restore Layout", kit.ButtonOptions{Variant: kit.Ghost, Size: kit.Small}).
-						Disabled(func() bool { return !savedAvailable.Get() }).
-						OnClick(func() {
-							if savedLayout != nil {
-								m.RestoreLayout(*savedLayout)
-								reordered.Set(savedReordered)
-								wideMRR.Set(savedWideMRR)
-								logs.Add("RestoreLayout applied")
-							}
+							tool(func() string { return "Restore Layout" }, lucide.Undo2).
+								Disabled(func() bool { return !savedAvailable.Get() }).
+								OnClick(func() {
+									if savedLayout != nil {
+										m.RestoreLayout(*savedLayout)
+										reordered.Set(savedReordered)
+										wideMRR.Set(savedWideMRR)
+										logs.Add("RestoreLayout applied")
+									}
+								})
 						})
-				})
 
-				// Mounted stacktable.DataTable inside DynamicOn(m.ColumnsVersion().Get)
-				ui.DynamicOn(m.ColumnsVersion().Get, func(_ uint64) {
-					n := int(mountCount.Add(1))
-					if !closed.Load() {
+					})
+				})
+				ui.Box().BaseStyle(s.Width(s.Fill), s.Height(330), s.MinWidth(0)).Children(func() {
+					ui.DynamicOn(m.ColumnsVersion().Get, func(_ uint64) {
+						mountCount++
+						mounted := stacktable.DataTable(m, cell, kit.TableOptions{
+							Label: "Tenants data table",
+							Style: []s.Attr{s.Width(s.Fill), s.Height(330)},
+							Empty: func() {
+								ui.Text("No rows match the active filter.").BaseStyle(s.FontSize(kit.TypeScale.SM)).
+									Style(s.TextColor(func() s.Color { return tokens().TextMuted }))
+							},
+						})
 						window.Post(func() {
-							if !closed.Load() {
-								mountCountSig.Set(n)
+							if mounted.Valid() {
+								mountCountSig.Set(mountCount)
 							}
 						})
-					}
-					stacktable.DataTable(m, cell, kit.TableOptions{
-						Label: "Tenants data table",
-						Style: []s.Attr{s.Width(s.Fill), s.Height(320)},
-						Empty: func() {
-							ui.Text("No rows match the active filter.").BaseStyle(s.FontSize(kit.TypeScale.SM)).
-								Style(s.TextColor(func() s.Color { return tokens().TextMuted }))
-						},
 					})
 				})
-
-				ui.DynamicOn(isPhone, func(compact bool) {
+				ui.Box().BaseStyle(s.Width(s.Fill), s.Height(36), s.FontFeatures("tnum")).Children(func() {
 					stacktable.Pagination(m, kit.PaginationOptions{
 						Label:   "Table pages",
-						Compact: compact,
+						Compact: true,
 					})
 				})
 			})
@@ -347,12 +380,12 @@ func renderTablePlayground(state *SiteState) {
 					})
 				})
 				ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Wrap(true), s.Gap(6)).Children(func() {
-					kit.BadgeWith(func() string {
+					fixedBadge(func() string {
 						return fmt.Sprintf("Selected: %d", m.Selected().Len())
-					}, kit.BadgeOptions{Tone: kit.BadgeInfo, Pill: true})
-					kit.BadgeWith(func() string {
+					}, 120, kit.BadgeOptions{Tone: kit.BadgeInfo, Pill: true})
+					fixedBadge(func() string {
 						return fmt.Sprintf("Visible Cols: %d", len(m.VisibleColumns().Center)+len(m.VisibleColumns().Left)+len(m.VisibleColumns().Right))
-					}, kit.BadgeOptions{Tone: kit.BadgeNeutral, Pill: true})
+					}, 120, kit.BadgeOptions{Tone: kit.BadgeNeutral, Pill: true})
 				})
 			}, logs)
 		},

@@ -12,314 +12,237 @@ import (
 )
 
 type cardDoc struct {
-	Title   string
-	Color   string
-	Count   int
-	Padding int
-	Rounded bool
+	Title, Color string
+	Count        int
+	Rounded      bool
 }
-
-func cloneCardDoc(c cardDoc) cardDoc   { return c }
-func equalCardDoc(a, b cardDoc) bool { return a == b }
 
 type timelineStep struct {
 	Index int
 	Label string
 }
 
-func renderHistoryPlayground(state *SiteState) {
+func renderHistoryPlayground(_ *SiteState) {
+	const mergeWindow = 800 * time.Millisecond
+	window := ui.Current()
 	tokens := kit.CurrentTokens()
 	logs := newLogBuffer("Initialized history.Stack with WithMergeWindow(800ms)")
-
-	initial := cardDoc{
-		Title:   "Release Card",
-		Color:   "#4F46E5",
-		Count:   1,
-		Padding: 16,
-		Rounded: true,
-	}
-
-	h := history.WithClone(cloneCardDoc).
-		WithEqual(equalCardDoc).
-		NewStack(
-			initial,
-			history.WithLimit(30),
-			history.WithMergeWindow(800*time.Millisecond),
-			history.WithClock(ui.Current()),
-		)
-
-	timeline := ui.NewSignalFunc([]timelineStep{{Index: 0, Label: "Baseline"}}, func(a, b []timelineStep) bool { return false })
+	initial := cardDoc{Title: "Release Card", Color: "#4F46E5", Count: 1, Rounded: true}
+	h := history.WithEqual(func(a, b cardDoc) bool { return a == b }).NewStack(initial, history.WithLimit(30), history.WithMergeWindow(mergeWindow), history.WithClock(window))
+	baseline := []timelineStep{{Label: "Baseline"}}
+	timeline := ui.NewSignalFunc(baseline, func(a, b []timelineStep) bool { return false })
+	saved := ui.NewSignal(0)
 	titleInput := ui.NewSignal(initial.Title)
-	syncingTitle := false
-
-	syncTimelineOnPush := func(label string) {
-		m := h.PeekMeta()
-		totalEntries := m.Len + 1 // Len excludes baseline 0
-		cur := timeline.Peek()
-		if m.Index < len(cur) {
-			cur = append([]timelineStep(nil), cur[:m.Index]...)
+	mergeKey := ui.NewSignal("")
+	var expires time.Time
+	var cancel func()
+	stopMerge := func() {
+		if cancel != nil {
+			cancel()
+			cancel = nil
 		}
-		for len(cur) < totalEntries {
-			cur = append(cur, timelineStep{Index: len(cur), Label: label})
-		}
-		if m.Index >= 0 && m.Index < len(cur) {
-			cur[m.Index].Label = label
-		}
-		timeline.Set(cur)
+		mergeKey.Set("")
 	}
-
-	ui.Watch(h.StateSignal().Get, func(doc, _ cardDoc) {
-		if titleInput.Peek() != doc.Title {
-			syncingTitle = true
-			titleInput.Set(doc.Title)
-			syncingTitle = false
+	ui.OnCleanup(func() {
+		if cancel != nil {
+			cancel()
 		}
 	})
-
-	ui.Watch(titleInput.Get, func(val, _ string) {
-		if syncingTitle {
+	edit := func(label, key string, change func(cardDoc) cardDoc) {
+		before := h.PeekMeta()
+		now := window.Now()
+		merging := key != "" && key == mergeKey.Peek() && now.Before(expires)
+		if !h.Update(change, history.WithLabel(label), history.WithMergeKey(key)) {
 			return
 		}
-		if h.Update(func(cur cardDoc) cardDoc {
-			cur.Title = val
-			return cur
-		}, history.WithLabel("Edit Title"), history.WithMergeKey("title")) {
-			syncTimelineOnPush("Edit Title")
+		stopMerge()
+		if key != "" {
+			mergeKey.Set(key)
+			expires = now.Add(mergeWindow)
+			cancel = window.After(mergeWindow, stopMerge)
+		}
+		m := h.PeekMeta()
+		steps := timeline.Peek()
+		if saved.Peek() > before.Index {
+			saved.Set(-1)
+		}
+		// At the stack limit, a new revision evicts the baseline but a merge keeps it.
+		if m.Index == before.Index && !merging {
+			steps = steps[1:]
+			saved.Set(max(-1, saved.Peek()-1))
+		}
+		next := make([]timelineStep, m.Index+1)
+		next[0] = baseline[0]
+		for i := 1; i < m.Index; i++ {
+			next[i] = timelineStep{i, steps[i].Label}
+		}
+		next[m.Index] = timelineStep{m.Index, label}
+		timeline.Set(next)
+	}
+	ui.Watch(h.StateSignal().Get, func(doc, _ cardDoc) { titleInput.Set(doc.Title) })
+	ui.Watch(titleInput.Get, func(val, _ string) {
+		if val != h.Peek().Title {
+			edit("Edit Title", "title", func(cur cardDoc) cardDoc { cur.Title = val; return cur })
 		}
 	})
-
-	swatches := []struct {
-		name string
-		hex  string
-	}{
-		{"Indigo", "#4F46E5"},
-		{"Sky", "#0EA5E9"},
-		{"Emerald", "#10B981"},
-		{"Amber", "#F59E0B"},
-		{"Rose", "#F43F5E"},
-	}
-
-	playgroundSplit(
-		func() {
-			surfaceCard("Snapshot Editor & Merge Windows", "Edit the card preview, coalesce rapid clicks within 800ms, jump to any revision, or clear history.", func() {
-				ui.Show(h.DirtySignal().Get, func() {
-					kit.BadgeWith("Unsaved", kit.BadgeOptions{Tone: kit.BadgeWarning, Dot: true, Pill: true})
-				})
-				ui.Show(func() bool { return !h.DirtySignal().Get() }, func() {
-					kit.BadgeWith("Saved", kit.BadgeOptions{Tone: kit.BadgeSuccess, Dot: true, Pill: true})
-				})
-			}, func() {
-				// Toolbar
-				ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Align(s.Center), s.Wrap(true), s.Gap(6)).Children(func() {
-					kit.Button("Undo", kit.ButtonOptions{
-						Variant: kit.Secondary,
-						Size:    kit.Small,
-						Override: kit.Override{
-							Leading: func() { ui.Icon(lucide.Undo2()).BaseStyle(s.Size(13), s.NoShrink(true)).AccessHidden(true) },
-						},
-					}).Disabled(func() bool { return !h.CanUndoSignal().Get() }).OnClick(func() {
-						if h.Undo() {
+	increment := func(cur cardDoc) cardDoc { cur.Count++; return cur }
+	playgroundSplit(func() {
+		playgroundStage("Snapshot Editor & Merge Windows", "Edit the card or jump to a revision.", func() {
+			ui.DynamicOn(h.IsDirty, func(dirty bool) {
+				label, tone := "Saved", kit.BadgeSuccess
+				if dirty {
+					label, tone = "Unsaved", kit.BadgeWarning
+				}
+				fixedBadge(label, 84, kit.BadgeOptions{Tone: tone, Dot: true, Pill: true, Size: kit.Small}).Style(s.Width(84))
+			})
+		}, func() {
+			ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Align(s.Center), s.Width(s.Fill), s.Wrap(true), s.Gap(6)).Children(func() {
+				for _, op := range []struct {
+					label        string
+					icon         *ui.SVG
+					enabled, run func() bool
+				}{{"Undo", lucide.Undo2(), h.CanUndo, h.Undo}, {"Redo", lucide.Redo2(), h.CanRedo, h.Redo}} {
+					kit.Button(op.label, kit.ButtonOptions{Variant: kit.Secondary, Size: kit.Small, Override: kit.Override{Leading: func() {
+						ui.Icon(op.icon).
+							BaseStyle(s.Size(13)).AccessHidden(true)
+					}}}).Disabled(func() bool { return !op.enabled() }).OnClick(func() {
+						if op.run() {
+							stopMerge()
 							m := h.PeekMeta()
-							logs.Add(fmt.Sprintf("Undo -> cursor %d/%d", m.Index, m.Len))
+							logs.Add(fmt.Sprintf("%s -> cursor %d/%d", op.label, m.Index, m.Len))
 						}
 					})
-
-					kit.Button("Redo", kit.ButtonOptions{
-						Variant: kit.Secondary,
-						Size:    kit.Small,
-						Override: kit.Override{
-							Leading: func() { ui.Icon(lucide.Redo2()).BaseStyle(s.Size(13), s.NoShrink(true)).AccessHidden(true) },
-						},
-					}).Disabled(func() bool { return !h.CanRedoSignal().Get() }).OnClick(func() {
-						if h.Redo() {
-							m := h.PeekMeta()
-							logs.Add(fmt.Sprintf("Redo -> cursor %d/%d", m.Index, m.Len))
-						}
-					})
-
-					kit.Button("Mark Saved", kit.ButtonOptions{
-						Variant: kit.Secondary,
-						Size:    kit.Small,
-					}).Disabled(func() bool { return !h.DirtySignal().Get() }).OnClick(func() {
+				}
+				kit.Button("Mark Saved", kit.ButtonOptions{Variant: kit.Secondary, Size: kit.Small}).Disabled(func() bool { return !h.IsDirty() }).
+					OnClick(func() {
 						h.MarkSaved()
+						stopMerge()
+						saved.Set(h.PeekMeta().Index)
 						logs.Add("MarkSaved() -> monotonic savepoint updated")
 					})
-
-					kit.Button("Coalesced Burst (+3)", kit.ButtonOptions{
-						Variant: kit.Primary,
-						Size:    kit.Small,
-					}).OnClick(func() {
-						for range 3 {
-							h.Update(func(cur cardDoc) cardDoc {
-								cur.Count++
-								return cur
-							}, history.WithLabel("Burst Increment"), history.WithMergeKey("count"))
-						}
-						syncTimelineOnPush("Burst Increment (+3 coalesced)")
-						logs.Add("3 rapid updates coalesced into 1 MergeKey('count') step")
-					})
-
-					kit.Button("Clear History", kit.ButtonOptions{
-						Variant: kit.Ghost,
-						Size:    kit.Small,
-					}).OnClick(func() {
-						h.Reset(initial)
-						timeline.Set([]timelineStep{{Index: 0, Label: "Baseline"}})
-						logs.Add("Reset(initial) cleared undo/redo history")
-					})
-				})
-
-				// Structured Card Controls
-				kit.TextInput(titleInput, kit.InputOptions{
-					Label:       "Card Title",
-					Placeholder: "Edit title (coalesced 800ms)...",
-				})
-
-				ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Align(s.Center), s.Wrap(true), s.Gap(8)).Children(func() {
-					ui.Text("Swatch:").BaseStyle(s.FontSize(kit.TypeScale.XS), s.FontWeight(kit.TypeScale.LabelWeight)).
-						Style(s.TextColor(func() s.Color { return tokens().TextMuted }))
-					for _, sw := range swatches {
-						item := sw
-						active := func() bool { return h.StateSignal().Get().Color == item.hex }
-						ui.ButtonBase().Role(ui.RoleRadio).Label("Color "+item.name).Checked(active).
-							BaseStyle(s.Size(26), s.Radius(999), s.BorderWidth(2), s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer)).
-							Style(s.Dynamic(func() s.Attr {
-								t := tokens()
-								border := s.Transparent
-								if active() {
-									border = t.Foreground
-								}
-								return s.Of(s.Background(s.Hex(item.hex)), s.BorderColor(border))
-							})).
-							OnClick(func() {
-								if h.Update(func(cur cardDoc) cardDoc {
-									cur.Color = item.hex
-									return cur
-								}, history.WithLabel("Color: "+item.name)) {
-									syncTimelineOnPush("Color: " + item.name)
-									logs.Add("Push color -> " + item.name)
-								}
-							})
+				kit.Button("Coalesced Burst (+3)", kit.ButtonOptions{Variant: kit.Primary, Size: kit.Small}).OnClick(func() {
+					for range 3 {
+						edit("Burst Increment (+3 coalesced)", "count", increment)
 					}
+					logs.Add("3 rapid updates coalesced into 1 MergeKey('count') step")
 				})
-
-				ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Align(s.Center), s.Wrap(true), s.Gap(6)).Children(func() {
-					kit.Button("Count +1", kit.ButtonOptions{Variant: kit.Secondary, Size: kit.Small}).
-						OnClick(func() {
-							if h.Update(func(cur cardDoc) cardDoc { cur.Count++; return cur }, history.WithLabel("Increment")) {
-								syncTimelineOnPush("Count +1")
-								logs.Add("Push Count +1")
-							}
-						})
-					kit.Button("Count -1", kit.ButtonOptions{Variant: kit.Secondary, Size: kit.Small}).
-						OnClick(func() {
-							if h.Update(func(cur cardDoc) cardDoc { cur.Count--; return cur }, history.WithLabel("Decrement")) {
-								syncTimelineOnPush("Count -1")
-								logs.Add("Push Count -1")
-							}
-						})
-					kit.Button("Toggle Corners", kit.ButtonOptions{Variant: kit.Secondary, Size: kit.Small}).
-						OnClick(func() {
-							if h.Update(func(cur cardDoc) cardDoc { cur.Rounded = !cur.Rounded; return cur }, history.WithLabel("Toggle Corners")) {
-								syncTimelineOnPush("Toggle Corners")
-								logs.Add("Push Toggle Corners")
-							}
-						})
+				kit.Button("Reset", kit.ButtonOptions{Variant: kit.Ghost, Size: kit.Small}).Label("Clear History").OnClick(func() {
+					h.Reset(initial)
+					stopMerge()
+					saved.Set(0)
+					timeline.Set(baseline)
+					logs.Add("Reset(initial) cleared undo/redo history")
 				})
-
-				// Live Snapshot Preview Card
-				ui.Column().
-					BaseStyle(s.Width(s.Fill), s.BorderWidth(1), s.Gap(6)).
-					Style(s.Dynamic(func() s.Attr {
-						doc := h.StateSignal().Get()
-						t := tokens()
-						rad := float32(4)
-						if doc.Rounded {
-							rad = 18
-						}
-						return s.Of(
-							s.Padding(float32(doc.Padding)),
-							s.Radius(rad),
-							s.Background(s.Hex(doc.Color).Alpha(0.14)),
-							s.BorderColor(s.Hex(doc.Color)),
-							s.TextColor(t.Foreground),
-						)
-					})).
+			})
+			ui.Column().BaseStyle(s.Width(s.Fill), s.Height(148), s.BorderWidth(1), s.Padding(14), s.Justify(s.SpaceBetween)).Style(s.Dynamic(func() s.Attr {
+				doc := h.State()
+				rad := float32(3)
+				if doc.Rounded {
+					rad = 18
+				}
+				color := s.Hex(doc.Color)
+				return s.Of(s.Radius(rad), s.Background(color.Alpha(.14)), s.BorderColor(color), s.Shadow(tokens().Resting))
+			})).Children(func() {
+				ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+					ui.Text(func() string { return h.State().Title }).BaseStyle(s.FontWeight(s.Bold), s.FontSize(19), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
+					ui.Text(func() string { return fmt.Sprintf("Count: %d", h.State().Count) }).
+						BaseStyle(s.FontSize(18), s.FontWeight(s.Bold), s.FontFeatures("tnum"), s.SingleLine(true), s.MinWidth(108), s.Padding(6, 10), s.Radius(12)).
+						Style(s.Background(func() s.Color { return tokens().SurfaceRaised }))
+				})
+				ui.Row().
+					BaseStyle(s.Direction(s.Horizontal), s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(6)).
 					Children(func() {
-						ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Width(s.Fill)).Children(func() {
-							ui.Text(func() string { return h.StateSignal().Get().Title }).
-								BaseStyle(s.FontSize(16), s.FontWeight(kit.TypeScale.HeadingWeight))
-							kit.BadgeWith(func() string {
-								return fmt.Sprintf("Count: %d", h.StateSignal().Get().Count)
-							}, kit.BadgeOptions{Tone: kit.BadgeNeutral, Pill: true})
-						})
-						ui.Text(func() string {
-							doc := h.StateSignal().Get()
-							shape := "Square"
-							if doc.Rounded {
-								shape = "Rounded"
+						ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Gap(6)).Children(func() {
+							for _, sw := range []struct{ name, hex string }{{"Indigo", initial.Color}, {"Sky", "#0EA5E9"}, {"Emerald", "#10B981"}, {"Amber", "#F59E0B"}, {"Rose", "#F43F5E"}} {
+								active := func() bool { return h.State().Color == sw.hex }
+								ui.ButtonBase().Role(ui.RoleRadio).Label("Color "+sw.name).Checked(active).
+									BaseStyle(s.Size(26), s.Radius(13), s.BorderWidth(2), s.Background(s.Hex(sw.hex)), s.BorderColor(s.Transparent), s.Cursor(s.CursorPointer)).
+									Style(s.BorderColor(func() s.Color {
+										if active() {
+											return tokens().Foreground
+										}
+										return s.Transparent
+									})).OnClick(func() {
+									edit("Color: "+sw.name, "", func(cur cardDoc) cardDoc { cur.Color = sw.hex; return cur })
+									logs.Add("Push color -> " + sw.name)
+								})
 							}
-							return fmt.Sprintf("Color %s · %s · %dpx padding", doc.Color, shape, doc.Padding)
-						}).BaseStyle(s.FontSize(kit.TypeScale.XS)).
-							Style(s.TextColor(func() s.Color { return tokens().TextSecondary }))
+						})
+						ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Gap(5)).Children(func() {
+							kit.Button("−", kit.ButtonOptions{Variant: kit.Secondary, Size: kit.Small}).Label("Count -1").OnClick(func() {
+								edit("Count -1", "count", func(cur cardDoc) cardDoc { cur.Count--; return cur })
+								logs.Add("Push Count -1")
+							})
+							kit.Button("+", kit.ButtonOptions{Variant: kit.Secondary, Size: kit.Small}).Label("Count +1").
+								OnClick(func() { edit("Count +1", "count", increment); logs.Add("Push Count +1") })
+							kit.Button("Toggle Corners", kit.ButtonOptions{Variant: kit.Secondary, Size: kit.Small}).OnClick(func() {
+								edit("Toggle Corners", "", func(cur cardDoc) cardDoc { cur.Rounded = !cur.Rounded; return cur })
+								logs.Add("Push Toggle Corners")
+							})
+						})
 					})
 			})
-		},
-		func() {
-			inspectorPanel("Runtime Inspector", "Live history.Stack timeline & cursor", func() {
-				ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Wrap(true), s.Gap(8), s.Width(s.Fill)).Children(func() {
-					metricTile("CanUndo", func() string {
-						if h.CanUndoSignal().Get() {
-							return "true"
-						}
-						return "false"
-					})
-					metricTile("CanRedo", func() string {
-						if h.CanRedoSignal().Get() {
-							return "true"
-						}
-						return "false"
-					})
-					metricTile("Undo Depth", func() string {
-						return fmt.Sprintf("%d", h.Meta().Index)
-					})
-					metricTile("Redo Depth", func() string {
-						m := h.Meta()
-						return fmt.Sprintf("%d", max(0, m.Len-m.Index))
-					})
-				})
-
-				ui.Column().BaseStyle(s.Width(s.Fill), s.Gap(4)).Children(func() {
-					ui.Text("Timeline Snapshots (click to Jump)").BaseStyle(s.FontSize(11), s.FontWeight(kit.TypeScale.LabelWeight)).
-						Style(s.TextColor(func() s.Color { return tokens().TextMuted }))
-
-					ui.For(timeline.Get, func(st timelineStep) int { return st.Index }, func(st timelineStep) {
-						step := st
-						isCurrent := func() bool { return h.Meta().Index == step.Index }
+			kit.TextInput(titleInput, kit.InputOptions{Label: "Card Title", Placeholder: "Edit title…"})
+			ui.Text(func() string {
+				if key := mergeKey.Get(); key != "" {
+					return "800ms merge window active · key: " + key
+				}
+				return "800ms merge window · Idle"
+			}).BaseStyle(s.Height(24), s.SingleLine(true), s.FontSize(12), s.FontFeatures("tnum")).Style(s.TextColor(func() s.Color {
+				if mergeKey.Get() != "" {
+					return tokens().Accent
+				}
+				return tokens().TextMuted
+			}))
+		})
+	}, func() {
+		inspectorPanel("Runtime Inspector", "Live history.Stack timeline & cursor", func() {
+			ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Wrap(true), s.Gap(8), s.Width(s.Fill)).Children(func() {
+				metricTile("CanUndo", func() string { return fmt.Sprint(h.CanUndo()) })
+				metricTile("CanRedo", func() string { return fmt.Sprint(h.CanRedo()) })
+				metricTile("Undo Depth", func() string { return fmt.Sprint(h.Meta().Index) })
+				metricTile("Redo Depth", func() string { m := h.Meta(); return fmt.Sprint(m.Len - m.Index) })
+			})
+			sectionLabel("Timeline Snapshots · Click to jump")
+			scrollWell("Timeline Snapshots", 148, func() {
+				ui.Column().BaseStyle(s.Width(s.Fill), s.Padding(6)).Children(func() {
+					ui.For(timeline.Get, func(step timelineStep) int { return step.Index }, func(step timelineStep) {
+						current := func() bool { return h.Meta().Index == step.Index }
 						ui.ButtonBase().Role(ui.RoleButton).Label(fmt.Sprintf("Jump #%d: %s", step.Index, step.Label)).
-							BaseStyle(s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Width(s.Fill), s.Padding(6, 10), s.Radius(8), s.BorderWidth(1), s.Cursor(s.CursorPointer)).
-							Style(s.Dynamic(func() s.Attr {
-								t := tokens()
-								if isCurrent() {
-									return s.Of(s.Background(t.AccentSubtle), s.BorderColor(t.Accent), s.TextColor(t.Foreground))
+							BaseStyle(s.Direction(s.Horizontal), s.Width(s.Fill), s.Height(32), s.Align(s.Center), s.Gap(6), s.Padding(0, 6), s.Radius(6), s.Cursor(s.CursorPointer)).
+							Style(s.Background(func() s.Color {
+								if current() {
+									return tokens().AccentSubtle
 								}
-								return s.Of(s.Background(t.SurfaceMuted), s.BorderColor(t.BorderSubtle), s.TextColor(t.TextSecondary))
-							})).
-							OnClick(func() {
-								if h.Jump(step.Index) {
-									logs.Add(fmt.Sprintf("Jump(%d) -> %s", step.Index, step.Label))
-								}
-							}).
-							Children(func() {
-								ui.Text(fmt.Sprintf("#%d · %s", step.Index, step.Label)).BaseStyle(s.FontSize(12), s.FontWeight(kit.TypeScale.LabelWeight))
-								ui.Show(isCurrent, func() {
-									kit.BadgeWith("Cursor", kit.BadgeOptions{Tone: kit.BadgeInfo, Size: kit.Small, Pill: true})
-								})
+								return s.Transparent
+							}), s.When(func() bool { return step.Index > h.Meta().Index }, s.Opacity(.55))).OnClick(func() {
+							if h.Jump(step.Index) {
+								stopMerge()
+								logs.Add(fmt.Sprintf("Jump(%d) -> %s", step.Index, step.Label))
+							}
+						}).Children(func() {
+							ui.Box().BaseStyle(s.Width(12), s.Height(32), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+								ui.Box().BaseStyle(s.Width(2), s.Height(32)).Style(s.Background(func() s.Color { return tokens().BorderStrong }))
+								ui.Box().BaseStyle(s.Position(s.Absolute), s.Top(12), s.Left(2), s.Size(8), s.Radius(4), s.BorderWidth(1)).Style(s.Dynamic(func() s.Attr {
+									t := tokens()
+									fill := t.Accent
+									if step.Index > h.Meta().Index {
+										fill = t.SurfaceMuted
+									}
+									return s.Of(s.Background(fill), s.BorderColor(t.Accent))
+								}))
 							})
+							ui.Text(fmt.Sprintf("#%d · %s", step.Index, step.Label)).
+								BaseStyle(s.FontSize(12), s.FontFeatures("tnum"), s.SingleLine(true), s.Grow(1), s.MinWidth(0)).Tooltip(step.Label)
+							ui.Icon(lucide.Bookmark()).
+								BaseStyle(s.Size(14)).Label("Savepoint").
+								Style(s.TextColor(func() s.Color { return tokens().Success }), s.When(func() bool { return saved.Get() != step.Index }, s.Opacity(0)))
+							fixedBadge("Cursor", 52, kit.BadgeOptions{Tone: kit.BadgeInfo, Size: kit.Small, Pill: true}).
+								Style(s.When(func() bool { return !current() }, s.Opacity(0)))
+						})
 					})
 				})
-			}, logs)
-		},
-	)
-	_ = state
+			})
+		}, logs)
+	})
 }

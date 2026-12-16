@@ -6,6 +6,9 @@ import (
 	"time"
 
 	"github.com/Cyenoch/mygostack/db/persist"
+	"github.com/Cyenoch/mygostack/form"
+	kit "github.com/Cyenoch/mygoui"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -39,6 +42,74 @@ func waitUntil(t *testing.T, tt *ui.Tester, timeout time.Duration, cond func() b
 	tt.Frame()
 	if !cond() {
 		t.Fatalf("condition not met within %v; texts=%v", timeout, tt.Texts())
+	}
+}
+
+func TestInspectorKeepsItsHeightAcrossEvents(t *testing.T) {
+	var logs *logBuffer
+	var panel ui.Element
+	tt := ui.NewTesterWith(func() {
+		logs = newLogBuffer()
+		ui.Column().BaseStyle(s.Width(328)).Children(func() {
+			panel = inspectorPanel("Inspector", "", func() {
+				ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Width(s.Fill), s.Wrap(true), s.Gap(8)).Children(func() {
+					for _, label := range []string{"A", "B", "C", "D"} {
+						metricTile(label, func() string {
+							if len(logs.Reader().Get()) > 0 {
+								return "Offline (Paused)"
+							}
+							return "Online"
+						})
+					}
+				})
+			}, logs)
+		})
+	}, 390, 844, ui.TesterOptions{ReduceMotion: true})
+	t.Cleanup(func() { tt.Close(); assertCleanDiagnostics(t, tt) })
+	tt.Frame()
+	empty := panel.Bounds().H
+	for range 16 {
+		logs.Add("An event with enough text to wrap in the inspector")
+	}
+	tt.Frame()
+	if panel.Bounds().H != empty || !tt.HasText("#16") {
+		t.Fatalf("inspector after 16 events: height %v, empty %v, texts %v", panel.Bounds().H, empty, tt.Texts())
+	}
+	if err := tt.Click("Clear log"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if panel.Bounds().H != empty || !tt.HasText("Events appear here") {
+		t.Fatalf("cleared inspector: %+v, texts %v", panel.Bounds(), tt.Texts())
+	}
+}
+
+func TestValidationKeepsNextControlInPlace(t *testing.T) {
+	tt := ui.NewTesterWith(func() {
+		f := form.New()
+		field := form.NewField(f, "").WithValidate(form.Required("Handle required"))
+		ui.Column().BaseStyle(s.Width(s.Fill), s.Padding(14)).Children(func() {
+			stableBoundField("Handle", field, "Choose a name", func() { fixedBadge("Idle", 72, kit.BadgeOptions{}) }, func(value *ui.Signal[string]) {
+				kit.TextInput(value, kit.InputOptions{Label: "Handle input"})
+			})
+			kit.Button("Continue", kit.ButtonOptions{})
+		})
+	}, 390, 844, ui.TesterOptions{ReduceMotion: true})
+	t.Cleanup(func() { tt.Close(); assertCleanDiagnostics(t, tt) })
+	tt.Frame()
+	before, ok := tt.Find("Continue")
+	if !ok || !tt.HasText("Choose a name") {
+		t.Fatal(tt.Texts())
+	}
+	if err := tt.Click("Handle input"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("Continue"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if after, ok := tt.Find("Continue"); !ok || after != before || !tt.HasText("Handle required") {
+		t.Fatalf("control %v -> %v, texts %v", before, after, tt.Texts())
 	}
 }
 
@@ -93,11 +164,59 @@ func TestAppMountDesktopAndMobileCleanDiagnostics(t *testing.T) {
 	}
 }
 
+func TestHeroWorkbench(t *testing.T) {
+	for _, width := range []float32{1440, 390} {
+		var state *SiteState
+		tt := ui.NewTesterWith(func() { state = ViewWith(Options{}) }, width, 844, ui.TesterOptions{ReduceMotion: true})
+		t.Cleanup(func() { tt.Close(); assertCleanDiagnostics(t, tt) })
+		tt.Frame()
+		directory, ok := tt.Find("Core & Data")
+		if !ok {
+			t.Fatal("missing package directory")
+		}
+		click := func(name string) {
+			t.Helper()
+			if err := tt.Click(name); err != nil {
+				t.Fatalf("%g: %v", width, err)
+			}
+			tt.Frame()
+		}
+		click("Fire 3×")
+		waitUntil(t, tt, 2*time.Second, func() bool { return tt.HasText("3 callers → 1 hit · 2 deduped") })
+		click("Pace Pulse")
+		click("Pulse")
+		click("Pulse")
+		tt.Advance(500 * time.Millisecond)
+		if !tt.HasText("Raw 2") || !tt.HasText("Debounced 1") || !tt.HasText("Throttled 2") {
+			t.Fatalf("pulse counts: %v", tt.Texts())
+		}
+		click("Fuzzy 0-Alloc")
+		click("Find an API")
+		tt.Type("rollback")
+		tt.Frame()
+		if !tt.HasText("SetDataRollback") || !tt.HasText("µs") {
+			t.Fatalf("filtered API results: %v", tt.Texts())
+		}
+		if after, ok := tt.Find("Core & Data"); !ok || after.Y != directory.Y {
+			t.Fatalf("workbench shifted the page: %v -> %v", directory, after)
+		}
+		click("Open Fuzzy Playground")
+		if state.nav.Location() != "/packages/fuzzy" {
+			t.Fatal(state.nav.Location())
+		}
+	}
+}
+
 func TestRouteNavigationAndSearchTabs(t *testing.T) {
+	t.Run("Desktop", func(t *testing.T) { checkRoutes(t, 1440, 900) })
+	t.Run("Mobile", func(t *testing.T) { checkRoutes(t, 390, 844) })
+}
+
+func checkRoutes(t *testing.T, width, height float32) {
 	var state *SiteState
 	tt := ui.NewTesterWith(func() {
 		state = ViewWith(Options{})
-	}, 1280, 800, ui.TesterOptions{ReduceMotion: true})
+	}, width, height, ui.TesterOptions{ReduceMotion: true})
 	t.Cleanup(func() {
 		tt.Close()
 		assertCleanDiagnostics(t, tt)
@@ -121,7 +240,7 @@ func TestRouteNavigationAndSearchTabs(t *testing.T) {
 		{"/packages/router", "SearchCodec Builder & Isolated Memory Router"},
 		{"/packages/history", "Snapshot Editor & Merge Windows"},
 		{"/packages/pace", "Burst Trigger, Debouncer & Throttler"},
-		{"/", "4-Layer Ecosystem Stack"},
+		{"/", "Core & Data"},
 	}
 
 	for _, tc := range routes {
@@ -145,7 +264,7 @@ func TestRouteNavigationAndSearchTabs(t *testing.T) {
 		if clickErr == nil {
 			break
 		}
-		tt.Scroll(ui.Point{X: 700, Y: 400}, 0, 400)
+		tt.Scroll(ui.Point{X: width / 2, Y: 400}, 0, 400)
 		tt.Frame()
 	}
 	if clickErr != nil {
@@ -349,6 +468,28 @@ func TestFSMInspectorCanAndRunCancellation(t *testing.T) {
 	})
 }
 
+func TestActionConflictKeepsCommandNamesVisible(t *testing.T) {
+	var state *SiteState
+	tt := ui.NewTesterWith(func() {
+		state = ViewWith(Options{InitialLocation: "/packages/action"})
+	}, 1024, 900, ui.TesterOptions{ReduceMotion: true})
+	t.Cleanup(func() { tt.Close(); assertCleanDiagnostics(t, tt) })
+	tt.Frame()
+	if err := tt.Click("Trigger Conflict (Bind Export -> Mod+S)"); err != nil {
+		t.Fatal(err)
+	}
+	if !tt.HasText("1 Conflict(s)") {
+		t.Fatal("conflict did not activate")
+	}
+	for _, name := range []string{"Save Document", "Export Bundle", "Format Buffer", "Go to Inbox", "Trigger Deploy"} {
+		r, ok := tt.Find(name)
+		width := state.window.ShapeText(name, s.Of(s.FontSize(13), s.FontWeight(s.Semibold)), 0).Width
+		if !ok || r.W < width || r.X < state.sidebarWidth.Peek() || r.X+r.W > 1024 || r.Y+r.H > 900 {
+			t.Errorf("%q needs %.1f px, visible bounds %+v", name, width, r)
+		}
+	}
+}
+
 func TestActionConflictsAndFuzzyFiltering(t *testing.T) {
 	t.Run("ActionConflicts", func(t *testing.T) {
 		tt := ui.NewTesterWith(func() {
@@ -398,6 +539,36 @@ func TestActionConflictsAndFuzzyFiltering(t *testing.T) {
 			t.Fatal("expected cross-field fuzzy query 'query rollback' to match SetDataRollback")
 		}
 	})
+}
+
+func TestThemeSwitchRepaintsNavigation(t *testing.T) {
+	initialDark := false
+	tt := ui.NewTesterWith(func() { ViewWith(Options{Dark: &initialDark}) }, 1440, 900, ui.TesterOptions{})
+	t.Cleanup(func() { tt.Close(); assertCleanDiagnostics(t, tt) })
+	tt.Frame()
+	if err := tt.Click("Fire 3×"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, tt, 2*time.Second, func() bool { return tt.HasText("2 deduped") })
+	for _, dark := range []bool{true, false} {
+		if err := tt.Click("Dark mode"); err != nil {
+			t.Fatal(err)
+		}
+		// During the provider's reveal, the bar and the bare page below share the same tint.
+		img := tt.Image()
+		if bar, page := img.RGBAAt(720, 26), img.RGBAAt(720, 62); bar != page {
+			t.Errorf("dark=%t on first frame: nav %v, page %v", dark, bar, page)
+		}
+		tt.Advance(time.Second)
+		img = tt.Image()
+		palette := kit.Palette(dark, kit.Violet)
+		for y, want := range map[int]s.Color{26: palette.Background, 51: palette.Border} {
+			pixel := img.RGBAAt(720, y)
+			if pixel.R != want.R || pixel.G != want.G || pixel.B != want.B {
+				t.Errorf("dark=%t at y=%d: nav %v, want %v", dark, y, pixel, want)
+			}
+		}
+	}
 }
 
 func TestThemePersistenceWithMemoryStore(t *testing.T) {

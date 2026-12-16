@@ -42,20 +42,19 @@ func renderBrandMark(tokens func() kit.Tokens) {
 
 func renderTopBar(state *SiteState) {
 	tokens := kit.CurrentTokens()
-	winSize := ui.Current().Size()
-	isCompact := func() bool { return winSize.Get().Width < 1024 }
-	isNarrowBar := func() bool { return winSize.Get().Width < 900 }
+	isNarrowBar := func() bool { return ui.Current().Size().Get().Width < 900 }
 
 	sidebarClosed := func() bool {
-		if isCompact() {
+		if isCompactLayout() {
 			return !state.compactDrawer.Get()
 		}
 		return state.sidebarCollapsed.Get()
 	}
 
 	kit.TitleBar(kit.TitleBarOptions{
-		Label:     "MyGo Stack navigation",
-		Style:     []s.Attr{s.When(isPhone, s.Padding(0, 8), s.Gap(4))},
+		Label: "MyGo Stack navigation",
+		// KitProvider already animates the theme. Keep the bar and its text on the same frame.
+		Style:     []s.Attr{ui.Animate(nil), s.When(isPhone, s.Padding(0, 8), s.Gap(4))},
 		MinHeight: 52,
 		Leading: func() {
 			kit.Button("Toggle sidebar", kit.ButtonOptions{
@@ -77,7 +76,7 @@ func renderTopBar(state *SiteState) {
 					},
 					Style: []s.Attr{
 						s.Size(34), s.MinHeight(34), s.Padding(0), s.Radius(10), s.AlignSelf(s.Center),
-						s.When(isPhone, s.Size(30), s.MinHeight(30)),
+						s.When(isPhone, s.Size(36), s.MinHeight(36)),
 					},
 				},
 			}).OnClick(func() {
@@ -151,9 +150,9 @@ func renderTopBar(state *SiteState) {
 							h := float32(34)
 							pad := s.Padding(0, 8, 0, 10)
 							if isPhone() {
-								w, h = 30, 30
+								w, h = 36, 36
 								pad = s.Padding(0)
-							} else if isCompact() {
+							} else if isCompactLayout() {
 								w = 132
 							}
 							bg := t.Surface
@@ -196,7 +195,7 @@ func renderTopBar(state *SiteState) {
 					kit.ThemeSwitch(state.appearance, kit.Override{
 						Style: []s.Attr{
 							s.Size(34), s.MinHeight(34), s.Radius(10), s.AlignSelf(s.Center),
-							s.When(isPhone, s.Size(30), s.MinHeight(30)),
+							s.When(isPhone, s.Size(36), s.MinHeight(36)),
 						},
 					})
 
@@ -206,7 +205,7 @@ func renderTopBar(state *SiteState) {
 							s.Size(34), s.MinHeight(34), s.Radius(10), s.BorderWidth(1),
 							s.AlignSelf(s.Center), s.NoShrink(true), s.Cursor(s.CursorPointer),
 						).
-						Style(s.When(isPhone, s.Size(30), s.MinHeight(30))).
+						Style(s.When(isPhone, s.Size(36), s.MinHeight(36))).
 						Style(s.Dynamic(func() s.Attr {
 							t := tokens()
 							return s.Of(
@@ -232,7 +231,6 @@ type navItemSpec struct {
 	path     string
 	label    string
 	keywords string
-	badge    string
 }
 
 func sidebarMatches(matcher *fuzzy.Matcher, pat fuzzy.Pattern, fields ...string) bool {
@@ -328,7 +326,7 @@ func renderSidebar(state *SiteState, borderless bool) ui.Element {
 						total += visiblePkgCount(g.layer, pat)
 					}
 					return fmt.Sprintf("%d", total)
-				}).BaseStyle(s.FontSize(11), s.FontFeatures("tnum"), s.NoShrink(true)).
+				}).BaseStyle(s.Width(22), s.TextAlign(s.End), s.FontSize(11), s.FontFeatures("tnum"), s.SingleLine(true), s.NoShrink(true)).
 					Style(s.TextColor(func() s.Color { return tokens().TextMuted }))
 			})
 		},
@@ -370,7 +368,7 @@ func renderSidebar(state *SiteState, borderless bool) ui.Element {
 		}, func() {
 			for _, item := range overviewItems {
 				it := item
-				kit.SidebarItem(it.path, it.label, kit.SidebarItemOptions{Badge: it.badge}).
+				kit.SidebarItem(it.path, it.label, kit.SidebarItemOptions{}).
 					Hidden(func() bool {
 						return !sidebarMatches(matcher, pattern.Get(), it.label, it.path, it.keywords)
 					})
@@ -387,14 +385,18 @@ func renderSidebar(state *SiteState, borderless bool) ui.Element {
 			}, func() {
 				for _, pkg := range pkgs {
 					p := pkg
-					kit.SidebarItem("/packages/"+p.Slug, p.Title, kit.SidebarItemOptions{Badge: "Live"}).
+					kit.SidebarItem("/packages/"+p.Slug, p.Title, kit.SidebarItemOptions{Icon: p.Icon}).
+						Style(s.Dynamic(func() s.Attr {
+							t := tokens()
+							return s.Checked(s.Background(t.AccentSubtle), s.TextColor(t.AccentStrong))
+						})).
 						Hidden(func() bool {
 							return !sidebarMatches(matcher, pattern.Get(), p.Title, p.Slug, p.Summary, p.Keywords, string(p.Layer))
 						})
 				}
 			}).Hidden(func() bool { return visiblePkgCount(g.layer, pattern.Get()) == 0 })
 		}
-	})
+	}).Style(s.Background(func() s.Color { return tokens().Surface }))
 }
 
 func mountSiteActions(state *SiteState) {

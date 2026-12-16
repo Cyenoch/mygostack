@@ -304,7 +304,7 @@ func buildFuzzyCatalog() []fuzzyCatalogItem {
 	return catalog
 }
 
-func renderFuzzyPlayground(state *SiteState) {
+func renderFuzzyPlayground(_ *SiteState) {
 	tokens := kit.CurrentTokens()
 	catalog := buildFuzzyCatalog()
 
@@ -361,80 +361,94 @@ func renderFuzzyPlayground(state *SiteState) {
 		}
 	}, nil)
 
-	playgroundSplit(
-		func() {
-			surfaceCard(
-				fmt.Sprintf("Live Matcher over %d APIs", len(catalog)),
-				"Try multi-term cross-field queries like 'query rollback' or 'fsm cancel'.",
-				func() {
-					kit.BadgeWith(fmt.Sprintf("%d items", len(catalog)), kit.BadgeOptions{Tone: kit.BadgeNeutral, Pill: true})
-				},
-				func() {
-					kit.SearchInput(querySig, kit.InputOptions{
-						Label:       "Search 230 APIs",
-						Placeholder: "Try 'query rollback', 'form scope', or 'highlight'...",
+	highlighted := func(text string, summary bool) {
+		var spans []ui.Span
+		field := ui.Spans(func() []ui.Span {
+			t := tokens()
+			highlight := s.Of(s.Background(t.Accent.Alpha(.16)), s.TextColor(t.Accent), s.FontWeight(s.Bold))
+			spans = fuzzy.HighlightSpansInto(spans, text, searchMemo.Get().Pattern, highlight)
+			return spans
+		}).BaseStyle(s.SingleLine(true), s.Width(s.Fill), s.MinWidth(0)).Tooltip(text)
+		if summary {
+			field.Style(s.FontSize(11), s.TextColor(func() s.Color { return tokens().TextSecondary }))
+		} else {
+			field.Style(s.FontSize(13), s.Font("monospace"), s.TextColor(func() s.Color { return tokens().Foreground }))
+		}
+	}
+	playgroundSplit(func() {
+		playgroundStage(fmt.Sprintf("Live Matcher over %d APIs", len(catalog)), "Search across names, packages and summaries.", nil, func() {
+			kit.SurfaceRaised(func() {
+				kit.SearchInput(querySig, kit.InputOptions{Label: "Search 230 APIs", Placeholder: "Search APIs…"})
+				ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Width(s.Fill), s.Wrap(true), s.Gap(5)).Children(func() {
+					for _, term := range []string{"query rollback", "fsm cancel", "highlight"} {
+						kit.Button(term, kit.ButtonOptions{Size: kit.Small, Variant: kit.Secondary}).
+							Style(s.Radius(16), s.Padding(0, 9)).OnClick(func() { querySig.Set(term) })
+					}
+				})
+			}, s.Width(s.Fill), s.Padding(10), s.Gap(8), s.Radius(12), s.Dynamic(func() s.Attr { return s.Shadow(tokens().Resting) }))
+			ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Width(s.Fill), s.Wrap(true), s.Gap(6), s.Align(s.Center)).Children(func() {
+				opts := kit.CheckOptions{Override: kit.Override{Style: []s.Attr{s.Gap(4), s.FontSize(12)}}}
+				kit.Switch(multiTerm, "Multi-Term", opts)
+				kit.Switch(crossField, "Cross-Field", opts).Label("Cross-Field Terms")
+				kit.Switch(caseSensitive, "Case Sensitive", opts)
+				ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Gap(4), s.Align(s.Center)).Children(func() {
+					sectionLabel("Min Score")
+					var choices []kit.Choice
+					for _, label := range minScoreLabels {
+						choices = append(choices, kit.Choice{Label: label, Override: kit.Override{Style: []s.Attr{s.Padding(0, 5), s.FontFeatures("tnum"), s.FontSize(12)}}})
+					}
+					kit.SegmentedControl(minScoreIdx, kit.Choices{Label: "Minimum score", Items: choices})
+				})
+			})
+			scrollWell("Ranked APIs", 416, func() {
+				ui.Column().BaseStyle(s.Width(s.Fill), s.MinWidth(0)).Children(func() {
+					ui.Show(func() bool { return searchMemo.Get().TotalMatches == 0 }, func() {
+						ui.Column().
+							BaseStyle(s.Width(s.Fill), s.Height(414), s.Align(s.Center), s.Justify(s.Center)).
+							Children(func() { sectionLabel("No matches · Try fewer terms or a lower score") })
 					})
-
-					ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Wrap(true), s.Gap(12), s.Align(s.Center)).Children(func() {
-						kit.Switch(multiTerm, "Multi-Term", kit.CheckOptions{})
-						kit.Switch(crossField, "Cross-Field Terms", kit.CheckOptions{})
-						kit.Switch(caseSensitive, "Case Sensitive", kit.CheckOptions{})
-					})
-
-					ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Align(s.Center), s.Wrap(true), s.Gap(8)).Children(func() {
-						ui.Text("Min Score:").BaseStyle(s.FontSize(kit.TypeScale.XS), s.FontWeight(kit.TypeScale.LabelWeight)).
-							Style(s.TextColor(func() s.Color { return tokens().TextMuted }))
-						choices := make([]kit.Choice, len(minScoreLabels))
-						for i, l := range minScoreLabels {
-							choices[i] = kit.Choice{Label: l}
+					ui.For(func() []fuzzyHit { return searchMemo.Get().Hits }, func(h fuzzyHit) string { return h.Item.ID }, func(h fuzzyHit) {
+						tone := kit.BadgeViolet
+						switch h.Item.Package {
+						case "router", "form", "query":
+							tone = kit.BadgeSky
+						case "db", "db/persist", "db/sqltx":
+							tone = kit.BadgeTeal
 						}
-						kit.SegmentedControl(minScoreIdx, kit.Choices{
-							Label: "Minimum score",
-							Items: choices,
-						})
-					})
-
-					// Ranked results
-					ui.Column().BaseStyle(s.Width(s.Fill), s.Gap(6), s.MinWidth(0)).Children(func() {
-						ui.Show(func() bool { return searchMemo.Get().TotalMatches == 0 }, func() {
-							kit.Alert("No matches above MinScore threshold", kit.NoticeOptions{Tone: kit.InfoTone})
-						})
-
-						ui.For(func() []fuzzyHit { return searchMemo.Get().Hits }, func(h fuzzyHit) string { return h.Item.ID }, func(h fuzzyHit) {
-							var nameSpans []ui.Span
-							var summarySpans []ui.Span
+						ui.Row().
+							BaseStyle(s.Direction(s.Horizontal), s.Width(s.Fill), s.Height(54), s.Align(s.Center), s.Padding(0, 8), s.Gap(8), s.BorderWidth(0, 0, 1, 0)).
+							Style(s.BorderColor(func() s.Color { return tokens().BorderSubtle })).Children(func() {
+							fixedBadge(h.Item.Package, 76, kit.BadgeOptions{Tone: tone, Size: kit.Small, Pill: true}).Style(s.Width(76))
+							ui.Column().BaseStyle(s.Gap(2), s.Grow(1), s.Basis(0), s.MinWidth(0), s.Overflow(s.Clip)).Children(func() {
+								highlighted(h.Item.Name, false)
+								highlighted(h.Item.Summary, true)
+							})
 							ui.Row().
-								BaseStyle(s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Width(s.Fill), s.Padding(8, 10), s.Radius(10), s.BorderWidth(1), s.Gap(8)).
-								Style(s.Dynamic(func() s.Attr {
-									t := tokens()
-									return s.Of(s.Background(t.SurfaceMuted), s.BorderColor(t.BorderSubtle))
-								})).
-								Children(func() {
-									ui.Column().BaseStyle(s.Gap(2), s.Grow(1), s.MinWidth(0)).Children(func() {
-										ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
-											kit.BadgeWith(h.Item.Package, kit.BadgeOptions{Tone: kit.BadgeInfo, Size: kit.Small})
-											ui.Spans(func() []ui.Span {
-												t := tokens()
-												hl := s.Of(s.FontWeight(s.Bold), s.TextColor(t.Accent))
-												nameSpans = fuzzy.HighlightSpansInto(nameSpans, h.Item.Name, searchMemo.Get().Pattern, hl)
-												return nameSpans
-											}).BaseStyle(s.FontSize(13), s.Font("monospace")).
-												Style(s.TextColor(func() s.Color { return tokens().Foreground }))
-										})
-										ui.Spans(func() []ui.Span {
-											t := tokens()
-											hl := s.Of(s.FontWeight(s.Semibold), s.TextColor(t.Foreground))
-											summarySpans = fuzzy.HighlightSpansInto(summarySpans, h.Item.Summary, searchMemo.Get().Pattern, hl)
-											return summarySpans
-										}).BaseStyle(s.FontSize(11)).Style(s.TextColor(func() s.Color { return tokens().TextSecondary }))
-									})
-									kit.BadgeWith(fmt.Sprintf("%d", h.Score), kit.BadgeOptions{Tone: kit.BadgeNeutral, Size: kit.Small, Pill: true})
+								BaseStyle(s.Direction(s.Horizontal), s.Width(96), s.NoShrink(true), s.Align(s.Center), s.Gap(4)).
+								Style(s.When(isPhone, s.Direction(s.Vertical), s.Width(48))).Children(func() {
+								ui.Box().BaseStyle(s.Width(48), s.Height(5), s.Radius(3)).Style(s.Background(func() s.Color { return tokens().Border })).Children(func() {
+									ui.Box().BaseStyle(s.Height(5), s.Radius(3)).Style(s.Dynamic(func() s.Attr {
+										hits := searchMemo.Get().Hits
+										width := float32(0)
+										if len(hits) > 0 && hits[0].Score > 0 {
+											width = 48 * float32(h.Score) / float32(hits[0].Score)
+										}
+										return s.Of(s.Width(width), s.Background(tokens().Accent))
+									}))
 								})
+								ui.Text(func() string {
+									if searchMemo.Get().Pattern.Empty() {
+										return "—"
+									}
+									return fmt.Sprint(h.Score)
+								}).BaseStyle(s.Width(42), s.SingleLine(true), s.FontSize(12), s.FontFeatures("tnum"), s.TextAlign(s.End))
+							})
 						})
 					})
-				},
-			)
-		},
+				})
+			})
+		})
+	},
 		func() {
 			inspectorPanel("Runtime Inspector", "Zero-alloc SearchFieldsInto metrics", func() {
 				ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Wrap(true), s.Gap(8), s.Width(s.Fill)).Children(func() {
@@ -458,5 +472,4 @@ func renderFuzzyPlayground(state *SiteState) {
 			}, nil)
 		},
 	)
-	_ = state
 }
