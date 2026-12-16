@@ -160,6 +160,7 @@ type Table[T any] struct { /* private */ }
 func New[T any](data func() []T, key func(T) string, columns []Column[T], features ...Feature) *Table[T]
 func (g *Table[T]) LookupColumn(id string) (Column[T], bool)
 func (g *Table[T]) Rows() []Row[T]
+func (g *Table[T]) Grouped() bool
 func (g *Table[T]) Expanded() *ui.Set[string]
 func (g *Table[T]) GlobalFilter() string
 func (g *Table[T]) SetFilters(filters ...Filter[T])

@@ -29,6 +29,9 @@ func Grouping(first ColumnRef, rest ...ColumnRef) Feature {
 	return func(c *config) { c.groups = ids }
 }
 
+// Grouped reports whether [Grouping] is configured, even on an empty table.
+func (g *Table[T]) Grouped() bool { return g != nil && len(g.config.groups) > 0 }
+
 // GroupThenSort orders sibling groups by aggregate, falling back to the
 // grouping field when it has no aggregate. Leaves sort within their parents.
 // Equal groups keep encounter order.

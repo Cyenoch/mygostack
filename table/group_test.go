@@ -9,6 +9,21 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+func TestGrouped(t *testing.T) {
+	var g *table.Table[item]
+	if g.Grouped() {
+		t.Fatal("nil table reported grouping")
+	}
+	data := func() []item { return nil }
+	cols := []table.Column[item]{team.Column(table.GroupKey(team, strings.ToUpper))}
+	if table.New(data, item.key, cols).Grouped() {
+		t.Fatal("a groupable column alone should not enable grouping")
+	}
+	if !table.New(data, item.key, cols, table.Grouping(team)).Grouped() {
+		t.Fatal("grouping should be active even without rows")
+	}
+}
+
 func TestFormattedSearchAndNumericGroupOrder(t *testing.T) {
 	data := []item{{"1", "", 20}, {"2", "", 2}, {"3", "", 3}}
 	col := cost.Column(table.GroupKey(cost, strconv.Itoa), table.SearchText(cost, func(v int) string {
