@@ -353,7 +353,7 @@ func (m *Model[K]) SelectAll() {
 		return
 	}
 	vis := m.visibleCnt.Peek()
-	if vis == 0 || m.visibleSelectedCountPeek() == vis {
+	if vis == 0 || (m.visibleSelectedCountPeek() == vis && m.allSelectedClean(vis)) {
 		return
 	}
 	m.buf = m.buf[:0]
@@ -390,7 +390,7 @@ func (m *Model[K]) ToggleAllVisible() {
 		m.SelectAll()
 		return
 	}
-	if m.opts.DisallowEmpty && vis == 1 {
+	if m.opts.DisallowEmpty && vis == 1 && m.allSelectedClean(1) {
 		return
 	}
 
@@ -418,6 +418,21 @@ func (m *Model[K]) ToggleAllVisible() {
 // visible enabled item exists, one visible enabled item remains selected.
 func (m *Model[K]) Clear() {
 	m.clearSelection()
+}
+
+func (m *Model[K]) allSelectedClean(wantVis int) bool {
+	if m.selected.PeekLen() == wantVis {
+		return true
+	}
+	if m.opts.Prune != KeepMissing {
+		return false
+	}
+	for i, k := range m.keys {
+		if m.disabled[i] && m.selected.PeekHas(k) {
+			return false
+		}
+	}
+	return true
 }
 
 func (m *Model[K]) clearSelection() bool {

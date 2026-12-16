@@ -2713,15 +2713,15 @@ func TestQueryWriterSafeCharsAndInjectionSafety(t *testing.T) {
 		t.Fatalf("Raw fallback order = %q", got2)
 	}
 
-	// Regression: Del + re-set with an unrecorded Raw().Set must neither duplicate keys nor drop Raw() keys.
+	// Regression: Del + re-set with an unrecorded Raw().Set must place the re-inserted key at the post-deletion tail without duplicating keys or dropping Raw() keys.
 	w3 := router.NewQueryWriter(router.QueryWriterOptions{PreserveOrder: true})
 	w3.String("a", "1")
 	w3.String("b", "2")
 	w3.Raw().Del("a")
 	w3.Raw().Set("z", "9")
 	w3.String("a", "3")
-	if got3 := w3.Encode(); got3 != "a=3&b=2&z=9" {
-		t.Fatalf("Del + re-set order = %q, want %q", got3, "a=3&b=2&z=9")
+	if got3 := w3.Encode(); got3 != "b=2&a=3&z=9" {
+		t.Fatalf("Del + re-set order = %q, want %q", got3, "b=2&a=3&z=9")
 	}
 
 	// Regression: Raw().Set followed by QueryWriter.String on same key must not duplicate.

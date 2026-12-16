@@ -482,11 +482,12 @@ type QueryWriterOptions struct {
 
 // QueryWriter encodes typed search fields. Construct it with NewQueryWriter.
 type QueryWriter struct {
-	values   url.Values
-	opts     QueryWriterOptions
-	order    []string
-	safeMask [2]uint64
-	hasSafe  bool
+	values     url.Values
+	opts       QueryWriterOptions
+	order      []string
+	safeMask   [2]uint64
+	hasSafe    bool
+	rawExposed bool
 }
 
 // NewQueryWriter constructs an empty QueryWriter with optional encoding settings.
@@ -504,11 +505,23 @@ func NewQueryWriter(opts ...QueryWriterOptions) *QueryWriter {
 
 // Raw returns the underlying url.Values.
 func (w *QueryWriter) Raw() url.Values {
+	w.rawExposed = true
 	return w.values
 }
 
+func (w *QueryWriter) pruneDeletedOrder() {
+	if !w.rawExposed || len(w.order) == 0 {
+		return
+	}
+	w.order = slices.DeleteFunc(w.order, func(k string) bool { return len(w.values[k]) == 0 })
+}
+
 func (w *QueryWriter) recordKey(key string) {
-	if w.opts.PreserveOrder && !slices.Contains(w.order, key) {
+	if !w.opts.PreserveOrder {
+		return
+	}
+	w.pruneDeletedOrder()
+	if !slices.Contains(w.order, key) {
 		w.order = append(w.order, key)
 	}
 }
@@ -520,6 +533,9 @@ func (w *QueryWriter) set(key, val string) {
 
 // Encode returns the URL-encoded query string.
 func (w *QueryWriter) Encode() string {
+	if w.opts.PreserveOrder {
+		w.pruneDeletedOrder()
+	}
 	if len(w.values) == 0 {
 		return ""
 	}

@@ -600,8 +600,8 @@ func (n *Navigator) dispatch(p pendingNav) {
 		return
 	}
 	if p.kind != navGo && p.kind != navInitial && normLoc == fromLoc && (n.ready.Peek() || n.uiCtx == nil) {
-		if p.redirectCount > 0 {
-			n.phaseSig.Set(NavIdle)
+		if p.redirectCount > 0 || n.guardCan != nil || n.pending != nil || n.phaseSig.Peek() != NavIdle {
+			n.cancelNavigation()
 		}
 		return
 	}

@@ -458,6 +458,7 @@ func (m *Model[K]) syncFocusIdx() int {
 			m.hasRangeSpan = false
 			return idx
 		}
+		m.focusIdx = -1
 		return -1
 	}
 	if m.focusIdx >= 0 && m.focusIdx < len(m.keys) && m.keys[m.focusIdx] == st.key && !m.disabled[m.focusIdx] {
@@ -467,6 +468,7 @@ func (m *Model[K]) syncFocusIdx() int {
 		m.focusIdx = idx
 		return idx
 	}
+	m.focusIdx = -1
 	return -1
 }
 
