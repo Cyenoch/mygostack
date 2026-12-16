@@ -5,14 +5,95 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
+	"weak"
 
 	"github.com/Cyenoch/mygostack/query"
+	"github.com/egoist/mygo/apptest"
 	"github.com/egoist/mygo/ui"
 )
+
+var beforeReady, detachedBeforeReady *query.Client
+
+func TestMain(m *testing.M) {
+	if runtime.GOOS == "js" {
+		os.Exit(m.Run())
+	}
+	beforeReady = query.NewClient()
+	first := beforeReady.AttachApp()
+	beforeReady.AttachApp()
+	first()
+	first()
+	detachedBeforeReady = query.NewClient()
+	detach := detachedBeforeReady.AttachApp()
+	detach()
+	code := apptest.Run(m)
+	beforeReady.Close()
+	detachedBeforeReady.Close()
+	os.Exit(code)
+}
+
+func TestAttachAppNetworkAtStartup(t *testing.T) {
+	if runtime.GOOS == "js" {
+		t.Skip("requires the MyGo fake desktop event loop")
+	}
+	// The fake desktop starts offline. A detached client stays online.
+	def := query.Define(query.Spec[int, int]{
+		Name:  "connectivity",
+		Fetch: func(context.Context, int) (int, error) { return 1, nil },
+	})
+	if _, err := beforeReady.Ensure(t.Context(), def, 1); !errors.Is(err, query.ErrOffline) {
+		t.Fatalf("second pre-run owner lost its attachment: %v", err)
+	}
+	if _, err := detachedBeforeReady.Ensure(t.Context(), def, 1); err != nil {
+		t.Fatalf("detached before ready: %v", err)
+	}
+	c := query.NewClient()
+	defer c.Close()
+	detach := c.AttachApp()
+	defer detach()
+	if _, err := c.Ensure(t.Context(), def, 1); !errors.Is(err, query.ErrOffline) {
+		t.Fatalf("attachment after ready: %v", err)
+	}
+}
+
+func TestAttachAppNilClient(t *testing.T) {
+	var c *query.Client
+	detach := c.AttachApp()
+	detach()
+}
+
+func TestAttachAppCloseReleasesClient(t *testing.T) {
+	ref := func() weak.Pointer[query.Client] {
+		c := query.NewClient()
+		c.AttachApp()
+		c.Close()
+		return weak.Make(c)
+	}()
+	runtime.GC()
+	if ref.Value() != nil {
+		t.Fatal("app listeners retained a closed client")
+	}
+}
+
+func TestAttachAppConcurrentDetachAndClose(t *testing.T) {
+	c := query.NewClient()
+	detach := c.AttachApp()
+	done := make(chan struct{})
+	go func() {
+		detach()
+		close(done)
+	}()
+	c.Close()
+	<-done
+	detach()
+	c.AttachApp()()
+}
 
 func assertTesterClean(t *testing.T, tt *ui.Tester) {
 	t.Helper()
@@ -2420,10 +2501,12 @@ func TestMutationCloseBeforeSettlementReleasesWorker(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := query.NewClient()
 		defer c.Close()
+		prepared := make(chan struct{})
 		var workerCtx context.Context
 		var m *query.Mutation[int, int]
 		tt := ui.NewTester(func() {
 			m = query.UseMutation(c, func(ctx context.Context, v int) (int, error) {
+				<-prepared // The first frame drains posts until the queue is empty.
 				workerCtx = ctx
 				return v, nil
 			})
@@ -2433,6 +2516,7 @@ func TestMutationCloseBeforeSettlementReleasesWorker(t *testing.T) {
 		go func() { _, err := m.MutateAsync(context.Background(), 1); done <- err }()
 		synctest.Wait()
 		tt.Frame()
+		close(prepared)
 		synctest.Wait()
 		if workerCtx == nil || !m.Pending().Peek() {
 			t.Fatal("expected worker result awaiting UI settlement")

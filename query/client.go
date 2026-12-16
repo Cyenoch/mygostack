@@ -326,6 +326,7 @@ type Client struct {
 	online  bool
 	metered atomic.Bool
 	closed  atomic.Bool
+	app     *appBinding
 	baseCtx context.Context
 	cancel  context.CancelFunc
 }
@@ -375,24 +376,101 @@ func (c *Client) WithActive(active ui.Reader[bool]) Handle {
 	return ActiveScope{client: c, active: active}
 }
 
-// AttachApp explicitly binds OS network monitoring (mygo.Network) and memory pressure
-// eviction (mygo.App.OnMemoryWarning). Call on the UI thread during App.Run. Call the returned
-// detach function before closing the client.
+// AttachApp binds network monitoring and memory pressure eviction on the UI
+// thread. Before App.Run, binding waits for App.OnReady. Each call returns
+// an idempotent release function. The last release or Close detaches the
+// binding. A nil or closed client returns a no-op.
 func (c *Client) AttachApp() func() {
-	st := mygo.Network.Status()
-	c.SetOnline(st.Online)
-	c.SetMetered(st.Metered)
+	if c == nil {
+		return func() {}
+	}
+	c.mu.Lock()
+	if c.closed.Load() {
+		c.mu.Unlock()
+		return func() {}
+	}
+	if b := c.app; b != nil {
+		b.owners++
+		c.mu.Unlock()
+		return sync.OnceFunc(b.release)
+	}
+	b := &appBinding{owners: 1}
+	b.client.Store(c)
+	c.app = b
+	if !mygo.App.IsReady() {
+		start := sync.OnceFunc(b.start)
+		b.off = mygo.App.OnReady(start)
+		c.mu.Unlock()
+		if mygo.App.IsReady() { // Ready raced with registration.
+			mygo.App.WhenReady(start)
+		}
+	} else {
+		c.mu.Unlock()
+		b.start()
+	}
+	return sync.OnceFunc(b.release)
+}
 
-	offNet := mygo.Network.OnChanged(func(s mygo.NetworkStatus) {
+// MyGo can retain removed listeners or already have snapshotted them.
+// Clearing client releases the cache and disables those callbacks.
+type appBinding struct {
+	client atomic.Pointer[Client]
+	// Client.mu guards owners and off.
+	owners int
+	off    func()
+}
+
+func (b *appBinding) start() {
+	c := b.client.Load()
+	if c == nil {
+		return
+	}
+	status := mygo.Network.Status()
+	c.mu.Lock()
+	if c.app != b {
+		c.mu.Unlock()
+		return
+	}
+	if b.off != nil {
+		b.off()
+	}
+	offNet := mygo.Network.OnChanged(b.networkChanged)
+	offMem := mygo.App.OnMemoryWarning(func() {
+		if c := b.client.Load(); c != nil {
+			c.EvictUnused()
+		}
+	})
+	b.off = func() { offNet(); offMem() }
+	c.mu.Unlock()
+	b.networkChanged(status)
+}
+
+func (b *appBinding) networkChanged(s mygo.NetworkStatus) {
+	if c := b.client.Load(); c != nil {
 		c.SetOnline(s.Online)
 		c.SetMetered(s.Metered)
-	})
-	offMem := mygo.App.OnMemoryWarning(func() {
-		c.EvictUnused()
-	})
-	return func() {
-		offNet()
-		offMem()
+	}
+}
+
+func (b *appBinding) release() {
+	if c := b.client.Load(); c != nil {
+		c.mu.Lock()
+		b.owners--
+		if b.owners == 0 && c.app == b {
+			c.detachAppLocked()
+		}
+		c.mu.Unlock()
+	}
+}
+
+func (c *Client) detachAppLocked() {
+	if b := c.app; b != nil {
+		c.app = nil
+		b.client.Store(nil)
+		if b.off != nil {
+			b.off()
+			b.off = nil
+		}
 	}
 }
 
@@ -437,13 +515,14 @@ func (c *Client) EvictUnused() {
 	c.mu.Unlock()
 }
 
-// Close cancels all in-flight fetches, stops GC and retry timers, and clears caches.
+// Close detaches app hooks, cancels in-flight fetches, stops timers and clears caches.
 func (c *Client) Close() {
 	c.mu.Lock()
 	if !c.closed.CompareAndSwap(false, true) {
 		c.mu.Unlock()
 		return
 	}
+	c.detachAppLocked()
 	c.cancel()
 	for _, tbl := range c.buckets {
 		tbl.clearAll(c)
