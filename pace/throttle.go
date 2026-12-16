@@ -36,8 +36,8 @@ const (
 	throttleCoolingTrailing
 )
 
-// Throttler limits callback invocations to at most once per Interval using an
-// explicit phase state machine.
+// Throttler limits callbacks from Trigger to at most once per Interval.
+// Only a pending trailing invocation needs a timer.
 type Throttler[T any] struct {
 	mu       sync.Mutex
 	fn       func(T)
@@ -73,56 +73,52 @@ func NewThrottler[T any](fn func(T), opts ThrottleOptions) *Throttler[T] {
 // Trigger feeds v into the throttler.
 func (t *Throttler[T]) Trigger(v T) {
 	t.mu.Lock()
-	now := t.clock.Now()
-
-	switch t.phase {
-	case throttleIdle:
-		if t.interval == 0 {
-			t.mu.Unlock()
-			t.fn(v)
-			return
-		}
-		if t.edge == ThrottleTrailing {
-			t.phase = throttleCoolingTrailing
-			t.latest = v
-			t.scheduleLocked(now)
-			sig := t.pendingSig
-			t.mu.Unlock()
-			if sig != nil {
-				sig.Set(true)
-			}
-			return
-		}
-		// ThrottleLeading or ThrottleLeadingTrailing
-		t.phase = throttleCooling
-		t.scheduleLocked(now)
-		t.mu.Unlock()
-		t.fn(v)
-		return
-
-	case throttleCooling:
-		if t.edge == ThrottleLeading {
-			t.mu.Unlock()
-			return
-		}
-		t.latest = v
-		t.phase = throttleCoolingTrailing
-		sig := t.pendingSig
-		t.mu.Unlock()
-		if sig != nil {
-			sig.Set(true)
-		}
-		return
-
-	case throttleCoolingTrailing:
+	if t.phase == throttleCoolingTrailing {
 		t.latest = v
 		t.mu.Unlock()
 		return
 	}
+	now := t.clock.Now()
+	if t.coolingLocked(now) {
+		if t.edge == ThrottleLeading {
+			t.mu.Unlock()
+			return
+		}
+	} else if t.edge == ThrottleTrailing && t.interval > 0 {
+		t.nextAllowed = now.Add(t.interval)
+	} else {
+		t.coolLocked(now)
+		t.mu.Unlock()
+		t.fn(v)
+		return
+	}
+	t.latest = v
+	t.phase = throttleCoolingTrailing
+	t.timerStop = t.clock.AfterFunc(t.nextAllowed.Sub(now), t.timerFn)
+	sig := t.pendingSig
+	t.mu.Unlock()
+	if sig != nil {
+		sig.Set(true)
+	}
 }
 
-// Flush immediately invokes any pending trailing value, clears the active
-// cooldown timer, and returns whether an invocation occurred.
+// TriggerNow discards any pending value and calls fn(v) synchronously on the
+// caller's thread, regardless of Edge. It starts a fresh, timer-free cooldown.
+func (t *Throttler[T]) TriggerNow(v T) {
+	t.mu.Lock()
+	wasPending := t.phase == throttleCoolingTrailing
+	t.resetLocked()
+	t.coolLocked(t.clock.Now())
+	sig := t.pendingSig
+	t.mu.Unlock()
+	if wasPending && sig != nil {
+		sig.Set(false)
+	}
+	t.fn(v)
+}
+
+// Flush immediately invokes any pending trailing value and ends its cooldown.
+// It returns false and leaves the cooldown intact if no value is pending.
 func (t *Throttler[T]) Flush() bool {
 	t.mu.Lock()
 	if t.phase != throttleCoolingTrailing {
@@ -140,22 +136,19 @@ func (t *Throttler[T]) Flush() bool {
 	return true
 }
 
-// Cancel stops any active cooldown timer, drops any pending trailing value,
+// Cancel ends the cooldown, drops any pending trailing value,
 // and returns whether the throttler was active.
 func (t *Throttler[T]) Cancel() bool {
 	t.mu.Lock()
-	if t.phase == throttleIdle {
-		t.mu.Unlock()
-		return false
-	}
 	wasPending := t.phase == throttleCoolingTrailing
+	active := wasPending || t.coolingLocked(t.clock.Now())
 	t.resetLocked()
 	sig := t.pendingSig
 	t.mu.Unlock()
 	if wasPending && sig != nil {
 		sig.Set(false)
 	}
-	return true
+	return active
 }
 
 // Pending reports whether a trailing invocation is queued.
@@ -209,15 +202,16 @@ func (t *Throttler[T]) PendingSignal() ui.Reader[bool] {
 func (t *Throttler[T]) NextAllowedAt() time.Time {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.phase == throttleIdle {
-		return t.clock.Now()
+	now := t.clock.Now()
+	if t.phase == throttleCoolingTrailing || t.coolingLocked(now) {
+		return t.nextAllowed
 	}
-	return t.nextAllowed
+	return now
 }
 
 func (t *Throttler[T]) onTimer() {
 	t.mu.Lock()
-	if t.phase == throttleIdle {
+	if t.phase != throttleCoolingTrailing {
 		t.mu.Unlock()
 		return
 	}
@@ -226,23 +220,10 @@ func (t *Throttler[T]) onTimer() {
 		t.mu.Unlock()
 		return
 	}
-	if t.phase == throttleCooling {
-		t.resetLocked()
-		t.mu.Unlock()
-		return
-	}
-	// throttleCoolingTrailing
 	val := t.latest
-	var zero T
-	t.latest = zero
-	t.timerStop = nil
-	if t.edge == ThrottleLeadingTrailing && t.interval > 0 {
-		// Preserve minimum spacing by entering a fresh cooling interval.
-		t.phase = throttleCooling
-		t.scheduleLocked(now)
-	} else {
-		t.phase = throttleIdle
-		t.nextAllowed = time.Time{}
+	t.resetLocked()
+	if t.edge == ThrottleLeadingTrailing {
+		t.coolLocked(now)
 	}
 	sig := t.pendingSig
 	t.mu.Unlock()
@@ -252,20 +233,20 @@ func (t *Throttler[T]) onTimer() {
 	t.fn(val)
 }
 
-func (t *Throttler[T]) scheduleLocked(now time.Time) {
+func (t *Throttler[T]) coolLocked(now time.Time) {
+	t.phase = throttleCooling
 	t.nextAllowed = now.Add(t.interval)
-	t.timerStop = t.clock.AfterFunc(t.interval, t.timerFn)
 }
 
-func (t *Throttler[T]) stopTimerLocked() {
+func (t *Throttler[T]) coolingLocked(now time.Time) bool {
+	return t.phase == throttleCooling && now.Before(t.nextAllowed)
+}
+
+func (t *Throttler[T]) resetLocked() {
 	if t.timerStop != nil {
 		t.timerStop()
 		t.timerStop = nil
 	}
-}
-
-func (t *Throttler[T]) resetLocked() {
-	t.stopTimerLocked()
 	var zero T
 	t.latest = zero
 	t.phase = throttleIdle

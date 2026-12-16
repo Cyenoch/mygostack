@@ -79,6 +79,17 @@ func BenchmarkThrottlerTrigger(b *testing.B) {
 	th.Cancel()
 }
 
+func BenchmarkThrottlerTriggerNow(b *testing.B) {
+	th := pace.NewThrottler(func(int) {}, pace.ThrottleOptions{
+		Interval: 50 * time.Millisecond,
+		Clock:    pace.NewManualClock(time.Time{}),
+	})
+	b.ReportAllocs()
+	for b.Loop() {
+		th.TriggerNow(1)
+	}
+}
+
 func BenchmarkAsyncQueuerEnqueue(b *testing.B) {
 	done := make(chan struct{}, 1)
 	q := pace.NewAsyncQueuer(func(_ context.Context, v int) (int, error) {

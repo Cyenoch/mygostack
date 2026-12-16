@@ -1,14 +1,108 @@
 package pace_test
 
 import (
+	"context"
 	"runtime"
+	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 	"weak"
 
 	"github.com/Cyenoch/mygostack/pace"
+	"github.com/egoist/mygo/ui"
 )
+
+func TestThrottlerTriggerNowBetweenStrokes(t *testing.T) {
+	clk := pace.NewManualClock(time.Unix(0, 0))
+	var got []int
+	th := pace.NewThrottler(func(v int) { got = append(got, v) }, pace.ThrottleOptions{
+		Interval: 100 * time.Millisecond,
+		Clock:    clk,
+	})
+	th.Trigger(1)
+	clk.Advance(20 * time.Millisecond)
+	th.Trigger(2)
+	th.TriggerNow(3)
+	if !slices.Equal(got, []int{1, 3}) || th.Pending() || th.Flush() || clk.Pending() != 0 {
+		t.Fatalf("release: calls=%v pending=%t timers=%d", got, th.Pending(), clk.Pending())
+	}
+	deadline := clk.Now().Add(100 * time.Millisecond)
+	clk.Advance(30 * time.Millisecond)
+	th.Trigger(4)
+	clk.Advance(69 * time.Millisecond)
+	if !th.Pending() || len(got) != 2 || !th.NextAllowedAt().Equal(deadline) {
+		t.Fatalf("next stroke: calls=%v pending=%t deadline=%v", got, th.Pending(), th.NextAllowedAt())
+	}
+	clk.Advance(time.Millisecond)
+	if !slices.Equal(got, []int{1, 3, 4}) {
+		t.Fatal(got)
+	}
+}
+
+func TestThrottlerTriggerNowLeadingCancelAndExpiry(t *testing.T) {
+	clk := pace.NewManualClock(time.Time{})
+	var got []int
+	th := pace.NewThrottler(func(v int) { got = append(got, v) }, pace.ThrottleOptions{
+		Interval: time.Second, Clock: clk, Edge: pace.ThrottleLeading,
+	})
+	th.TriggerNow(1)
+	th.Trigger(2)
+	if clk.Pending() != 0 || !th.Cancel() {
+		t.Fatal("expected an active cooldown without a timer")
+	}
+	th.Trigger(3)
+	th.TriggerNow(4)
+	clk.Advance(2 * time.Second)
+	if !th.NextAllowedAt().Equal(clk.Now()) || th.Cancel() {
+		t.Fatal("expired cooldown still active")
+	}
+	th.Trigger(5)
+	if !slices.Equal(got, []int{1, 3, 4, 5}) {
+		t.Fatal(got)
+	}
+}
+
+func TestThrottlerTriggerNowUIQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := pace.NewManualClock(time.Time{})
+		var th *pace.Throttler[int]
+		var q *pace.AsyncQueuer[int, int]
+		var got []int
+		tt := ui.NewTester(func() {
+			q = pace.UseAsyncQueuer(func(_ context.Context, v int) (int, error) { return v, nil },
+				pace.AsyncQueueOptions[int]{OnSuccess: func(v int) { got = append(got, v) }})
+			th = pace.UseThrottler(func(v int) { q.Enqueue(v) }, pace.ThrottleOptions{
+				Interval: time.Second, Clock: clk, Edge: pace.ThrottleTrailing,
+			})
+			ui.Textf("pending:%v", th.PendingSignal())
+		}, 200, 100)
+		defer tt.Close()
+		th.Trigger(1)
+		tt.Frame()
+		if !tt.HasExactText("pending:true") {
+			t.Fatal(tt.Texts())
+		}
+		th.TriggerNow(2)
+		synctest.Wait()
+		if len(got) != 0 {
+			t.Fatal("worker delivered before UI frame", got)
+		}
+		tt.Frame()
+		if !tt.HasExactText("pending:false") || !slices.Equal(got, []int{2}) {
+			t.Fatal(tt.Texts(), got)
+		}
+		th.TriggerNow(3)
+		synctest.Wait()
+		q.Stop()
+		tt.Frame()
+		if !slices.Equal(got, []int{2}) {
+			t.Fatal("delivered after queue stop", got)
+		}
+		assertCleanTester(t, tt)
+	})
+}
 
 func TestThrottlerLeadingTrailing(t *testing.T) {
 	start := time.Unix(100, 0)
