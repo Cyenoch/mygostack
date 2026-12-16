@@ -112,8 +112,9 @@
 //	}
 //
 // Run sqlc first. NewStoreRepo(pool, queries, hub) wraps same-package Queries.
-// UseGet(win, key, active...) tracks a comparable key. A parameterless read
-// omits key. Edit(ctx, arg) runs through WithTx and publishes after commit.
-// Use table=todos for table-wide dependencies or write,all for database-wide
-// invalidation. Review scopes whenever generated sqlc sources change.
+// UseGet(key, opts ...db.LiveOptions) tracks a comparable key. A parameterless
+// read omits key (for example, UseList(opts ...db.LiveOptions)). Edit(ctx, arg)
+// runs through WithTx and publishes after commit. Use table=todos for
+// table-wide dependencies or write,all for database-wide invalidation. Review
+// scopes whenever generated sqlc sources change.
 package main
