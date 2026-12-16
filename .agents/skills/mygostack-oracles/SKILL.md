@@ -45,3 +45,13 @@ Whenever a bug is reported or discovered by probes/fuzzing:
 1. **RED First**: Encode the violated contract in the owning `oracle.Property` (adding a `Constructed` or `Fixed` witness if needed) and run `go test` on **unchanged** production code. Capture the shrunken minimal Go counterexample.
 2. **Minimal Production Fix**: Fix the root cause in production code without weakening `Law`, `Model`, `Check`, or generator domain.
 3. **GREEN + Regression Pin**: Pin the minimal shrunken witness in `Property.Fixed`, rerun `go test -race` and bounded `go test -fuzz=FuzzOracle -fuzztime=5s`, and verify WASM `go list -deps` hygiene.
+
+## 4. Disk-Clean AST Mutant-Schemata Gap Audit (`internal/cmd/oraclegaps`)
+
+Whenever adding or changing stateful runtime logic, audit Oracle sensitivity with the zero-disk-write `-overlay` mutant runner:
+
+```sh
+GOWORK=off go run ./internal/cmd/oraclegaps -pkg ./<package>
+```
+
+Inspect any `survived` or unexpected `branch-never-taken` / `unreached` sites and close genuine behavioral gaps via `Constructed` reach or stronger `Check` projections without copying production shortcuts into `Model`.
