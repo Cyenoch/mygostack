@@ -117,4 +117,29 @@
 // runs through WithTx and publishes after commit. Use table=todos for
 // table-wide dependencies or write,all for database-wide invalidation. Review
 // scopes whenever generated sqlc sources change.
+//
+// # AI tools
+//
+//	// QueryLogs searches recent service logs by cluster and severity.
+//	//mygostack:tool name=query_logs
+//	type QueryLogs struct {
+//	    // Target cluster identifier.
+//	    Cluster string            `json:"cluster" tool:"enum=prod-us|prod-eu|canary"`
+//	    Limit   int               `json:"limit,omitempty" tool:"desc=Maximum rows"`
+//	    Tags    []string          `json:"tags,omitempty"`
+//	    Labels  map[string]string `json:"labels,omitempty"`
+//	    Cursor  *string           `json:"cursor"`
+//	    Secret  string            `json:"-"`
+//	}
+//
+// Tool structs emit QueryLogsToolName, QueryLogsToolSchema (json.RawMessage),
+// ToolMetadata() and ToolSchema() without runtime reflection, allowing
+// ai.DefineTool to adopt the schema and metadata automatically. Names default
+// to snake_case of the Go struct name unless overridden with name=...;
+// descriptions default to struct and field doc comments unless overridden with
+// desc=... (or single-quoted desc='...' when commas appear in a tag). Exported
+// non-pointer fields without omitempty or omitzero are listed in required unless
+// tagged tool:"optional" (or tool:"required" to require a pointer/omitempty
+// field). Pipe-separated enum=a|b|c validates scalar string, integer and float
+// literals at generation time.
 package main

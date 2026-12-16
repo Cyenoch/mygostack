@@ -168,11 +168,12 @@ func generate(dir, out string) error {
 	o := &output{imports: make(map[string]string), names: maps.Clone(p.names), fileImports: fileImports}
 	bindings := actionBindings{ids: make(map[string]token.Position)}
 	tables := make(map[string]relation)
+	toolNames := make(map[string]token.Position)
 	for _, m := range p.models {
 		switch m.kind {
 		case "form", "route", "search":
 			err = p.readFields(m)
-		case "table", "fsm", "db":
+		case "table", "fsm", "db", "tool":
 			if o.pkg == nil {
 				o.pkg, err = p.check(dir)
 			}
@@ -193,6 +194,8 @@ func generate(dir, out string) error {
 			err = o.actions(p, m, &bindings)
 		case "db":
 			err = o.database(p, m, tables)
+		case "tool":
+			err = o.tool(p, m, toolNames)
 		}
 		if err != nil {
 			return err
@@ -292,15 +295,28 @@ func (p *sourcePackage) check(dir string) (*types.Package, error) {
 	}
 	files := p.files
 	var methods strings.Builder
+	jsonAlias := "_mygostack_json"
+	for p.names[jsonAlias].Line != 0 {
+		jsonAlias += "_"
+	}
+	var needJSON bool
 	for _, m := range p.models {
-		if m.kind == "fsm" {
+		switch m.kind {
+		case "fsm":
 			fmt.Fprintf(&methods, "func (%s) String() string\n", m.name)
+		case "tool":
+			needJSON = true
+			fmt.Fprintf(&methods, "func (%s) ToolMetadata() (string, string)\nfunc (%s) ToolSchema() %s.RawMessage\n", m.name, m.name, jsonAlias)
 		}
 	}
 	if methods.Len() > 0 {
 		// Check method expressions and interface assignments on the first run.
 		// Put stubs first so duplicate methods point to the handwritten source.
-		stub, err := parser.ParseFile(p.fset, "mygostackgen.go", "package "+p.name+"\n"+methods.String(), parser.SkipObjectResolution)
+		hdr := "package " + p.name + "\n"
+		if needJSON {
+			hdr += fmt.Sprintf("import %s \"encoding/json\"\n", jsonAlias)
+		}
+		stub, err := parser.ParseFile(p.fset, "mygostackgen.go", hdr+methods.String(), parser.SkipObjectResolution)
 		if err != nil {
 			return nil, err
 		}
@@ -341,6 +357,7 @@ func (p *sourcePackage) importNames(dir string) (map[string]token.Position, erro
 type model struct {
 	pos                         token.Position
 	kind, name, pattern, search string
+	doc                         *ast.CommentGroup
 	fields                      []field
 	parent                      string
 }
@@ -452,10 +469,17 @@ func scan(dir string) (*sourcePackage, error) {
 						return nil, fmt.Errorf("%s: multiple directives on %s", pos, s.Name)
 					}
 					annotated = true
-					m := &model{pos: pos, name: s.Name.Name}
+					m := &model{pos: pos, name: s.Name.Name, doc: doc}
 					switch args := strings.Fields(text); {
-					case len(args) == 1 && slices.Contains([]string{"form", "search", "table", "fsm", "actions", "db"}, args[0]):
+					case len(args) == 1 && slices.Contains([]string{"form", "search", "table", "fsm", "actions", "db", "tool"}, args[0]):
 						m.kind = args[0]
+					case len(args) >= 2 && args[0] == "tool":
+						m.kind = "tool"
+						var tErr error
+						m.pattern, m.search, tErr = parseToolDirective(pos, text)
+						if tErr != nil {
+							return nil, tErr
+						}
 					case (len(args) == 2 || len(args) == 3) && args[0] == "route":
 						m.kind, m.pattern = args[0], args[1]
 						if len(args) == 3 {
@@ -565,8 +589,15 @@ func parseTags(lit *ast.BasicLit) (map[string]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	return parseRawStructTag(s)
+}
+
+func parseRawStructTag(raw string) (map[string]string, error) {
+	if raw == "" {
+		return nil, nil
+	}
 	tags := make(map[string]string)
-	for s = strings.TrimSpace(s); s != ""; s = strings.TrimSpace(s) {
+	for s := strings.TrimSpace(raw); s != ""; s = strings.TrimSpace(s) {
 		key, rest, ok := strings.Cut(s, ":")
 		_, dup := tags[key]
 		if !ok || key == "" || dup || strings.ContainsAny(key, " \t\n\"") || !strings.HasPrefix(rest, `"`) {
