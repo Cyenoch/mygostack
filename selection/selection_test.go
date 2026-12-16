@@ -1209,6 +1209,523 @@ func TestFineGrainedReactivityIsolationAndSingleFlush(t *testing.T) {
 	})
 }
 
+func TestZeroValueKeyWithNativeListBindFocus(t *testing.T) {
+	t.Run("0-based int keys single-select", func(t *testing.T) {
+		type rowItem struct {
+			ID   int
+			Name string
+		}
+		items := ui.NewSignalFunc([]rowItem{
+			{ID: 0, Name: "Zero"},
+			{ID: 1, Name: "One"},
+			{ID: 2, Name: "Two"},
+		}, nil)
+		sel := selection.New[int](selection.Options{FocusRepair: selection.RepairClear})
+
+		tt := ui.NewTester(func() {
+			ui.WatchFunc(items.Get, func(cur, _ []rowItem) {
+				selection.SyncItems(sel, cur, func(it rowItem) int { return it.ID }, nil)
+			}, nil)
+			ui.List(items, func(it rowItem) int { return it.ID }, func(it rowItem, row ui.ListRow) {
+				ui.Text(func() string {
+					if row.Selected() {
+						return "*" + it.Name
+					}
+					return it.Name
+				})
+			}).Select(sel.BindFocus(-1)).Label("list").Style(style.Grow(1))
+		}, 300, 200)
+		defer tt.Close()
+		tt.Frame()
+
+		if k, ok := sel.Focused(); ok || k != 0 || sel.IsFocused(0) {
+			t.Fatalf("initial focus = (%d, %v), IsFocused(0)=%v; want unfocused", k, ok, sel.IsFocused(0))
+		}
+		if tt.HasExactText("*Zero") || !tt.HasExactText("Zero") {
+			t.Fatalf("row 0 misfocused on initial mount: texts=%v", tt.Texts())
+		}
+
+		if err := tt.Click("Zero"); err != nil {
+			t.Fatal(err)
+		}
+		if k, ok := sel.Focused(); !ok || k != 0 || !sel.IsFocused(0) || !tt.HasExactText("*Zero") {
+			t.Fatalf("clicking Zero failed: Focused=(%d,%v) IsFocused(0)=%v texts=%v", k, ok, sel.IsFocused(0), tt.Texts())
+		}
+
+		if err := tt.Click("Two"); err != nil {
+			t.Fatal(err)
+		}
+		if !sel.IsFocused(2) || sel.IsFocused(0) || !tt.HasExactText("*Two") || tt.HasExactText("*Zero") {
+			t.Fatalf("clicking Two failed: texts=%v", tt.Texts())
+		}
+
+		sel.ClearFocus()
+		tt.Frame()
+		if k, ok := sel.Focused(); ok || sel.IsFocused(2) || tt.HasExactText("*Zero") || tt.HasExactText("*Two") {
+			t.Fatalf("ClearFocus misfocused: Focused=(%d,%v) texts=%v", k, ok, tt.Texts())
+		}
+
+		// RepairClear removing focused row 0 must not leave row 0 misfocused when re-added.
+		sel.Focus(0)
+		tt.Frame()
+		if !tt.HasExactText("*Zero") {
+			t.Fatalf("Focus(0) did not highlight row 0: texts=%v", tt.Texts())
+		}
+		items.Set([]rowItem{{ID: 1, Name: "One"}, {ID: 2, Name: "Two"}})
+		tt.Frame()
+		items.Set([]rowItem{{ID: 0, Name: "Zero"}, {ID: 1, Name: "One"}, {ID: 2, Name: "Two"}})
+		tt.Frame()
+		if _, ok := sel.Focused(); ok || tt.HasExactText("*Zero") {
+			t.Fatalf("row 0 misfocused after RepairClear + re-add: texts=%v", tt.Texts())
+		}
+
+		// Arrow Down from unfocused state should focus row 0 ("Zero"), not row 1.
+		tt.Key(0, ui.KeyDown)
+		tt.Frame()
+		if k, ok := sel.Focused(); !ok || k != 0 || !tt.HasExactText("*Zero") {
+			t.Fatalf("KeyDown from unfocused = (%d, %v), texts=%v; want 0", k, ok, tt.Texts())
+		}
+		assertNoDiagnostics(t, tt)
+	})
+
+	t.Run("0-based int keys multi-select", func(t *testing.T) {
+		type rowItem struct {
+			ID   int
+			Name string
+		}
+		items := ui.NewSignalFunc([]rowItem{
+			{ID: 0, Name: "Zero"},
+			{ID: 1, Name: "One"},
+			{ID: 2, Name: "Two"},
+		}, nil)
+		sel := selection.New[int](selection.Options{FocusRepair: selection.RepairClear})
+
+		tt := ui.NewTester(func() {
+			ui.WatchFunc(items.Get, func(cur, _ []rowItem) {
+				selection.SyncItems(sel, cur, func(it rowItem) int { return it.ID }, nil)
+			}, nil)
+			ui.List(items, func(it rowItem) int { return it.ID }, func(it rowItem, row ui.ListRow) {
+				ui.Text(it.Name)
+			}).SelectMany(sel.Set()).Select(sel.BindFocus(-1)).Style(style.Grow(1))
+		}, 300, 200)
+		defer tt.Close()
+		tt.Frame()
+
+		// Initially unfocused: KeyDown must start at row 0 ("Zero"), not row 1.
+		tt.Press(ui.Point{X: 10, Y: 10}, 0)
+		tt.Release(ui.Point{X: 10, Y: 10})
+		tt.Frame()
+		// Plain click above clicked row 0; clear & unfocus, then verify KeyDown from unfocused selects 0.
+		sel.Clear()
+		sel.ClearFocus()
+		tt.Frame()
+		tt.Key(0, ui.KeyDown)
+		tt.Frame()
+		assertSliceEqual(t, sel.SelectedInOrder(), []int{0})
+		if k, ok := sel.Focused(); !ok || k != 0 {
+			t.Fatalf("KeyDown from unfocused = (%d, %v), want (0, true)", k, ok)
+		}
+
+		// Click "Two" then Shift+Click "One" -> [1, 2].
+		if err := tt.Click("Two"); err != nil {
+			t.Fatal(err)
+		}
+		info, ok := tt.AccessNamed("One")
+		if !ok {
+			t.Fatal("missing One row")
+		}
+		pt := ui.Point{X: info.Bounds.X + info.Bounds.W/2, Y: info.Bounds.Y + info.Bounds.H/2}
+		tt.Press(pt, ui.Shift)
+		tt.Release(pt)
+		tt.Frame()
+		assertSliceEqual(t, sel.SelectedInOrder(), []int{1, 2})
+
+		// RepairClear removing focused row 1 clears focus cleanly.
+		items.Set([]rowItem{{ID: 0, Name: "Zero"}, {ID: 2, Name: "Two"}})
+		tt.Frame()
+		if _, ok := sel.Focused(); ok {
+			t.Fatal("expected focus cleared after RepairClear")
+		}
+		assertNoDiagnostics(t, tt)
+	})
+
+	t.Run("empty string key", func(t *testing.T) {
+		items := ui.NewSignalFunc([]string{"", "alpha", "beta"}, nil)
+		sel := selection.New[string](selection.Options{FocusRepair: selection.RepairClear})
+		labelOf := func(s string) string {
+			if s == "" {
+				return "<empty>"
+			}
+			return s
+		}
+
+		tt := ui.NewTester(func() {
+			ui.WatchFunc(items.Get, func(cur, _ []string) { sel.Sync(cur) }, nil)
+			ui.List(items, func(s string) string { return s }, func(s string, row ui.ListRow) {
+				ui.Text(func() string {
+					if row.Selected() {
+						return "*" + labelOf(s)
+					}
+					return labelOf(s)
+				})
+			}).Select(sel.BindFocus("\x00unfocused")).Style(style.Grow(1))
+		}, 300, 200)
+		defer tt.Close()
+		tt.Frame()
+
+		if k, ok := sel.Focused(); ok || k != "" || sel.IsFocused("") || tt.HasExactText("*<empty>") {
+			t.Fatalf("empty string key misfocused on initial mount: Focused=(%q,%v) texts=%v", k, ok, tt.Texts())
+		}
+
+		if err := tt.Click("<empty>"); err != nil {
+			t.Fatal(err)
+		}
+		if k, ok := sel.Focused(); !ok || k != "" || !sel.IsFocused("") || !tt.HasExactText("*<empty>") {
+			t.Fatalf("clicking empty key failed: Focused=(%q,%v) texts=%v", k, ok, tt.Texts())
+		}
+
+		sel.ClearFocus()
+		tt.Frame()
+		if k, ok := sel.Focused(); ok || sel.IsFocused("") || tt.HasExactText("*<empty>") {
+			t.Fatalf("ClearFocus on empty key misfocused: Focused=(%q,%v) texts=%v", k, ok, tt.Texts())
+		}
+
+		sel.Focus("")
+		tt.Frame()
+		items.Set([]string{"alpha", "beta"})
+		tt.Frame()
+		items.Set([]string{"", "alpha", "beta"})
+		tt.Frame()
+		if _, ok := sel.Focused(); ok || tt.HasExactText("*<empty>") {
+			t.Fatalf("empty key misfocused after RepairClear + re-add: texts=%v", tt.Texts())
+		}
+		assertNoDiagnostics(t, tt)
+	})
+}
+
+func TestKeyWrapperWithNativeListAndGrid(t *testing.T) {
+	t.Run("0-based int keys on ui.List", func(t *testing.T) {
+		type rowItem struct {
+			ID   int
+			Name string
+		}
+		items := ui.NewSignalFunc([]rowItem{{0, "Zero"}, {1, "One"}}, nil)
+		sel := selection.New[selection.Key[int]](selection.Options{FocusRepair: selection.RepairClear})
+
+		tt := ui.NewTester(func() {
+			ui.WatchFunc(items.Get, func(cur, _ []rowItem) {
+				selection.SyncItems(sel, cur, func(it rowItem) selection.Key[int] { return selection.KeyOf(it.ID) }, nil)
+			}, nil)
+			ui.List(items, func(it rowItem) selection.Key[int] { return selection.KeyOf(it.ID) }, func(it rowItem, row ui.ListRow) {
+				ui.Text(func() string {
+					if row.Selected() {
+						return "*" + it.Name
+					}
+					return it.Name
+				})
+			}).Select(sel.FocusSignal()).Style(style.Grow(1))
+		}, 300, 200)
+		defer tt.Close()
+		tt.Frame()
+
+		if _, ok := sel.Focused(); ok || tt.HasExactText("*Zero") {
+			t.Fatalf("Key[int] misfocused row 0: texts=%v", tt.Texts())
+		}
+		if err := tt.Click("Zero"); err != nil {
+			t.Fatal(err)
+		}
+		if k, ok := sel.Focused(); !ok || k != selection.KeyOf(0) || !tt.HasExactText("*Zero") {
+			t.Fatalf("clicking KeyOf(0) failed: (%+v, %v) texts=%v", k, ok, tt.Texts())
+		}
+		sel.ClearFocus()
+		tt.Frame()
+		if _, ok := sel.Focused(); ok || tt.HasExactText("*Zero") {
+			t.Fatalf("ClearFocus on Key[int] misfocused: texts=%v", tt.Texts())
+		}
+		assertNoDiagnostics(t, tt)
+	})
+
+	t.Run("empty string key on ui.GridView", func(t *testing.T) {
+		items := ui.NewSignalFunc([]string{"", "alpha"}, nil)
+		sel := selection.New[selection.Key[string]](selection.Options{FocusRepair: selection.RepairClear})
+
+		tt := ui.NewTester(func() {
+			ui.WatchFunc(items.Get, func(cur, _ []string) {
+				selection.SyncItems(sel, cur, selection.KeyOf[string], nil)
+			}, nil)
+			ui.GridView(items, selection.KeyOf[string], func(s string, row ui.ListRow) {
+				label := s
+				if label == "" {
+					label = "<empty>"
+				}
+				ui.Text(func() string {
+					if row.Selected() {
+						return "*" + label
+					}
+					return label
+				})
+			}).CellSize(100, 48).Select(sel.FocusSignal()).Style(style.Grow(1))
+		}, 300, 200)
+		defer tt.Close()
+		tt.Frame()
+
+		if _, ok := sel.Focused(); ok || tt.HasExactText("*<empty>") {
+			t.Fatalf("Key[string] misfocused empty key on GridView: texts=%v", tt.Texts())
+		}
+		if err := tt.Click("<empty>"); err != nil {
+			t.Fatal(err)
+		}
+		if k, ok := sel.Focused(); !ok || k != selection.KeyOf("") || !tt.HasExactText("*<empty>") {
+			t.Fatalf("clicking empty key on GridView failed: (%+v, %v) texts=%v", k, ok, tt.Texts())
+		}
+		assertNoDiagnostics(t, tt)
+	})
+}
+
+func TestBindFocusGuards(t *testing.T) {
+	assertPanics := func(name string, fn func()) {
+		t.Helper()
+		defer func() {
+			if recover() == nil {
+				t.Fatalf("%s: expected panic", name)
+			}
+		}()
+		fn()
+	}
+
+	assertPanics("zero int sentinel", func() {
+		selection.New[int]().BindFocus(0)
+	})
+	assertPanics("zero string sentinel", func() {
+		selection.New[string]().BindFocus("")
+	})
+	assertPanics("conflicting sentinels", func() {
+		sel := selection.New[int]()
+		sel.BindFocus(-1)
+		sel.BindFocus(-2)
+	})
+	assertPanics("sentinel already in Sync", func() {
+		sel := selection.New[int]()
+		sel.Sync([]int{-1, 0, 1})
+		sel.BindFocus(-1)
+	})
+	assertPanics("Sync introduces sentinel", func() {
+		sel := selection.New[int]()
+		sel.BindFocus(-1)
+		sel.Sync([]int{0, -1})
+	})
+
+	sel := selection.New[int]()
+	sel.Sync([]int{0, 1})
+	s1 := sel.BindFocus(-1)
+	s2 := sel.BindFocus(-1)
+	if s1.Peek() != -1 || s2.Peek() != -1 {
+		t.Fatalf("initial BindFocus values = (%d, %d), want (-1, -1)", s1.Peek(), s2.Peek())
+	}
+	sel.Focus(0)
+	if s1.Peek() != 0 || s2.Peek() != 0 {
+		t.Fatalf("after Focus(0), signals = (%d, %d), want (0, 0)", s1.Peek(), s2.Peek())
+	}
+	s1.Set(1)
+	if k, ok := sel.Focused(); !ok || k != 1 || s2.Peek() != 1 {
+		t.Fatalf("after s1.Set(1), Focused=(%d,%v) s2=%d, want (1,true) and 1", k, ok, s2.Peek())
+	}
+	sel.ClearFocus()
+	if s1.Peek() != -1 || s2.Peek() != -1 {
+		t.Fatalf("after ClearFocus, signals = (%d, %d), want (-1, -1)", s1.Peek(), s2.Peek())
+	}
+}
+
+func TestBindFocusLifecycleAndResetReplace(t *testing.T) {
+	t.Run("overlapping multi-owner unmount", func(t *testing.T) {
+		type rowItem struct {
+			ID   int
+			Name string
+		}
+		items := ui.NewSignalFunc([]rowItem{{0, "Zero"}, {1, "One"}, {2, "Two"}}, nil)
+		sel := selection.New[int](selection.Options{FocusRepair: selection.RepairClear})
+		showSidebar := ui.NewSignal(true)
+
+		tt := ui.NewTester(func() {
+			ui.WatchFunc(items.Get, func(cur, _ []rowItem) {
+				selection.SyncItems(sel, cur, func(it rowItem) int { return it.ID }, nil)
+			}, nil)
+			ui.Row().Style(style.Grow(1)).Children(func() {
+				// Owner A: collapsible sidebar that will unmount.
+				ui.Show(showSidebar.Get, func() {
+					ui.List(items, func(it rowItem) int { return it.ID }, func(it rowItem, row ui.ListRow) {
+						ui.Text(func() string {
+							if row.Selected() {
+								return "*side:" + it.Name
+							}
+							return "side:" + it.Name
+						})
+					}).Select(sel.BindFocus(-1)).Style(style.Grow(1))
+				})
+				// Owner B: surviving main list.
+				ui.List(items, func(it rowItem) int { return it.ID }, func(it rowItem, row ui.ListRow) {
+					ui.Text(func() string {
+						if row.Selected() {
+							return "*main:" + it.Name
+						}
+						return "main:" + it.Name
+					})
+				}).Select(sel.BindFocus(-1)).Style(style.Grow(1))
+			})
+		}, 400, 200)
+		defer tt.Close()
+		tt.Frame()
+
+		// Unmount Owner A while Owner B stays mounted.
+		showSidebar.Set(false)
+		tt.Frame()
+
+		// Owner B must continue syncing clicks, Focus, and ClearFocus.
+		if err := tt.Click("main:Zero"); err != nil {
+			t.Fatal(err)
+		}
+		if k, ok := sel.Focused(); !ok || k != 0 || !tt.HasExactText("*main:Zero") {
+			t.Fatalf("after Owner A unmount, click main:Zero Focused=(%d,%v) texts=%v", k, ok, tt.Texts())
+		}
+		sel.Focus(2)
+		tt.Frame()
+		if !tt.HasExactText("*main:Two") || tt.HasExactText("*main:Zero") {
+			t.Fatalf("after Owner A unmount, Focus(2) failed: texts=%v", tt.Texts())
+		}
+		sel.ClearFocus()
+		tt.Frame()
+		if _, ok := sel.Focused(); ok || tt.HasExactText("*main:Zero") || tt.HasExactText("*main:Two") {
+			t.Fatalf("after Owner A unmount, ClearFocus failed: texts=%v", tt.Texts())
+		}
+
+		// Remount Owner A and verify both stay synced without sentinel conflicts.
+		showSidebar.Set(true)
+		tt.Frame()
+		if err := tt.Click("side:One"); err != nil {
+			t.Fatal(err)
+		}
+		if k, ok := sel.Focused(); !ok || k != 1 || !tt.HasExactText("*side:One") || !tt.HasExactText("*main:One") {
+			t.Fatalf("after remounting Owner A, click side:One Focused=(%d,%v) texts=%v", k, ok, tt.Texts())
+		}
+		assertNoDiagnostics(t, tt)
+	})
+
+	t.Run("DynamicOn List to Grid swap preserves focus", func(t *testing.T) {
+		type rowItem struct {
+			ID   int
+			Name string
+		}
+		items := ui.NewSignalFunc([]rowItem{{0, "Zero"}, {1, "One"}, {2, "Two"}}, nil)
+		sel := selection.New[int](selection.Options{FocusRepair: selection.RepairClear})
+		viewMode := ui.NewSignal("List")
+
+		tt := ui.NewTester(func() {
+			ui.WatchFunc(items.Get, func(cur, _ []rowItem) {
+				selection.SyncItems(sel, cur, func(it rowItem) int { return it.ID }, nil)
+			}, nil)
+			ui.DynamicOn(viewMode.Get, func(mode string) {
+				if mode == "List" {
+					ui.List(items, func(it rowItem) int { return it.ID }, func(it rowItem, row ui.ListRow) {
+						ui.Text(func() string {
+							if row.Selected() {
+								return "*" + it.Name
+							}
+							return it.Name
+						})
+					}).Select(sel.BindFocus(-1)).Style(style.Grow(1))
+					return
+				}
+				ui.GridView(items, func(it rowItem) int { return it.ID }, func(it rowItem, row ui.ListRow) {
+					ui.Text(func() string {
+						if row.Selected() {
+							return "*" + it.Name
+						}
+						return it.Name
+					})
+				}).CellSize(100, 48).Select(sel.BindFocus(-1)).Style(style.Grow(1))
+			})
+		}, 400, 200)
+		defer tt.Close()
+		tt.Frame()
+
+		if err := tt.Click("Zero"); err != nil {
+			t.Fatal(err)
+		}
+		if !sel.IsFocused(0) || !tt.HasExactText("*Zero") {
+			t.Fatalf("List click Zero failed: texts=%v", tt.Texts())
+		}
+
+		// Swap List -> GridView: focus on 0 is preserved and GridView clicks still update sel.
+		viewMode.Set("Grid")
+		tt.Frame()
+		if k, ok := sel.Focused(); !ok || k != 0 || !tt.HasExactText("*Zero") {
+			t.Fatalf("after swap to Grid, Focused=(%d,%v) texts=%v", k, ok, tt.Texts())
+		}
+		if err := tt.Click("Two"); err != nil {
+			t.Fatal(err)
+		}
+		if k, ok := sel.Focused(); !ok || k != 2 || !tt.HasExactText("*Two") {
+			t.Fatalf("Grid click Two failed: Focused=(%d,%v) texts=%v", k, ok, tt.Texts())
+		}
+
+		// Swap GridView -> List and ClearFocus -> row 0 is not misfocused.
+		viewMode.Set("List")
+		tt.Frame()
+		if !tt.HasExactText("*Two") {
+			t.Fatalf("after swap back to List, texts=%v", tt.Texts())
+		}
+		sel.ClearFocus()
+		tt.Frame()
+		if _, ok := sel.Focused(); ok || tt.HasExactText("*Zero") || tt.HasExactText("*Two") {
+			t.Fatalf("after swap + ClearFocus, misfocused: texts=%v", tt.Texts())
+		}
+		assertNoDiagnostics(t, tt)
+	})
+
+	t.Run("Reset and Replace with active BindFocus", func(t *testing.T) {
+		items := ui.NewSignalFunc([]int{0, 1, 2}, nil)
+		sel := selection.New[int](selection.Options{FocusRepair: selection.RepairClear})
+
+		tt := ui.NewTester(func() {
+			ui.WatchFunc(items.Get, func(cur, _ []int) { sel.Sync(cur) }, nil)
+			ui.List(items, func(id int) int { return id }, func(id int, row ui.ListRow) {
+				label := string(rune('A' + id))
+				ui.Text(func() string {
+					if row.Selected() {
+						return "*" + label
+					}
+					return label
+				})
+			}).Select(sel.BindFocus(-1)).Style(style.Grow(1))
+		}, 300, 200)
+		defer tt.Close()
+		tt.Frame()
+
+		if err := tt.Click("A"); err != nil {
+			t.Fatal(err)
+		}
+		if !sel.IsFocused(0) || !tt.HasExactText("*A") {
+			t.Fatalf("click A failed: texts=%v", tt.Texts())
+		}
+
+		// Replace updates selection without touching focus.
+		sel.Replace(1, 2)
+		tt.Frame()
+		if k, ok := sel.Focused(); !ok || k != 0 || !tt.HasExactText("*A") {
+			t.Fatalf("Replace disturbed focus: Focused=(%d,%v) texts=%v", k, ok, tt.Texts())
+		}
+		assertSliceEqual(t, sel.SelectedInOrder(), []int{1, 2})
+
+		// Reset clears focus and selection; row 0 ("A") must not be misfocused.
+		sel.Reset([]int{0, 1, 2})
+		tt.Frame()
+		if _, ok := sel.Focused(); ok || sel.Count() != 0 || tt.HasExactText("*A") {
+			t.Fatalf("Reset left focus/selection or misfocused row 0: count=%d texts=%v", sel.Count(), tt.Texts())
+		}
+		assertNoDiagnostics(t, tt)
+	})
+}
+
 func assertSliceEqual[T comparable](t *testing.T, got, want []T) {
 	t.Helper()
 	if !slices.Equal(got, want) {

@@ -12,14 +12,14 @@
 //     (0, false) (unfocused) from (0, true) (focused on key 0), and writing
 //     zero explicitly via FocusSignal().Set(0) focuses zero. Native Select
 //     treats every present key, including zero, as a real row (and with
-//     SelectMany, that key is the keyboard/range origin). To represent empty
-//     native focus, reserve zero or map IDs to a nonzero key such as
-//     struct{ ID int; Valid bool } with Valid: true for rows. For raw zero
-//     keys, use IsFocused(k) for custom focus rendering and Set() for
-//     membership instead of native Select. Internally, Model[K] derives a
+//     SelectMany, that key is the keyboard/range origin). When row keys include
+//     0 or "", bind native Select with Model.BindFocus(unfocused) using a
+//     non-zero sentinel (such as -1), or wrap keys with Key[K] and KeyOf so
+//     valid keys never equal the zero value. For custom rendering without
+//     native Select, use IsFocused(k) and Set(). Internally, Model[K] derives a
 //     unified focusState[K] memo ({key, has}) paired with
 //     *ui.Selector[focusState[K]] for O(1) per-row focus updates across focus
-//     appearance, clearFocus, and external ui.List clicks.
+//     appearance, ClearFocus, and external ui.List clicks.
 //   - List reconciliation: Sync, SyncDisabled, and allocation-free SyncItems
 //     handle filtering, sorting, insertions, deletions, and disabled items with
 //     explicit PrunePolicy (PruneMissing / KeepMissing), FocusRepair

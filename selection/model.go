@@ -7,6 +7,17 @@ type focusState[K comparable] struct {
 	has bool
 }
 
+// Key wraps a comparable key K so valid row keys never equal the zero value
+// of Key[K]. Use [KeyOf] with selection.New[selection.Key[K]]() when row IDs
+// include 0 or "" and you bind native ui.List / ui.GridView / ui.Table .Select.
+type Key[K comparable] struct {
+	Value K
+	Valid bool
+}
+
+// KeyOf wraps k as a valid non-zero [Key].
+func KeyOf[K comparable](k K) Key[K] { return Key[K]{Value: k, Valid: true} }
+
 // Model coordinates multi-selection, range anchor, disabled-item skipping,
 // focus tracking, and list reconciliation on top of MyGo's native reactive
 // primitives (*ui.Set[K] and *ui.Signal[K]).
@@ -29,6 +40,9 @@ type Model[K comparable] struct {
 	clearPending bool
 	syncedFocus  focusState[K]
 
+	sentinel     K
+	sentinelRefs int
+
 	anchor       K
 	hasAnchor    bool
 	rangeSpan    int
@@ -50,12 +64,79 @@ func (m *Model[K]) Set() *ui.Set[K] { return m.selected }
 //
 // FocusSignal holds the zero value of K when unfocused; writing zero explicitly
 // focuses zero. Native Select treats every present key, including zero, as a
-// real row (and with SelectMany, that key is the keyboard/range origin). To
-// represent empty native focus, reserve zero or map IDs to a nonzero key such
-// as struct{ ID int; Valid bool } with Valid: true for rows. For raw zero
-// keys, use IsFocused for custom focus rendering and Set() for membership, and
-// use Focused to distinguish (0, false) from (0, true).
+// real row (and with SelectMany, that key is the keyboard/range origin). When row
+// keys include 0 or "", use [Model.BindFocus] with a non-zero unfocused sentinel
+// (such as -1) or wrap keys with [Key] / [KeyOf] instead of passing FocusSignal
+// to native Select. For custom rendering without native Select, use [Model.IsFocused]
+// and [Model.Focused] to distinguish (0, false) from (0, true).
 func (m *Model[K]) FocusSignal() *ui.Signal[K] { return m.focusSig }
+
+// BindFocus returns a native *ui.Signal[K] suitable for ui.List.Select,
+// ui.GridView.Select, ui.Table.Select, or ui.Tree.Select when K includes
+// zero-value row keys such as 0 or "". Unfocused state is represented by
+// unfocused (which must be non-zero and must not appear in Sync keys) so row 0
+// or "" is never silently misfocused.
+//
+// For key domains without a spare sentinel value, wrap keys with [Key] and
+// [KeyOf] instead and bind [Model.FocusSignal] directly.
+func (m *Model[K]) BindFocus(unfocused K) *ui.Signal[K] {
+	var zero K
+	if unfocused == zero {
+		panic("selection: BindFocus requires a non-zero unfocused sentinel")
+	}
+	if _, clash := m.index[unfocused]; clash {
+		panic("selection: BindFocus sentinel collides with synced key")
+	}
+	if m.sentinelRefs > 0 && m.sentinel != unfocused {
+		panic("selection: BindFocus called with conflicting sentinels")
+	}
+	if m.sentinelRefs == 0 {
+		m.sentinel = unfocused
+	}
+	m.sentinelRefs++
+
+	initVal := unfocused
+	if st := m.focusMemo.Peek(); st.has {
+		initVal = st.key
+	}
+	sig := ui.NewSignal(initVal)
+	ui.Watch(m.focusMemo.Get, func(st, _ focusState[K]) {
+		target := unfocused
+		if st.has {
+			target = st.key
+		}
+		if sig.Peek() != target {
+			sig.Set(target)
+		}
+	})
+	ui.Watch(sig.Get, func(k, _ K) {
+		st := m.focusMemo.Peek()
+		if k == unfocused {
+			if st.has {
+				m.clearFocus()
+			}
+			return
+		}
+		if !st.has || st.key != k {
+			m.focusSig.Set(k)
+		}
+	})
+	ui.OnCleanup(func() {
+		m.sentinelRefs--
+		if m.sentinelRefs == 0 {
+			m.sentinel = zero
+		}
+	})
+	return sig
+}
+
+// ClearFocus clears focus without modifying selection.
+func (m *Model[K]) ClearFocus() {
+	if !m.focusMemo.Peek().has {
+		return
+	}
+	m.clearFocus()
+}
 
 // IsSelected reports whether k is currently selected, subscribing only to k.
 func (m *Model[K]) IsSelected(k K) bool {
@@ -217,6 +298,11 @@ func (m *Model[K]) reconcile(changed bool) {
 		}
 		m.keys = m.keys[:w]
 		m.disabled = m.disabled[:w]
+		if m.sentinelRefs > 0 {
+			if _, clash := m.index[m.sentinel]; clash {
+				panic("selection: BindFocus sentinel collides with synced key")
+			}
+		}
 		m.visibleCnt.Set(vis)
 		m.listGen.Update(func(v *int) { *v++ })
 		m.rangeSpan = 0
