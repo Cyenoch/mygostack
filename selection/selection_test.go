@@ -181,6 +181,101 @@ func TestModesSingleAndNone(t *testing.T) {
 	})
 }
 
+func TestReplace(t *testing.T) {
+	for _, tc := range []struct {
+		mode selection.Mode
+		want []int
+	}{
+		{selection.None, nil},
+		{selection.Single, []int{3}},
+		{selection.Multiple, []int{0, 3}},
+	} {
+		t.Run(tc.mode.String(), func(t *testing.T) {
+			sel := selection.New[int](selection.Options{Mode: tc.mode})
+			sel.SyncDisabled([]int{0, 1, 2, 3, 4}, func(_, k int) bool { return k == 2 })
+			sel.SelectOnly(1)
+			sel.Replace(9, 2, 3, 0, 3)
+			assertSliceEqual(t, sel.SelectedInOrder(), tc.want)
+			if sel.Count() != len(tc.want) || !sel.IsFocused(1) {
+				t.Fatalf("unexpected count %d or focus after replacement", sel.Count())
+			}
+			if tc.mode == selection.Multiple {
+				sel.Click(4, ui.Shift)
+				if !sel.IsSelected(3) || !sel.IsSelected(4) || sel.IsSelected(1) {
+					t.Fatal("range should start at first valid replacement key")
+				}
+			}
+			sel.Replace(2, 9)
+			if sel.Count() != 0 {
+				t.Fatal("all invalid keys should leave an empty selection")
+			}
+		})
+	}
+}
+
+func TestReplaceNotifiesOnlyChangedKeys(t *testing.T) {
+	sel := selection.New[int]()
+	sel.Sync([]int{1, 2, 3, 4, 5})
+	sel.Replace(1, 2)
+	var rows [4]int
+	var sets int
+	tt := ui.NewTester(func() {
+		for k := 1; k <= 3; k++ {
+			ui.Effect(func() {
+				sel.IsSelected(k)
+				rows[k]++
+			})
+		}
+		ui.Effect(func() {
+			sel.Count()
+			sets++
+		})
+	}, 100, 100)
+	rows, sets = [4]int{}, 0
+	sel.Replace(2, 1, 2)
+	if rows != [4]int{} || sets != 0 {
+		t.Errorf("equivalent selection woke rows %v and set %d times", rows, sets)
+	}
+	rows, sets = [4]int{}, 0
+	sel.Replace(2, 3)
+	if rows != [4]int{0, 1, 0, 1} || sets != 1 {
+		t.Errorf("overlapping selection woke rows %v and set %d times", rows, sets)
+	}
+	sel.Select(4, 5)
+	sel.Click(5, ui.Shift)
+	if rows[2] != 0 || rows[3] != 1 {
+		t.Errorf("extending selection woke retained rows %v", rows)
+	}
+	assertNoDiagnostics(t, tt)
+}
+
+func TestReplaceAfterNativeSelection(t *testing.T) {
+	sel := selection.New[int](selection.Options{Prune: selection.KeepMissing})
+	sel.Sync([]int{1, 2, 3})
+	sel.Replace(1, 2)
+	sel.Set().Replace(2, 3)
+	sel.Sync([]int{1, 2})
+	sel.Replace(2, 1)
+	if sel.Count() != 2 || !sel.IsSelected(1) || !sel.IsSelected(2) {
+		t.Fatalf("replacement after native edit kept stale keys: %v", sel.Set().PeekKeys())
+	}
+	sel.Set().Add(99)
+	sel.Replace(2)
+	if sel.Count() != 1 || !sel.IsSelected(2) {
+		t.Fatalf("replacement kept an externally inserted off-list key: %v", sel.Set().PeekKeys())
+	}
+}
+
+func TestReplaceDisallowEmpty(t *testing.T) {
+	sel := selection.New[int](selection.Options{DisallowEmpty: true})
+	sel.Sync([]int{1, 2, 3})
+	sel.Replace(3)
+	sel.Replace()
+	assertSliceEqual(t, sel.SelectedInOrder(), []int{3})
+	sel.Replace(9)
+	assertSliceEqual(t, sel.SelectedInOrder(), []int{3})
+}
+
 func TestKeyboard1DNavigationAndSelection(t *testing.T) {
 	sel := selection.New[int](selection.Options{PageSize: 3, Wrap: false})
 	sel.SyncDisabled([]int{0, 1, 2, 3, 4, 5, 6}, func(_ int, k int) bool {
@@ -485,6 +580,78 @@ func TestDuplicateKeysDeduplicated(t *testing.T) {
 		t.Fatalf("inconsistent counts after duplicate SyncDisabled: count=%d vis=%d check=%v",
 			sel2.Count(), sel2.VisibleSelectedCount(), sel2.CheckState())
 	}
+}
+
+func TestReset(t *testing.T) {
+	sel := selection.New[int](selection.Options{Prune: selection.KeepMissing})
+	sel.Sync([]int{0, 1, 2, 3})
+	sel.SelectOnly(0)
+	sel.Select(3)
+	sel.Reset([]int{0, 1, 2})
+	if k, ok := sel.Focused(); ok || k != 0 || sel.FocusSignal().Peek() != 0 || sel.Count() != 0 {
+		t.Fatalf("reset kept focus (%d, %v) or selection %v", k, ok, sel.Set().PeekKeys())
+	}
+	sel.Click(2, ui.Shift)
+	assertSliceEqual(t, sel.SelectedInOrder(), []int{2})
+	sel.Reset(nil)
+	if _, ok := sel.Focused(); ok || sel.FocusSignal().Peek() != 0 || sel.Count() != 0 || sel.Focus(2) {
+		t.Fatal("empty reset retained rows, focus or selection")
+	}
+}
+
+func TestResetDisallowEmptyIsAtomic(t *testing.T) {
+	sel := selection.New[int](selection.Options{DisallowEmpty: true})
+	sel.Sync([]int{1, 2})
+	sel.SelectOnly(2)
+	type state struct {
+		focus, count, visible int
+		focused, first        bool
+	}
+	var seen []state
+	tt := ui.NewTester(func() {
+		ui.Watch(func() state {
+			k, ok := sel.Focused()
+			return state{k, sel.Count(), sel.VisibleSelectedCount(), ok, sel.IsSelected(3)}
+		}, func(s, _ state) { seen = append(seen, s) })
+	}, 100, 100)
+	seen = nil
+	sel.Reset([]int{3, 2, 4})
+	assertSliceEqual(t, seen, []state{{count: 1, visible: 1, first: true}})
+	sel.Reset(nil)
+	if sel.Count() != 0 {
+		t.Fatal("DisallowEmpty kept a key on an empty list")
+	}
+	assertNoDiagnostics(t, tt)
+}
+
+func TestReplaceAndResetList(t *testing.T) {
+	items := ui.NewSignalFunc([]string{"a", "b"}, nil)
+	sel := selection.New[string]()
+	tt := ui.NewTester(func() {
+		ui.WatchFunc(items.Get, func(keys, _ []string) { sel.Reset(keys) }, nil)
+		ui.List(items, func(k string) string { return k }, func(k string, row ui.ListRow) {
+			ui.Text(func() string {
+				if row.Selected() {
+					return "*" + k
+				}
+				return k
+			})
+		}).SelectMany(sel.Set()).Select(sel.FocusSignal()).Style(style.Grow(1))
+	}, 200, 100)
+	if err := tt.Click("b"); err != nil {
+		t.Fatal(err)
+	}
+	sel.Replace("a")
+	tt.Frame()
+	if !tt.HasExactText("*a") || !tt.HasExactText("b") || !sel.IsFocused("b") {
+		t.Fatalf("replacement did not preserve native focus: %v", tt.Texts())
+	}
+	items.Set([]string{"b", "a", "c"})
+	tt.Frame()
+	if _, ok := sel.Focused(); ok || sel.FocusSignal().Peek() != "" || !tt.HasExactText("a") || !tt.HasExactText("c") {
+		t.Fatalf("stale list state after reset: %v", tt.Texts())
+	}
+	assertNoDiagnostics(t, tt)
 }
 
 func TestRepairClearResetsFocusSignal(t *testing.T) {
@@ -1024,6 +1191,7 @@ func TestFineGrainedReactivityIsolationAndSingleFlush(t *testing.T) {
 
 		seenCounts = nil
 		seenStates = nil
+		sel.Replace(2)
 		sel.Click(1, 0)
 		sel.SelectOnly(2)
 		sel.HandleKey(ui.KeyEvent{Key: ui.KeyUp})

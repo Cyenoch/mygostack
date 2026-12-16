@@ -18,7 +18,7 @@ type Model[K comparable] struct {
 	focusMemo  *ui.Memo[focusState[K]]
 	focusSel   *ui.Selector[focusState[K]]
 	visibleCnt *ui.Signal[int]
-	listGen    *ui.Signal[int]
+	listGen    *ui.Store[int]
 
 	// Reconciled deduplicated list snapshot, reused across Sync calls.
 	keys     []K
@@ -34,8 +34,10 @@ type Model[K comparable] struct {
 	rangeSpan    int
 	hasRangeSpan bool
 
-	// Scratch buffer reused by bulk selection mutations to batch into Replace.
-	buf []K
+	// Scratch for bulk mutations. The native list can also write to selected.
+	buf      []K
+	want     map[K]struct{}
+	previous []K
 }
 
 // Set returns the underlying fine-grained reactive set for direct zero-copy
@@ -130,6 +132,19 @@ func (m *Model[K]) Sync(keys []K) {
 	m.SyncDisabled(keys, nil)
 }
 
+// Reset starts a new list with no focus, range or prior selection, even under
+// KeepMissing. DisallowEmpty selects the first new item when applicable.
+func (m *Model[K]) Reset(items []K) {
+	m.listGen.Update(func(_ *int) {
+		m.selected.Clear()
+		m.clearFocus()
+		m.hasAnchor = false
+		m.rangeSpan = 0
+		m.hasRangeSpan = false
+		m.Sync(items)
+	})
+}
+
 // SyncDisabled reconciles the selection and focus state against a new ordered
 // key list where disabled reports whether item i with key k is non-selectable.
 // Duplicate keys are deduplicated, keeping first occurrence.
@@ -203,7 +218,7 @@ func (m *Model[K]) reconcile(changed bool) {
 		m.keys = m.keys[:w]
 		m.disabled = m.disabled[:w]
 		m.visibleCnt.Set(vis)
-		m.listGen.Update(func(v int) int { return v + 1 })
+		m.listGen.Update(func(v *int) { *v++ })
 		m.rangeSpan = 0
 		m.hasRangeSpan = false
 	}
@@ -224,6 +239,8 @@ func (m *Model[K]) reconcileSelection() {
 		return
 	}
 	existing := m.selected.PeekKeys()
+	// After a filter change, native selections may only be known here.
+	m.previous = append(m.previous[:0], existing...)
 	m.buf = m.buf[:0]
 	dropped := false
 	for _, k := range existing {
@@ -397,7 +414,55 @@ func (m *Model[K]) setReplace(keys []K) {
 		m.selected.Clear()
 		return
 	}
-	m.selected.Replace(keys...)
+	old := m.selected.PeekLen()
+	kept := 0
+	if old > 0 {
+		clear(m.want)
+		for _, k := range keys {
+			if _, duplicate := m.want[k]; duplicate {
+				continue
+			}
+			m.want[k] = struct{}{}
+			if m.selected.PeekHas(k) {
+				kept++
+			}
+		}
+		if kept == old && kept == len(m.want) {
+			return
+		}
+	}
+	// Batch the exact changes without allocating a new set on each swap.
+	m.listGen.Update(func(_ *int) {
+		if old > 0 && kept == 0 {
+			m.selected.Clear()
+		} else if kept < old {
+			m.removeUnwanted(m.previous, kept)
+			// Native list edits may also select rows outside the last replacement.
+			m.removeUnwanted(m.keys, kept)
+		}
+		m.previous = append(m.previous[:0], keys...)
+		if m.selected.PeekLen() > kept {
+			// Only the set can enumerate externally inserted off-list keys.
+			m.selected.Replace(keys...)
+			return
+		}
+		for _, k := range keys {
+			if kept == 0 || !m.selected.PeekHas(k) {
+				m.selected.Add(k)
+			}
+		}
+	})
+}
+
+func (m *Model[K]) removeUnwanted(candidates []K, kept int) {
+	for _, k := range candidates {
+		if m.selected.PeekLen() == kept {
+			return
+		}
+		if _, keep := m.want[k]; !keep && m.selected.PeekHas(k) {
+			m.selected.Delete(k)
+		}
+	}
 }
 
 func (m *Model[K]) visibleSelectedCountPeek() int {

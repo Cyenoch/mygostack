@@ -255,6 +255,34 @@ func (m *Model[K]) Select(keys ...K) {
 	m.setReplace(m.buf)
 }
 
+// Replace atomically selects only the visible, enabled keys without moving
+// focus. The first such key starts the next range and is the sole selection
+// in Single mode. With no valid keys, Replace follows Clear's DisallowEmpty rule.
+func (m *Model[K]) Replace(keys ...K) {
+	if m.opts.Mode == None {
+		return
+	}
+	m.buf = m.buf[:0]
+	for _, k := range keys {
+		if m.isVisibleEnabled(k) {
+			m.buf = append(m.buf, k)
+			if m.opts.Mode == Single {
+				break
+			}
+		}
+	}
+	if len(m.buf) == 0 {
+		m.Clear()
+		return
+	}
+	m.syncFocusIdx()
+	m.anchor = m.buf[0]
+	m.hasAnchor = true
+	m.rangeSpan = 0
+	m.hasRangeSpan = false
+	m.setReplace(m.buf)
+}
+
 // Deselect removes each key in keys from the selection while respecting
 // DisallowEmpty (at least one visible enabled item remains selected when the
 // visible list has enabled items).

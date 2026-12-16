@@ -43,6 +43,41 @@ func BenchmarkIsFocused(b *testing.B) {
 	_ = sink
 }
 
+func BenchmarkReplace(b *testing.B) {
+	sel := selection.New[int]()
+	sel.Sync([]int{1, 2, 3, 4})
+	sel.Replace(1, 2)
+	i := 0
+	b.ReportAllocs()
+	for b.Loop() {
+		i ^= 1
+		sel.Replace(i+1, i+2)
+	}
+}
+
+func BenchmarkReplaceAfterNativeEdit(b *testing.B) {
+	sel := selection.New[int]()
+	sel.Sync([]int{1, 2, 3})
+	sel.Replace(1, 2)
+	b.ReportAllocs()
+	for b.Loop() {
+		sel.Set().Add(3)
+		sel.Replace(1, 2)
+	}
+}
+
+func BenchmarkReset(b *testing.B) {
+	sel := selection.New[int](selection.Options{DisallowEmpty: true})
+	items := [][]int{{1, 2}, {3, 4}}
+	sel.Reset(items[0])
+	i := 0
+	b.ReportAllocs()
+	for b.Loop() {
+		i ^= 1
+		sel.Reset(items[i])
+	}
+}
+
 func BenchmarkClick(b *testing.B) {
 	sel := selection.New[int]()
 	keys := make([]int, 1000)

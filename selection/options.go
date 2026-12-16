@@ -141,8 +141,9 @@ func New[K comparable](opts ...Options) *Model[K] {
 		focusSig:     ui.NewSignalFunc(zero, func(a, b K) bool { return a == b && b != zero }),
 		clearPending: true,
 		visibleCnt:   ui.NewSignal(0),
-		listGen:      ui.NewSignal(0),
+		listGen:      ui.NewStore(0),
 		index:        make(map[K]int),
+		want:         make(map[K]struct{}),
 		focusIdx:     -1,
 	}
 
