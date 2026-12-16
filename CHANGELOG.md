@@ -2,6 +2,33 @@
 
 All notable changes to **MyGo Stack** are documented in this file.
 
+## [v0.5.0](https://github.com/Cyenoch/mygostack/compare/v0.4.0...v0.5.0) — 2026-12-16
+
+
+### Features
+
+- **site:** Add live interactive AI Playground and 12-package catalog ([b2f51e0](https://github.com/Cyenoch/mygostack/commit/b2f51e0508baf03723c6a1c39642a0843e2b8885))
+- **codegen:** Add //mygostack:tool struct-to-JSON-Schema generator ([4dfb547](https://github.com/Cyenoch/mygostack/commit/4dfb547b39464e52ee18b214dd2532f77f4c8074))
+- **ai:** Add zero-vendor headless streaming and agent UI client package ([0a2c7cd](https://github.com/Cyenoch/mygostack/commit/0a2c7cd2c8e379a6c33088948b34b06cd772688c))
+- **site:** Upgrade Action Playground for mygostack v0.4.0 hotkey capabilities ([c02ddfa](https://github.com/Cyenoch/mygostack/commit/c02ddfa946d81e827ffc829767783c2c179dfe59))
+
+
+### Bug Fixes
+
+- **router,selection:** Fix QueryWriter order, same-location Push cancel, and selection reconciliation bugs ([619dd94](https://github.com/Cyenoch/mygostack/commit/619dd9402fcb1b919208ae157c4fc969c9440bf6))
+
+
+### Documentation
+
+- **readme:** Update README for v0.5.0 with ai package and //mygostack:tool ([f675f0d](https://github.com/Cyenoch/mygostack/commit/f675f0dd643f8a731c5af669f5dba7d2f08e3cc9))
+
+
+### Refactor & Chore
+
+- **release:** Check ./ai WASM build and deps in release workflow ([c4451e4](https://github.com/Cyenoch/mygostack/commit/c4451e44b1ee26325a5edd0b62916d7e1ac18914))
+- **oracle:** Format internal/oracle/oracle_test.go with gofmt ([5a47caa](https://github.com/Cyenoch/mygostack/commit/5a47caafd7fc9f230e952b070e5c977f9b49a009))
+- **oracle:** Add Go 1.27 internal/oracle harness, project skill, and 8-package Model-Based Oracles ([34b55da](https://github.com/Cyenoch/mygostack/commit/34b55da2d6ea7cecc5eed6c9ee637a0b7dadf660))
+
 ## [v0.4.0](https://github.com/Cyenoch/mygostack/compare/v0.3.0...v0.4.0) — 2026-12-16
 
 
