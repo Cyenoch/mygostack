@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"time"
 
 	"github.com/Cyenoch/mygostack/db"
@@ -23,8 +25,10 @@ type files struct {
 }
 
 // OpenFile opens a private application directory. An empty dir uses the
-// executable name under UserConfigDir. Bind after App.Run unless using
-// WithoutWatch. Use a single Store per directory within the application.
+// executable name under UserConfigDir. Use one Store per directory.
+// Bindings made before App.Run read and write immediately. External change
+// notifications start when MyGo is ready, with a reload to cover the gap.
+// Deferred watch startup errors are logged. Use WithoutWatch for headless use.
 func OpenFile(dir string, opts ...Option) (*db.Store, error) {
 	if dir == "" {
 		root, err := os.UserConfigDir()
@@ -110,14 +114,61 @@ func (f *files) Watch(key string, changed func()) (func(), error) {
 	if f.withoutWatch {
 		return func() {}, nil
 	}
-	if !mygo.App.IsReady() {
-		return nil, errors.New("persist: file watch requires a running MyGo application")
-	}
 	ctx, cancel := context.WithCancel(context.Background())
-	w, err := mygo.WatchFiles(ctx, f.dir, mygo.FileWatchOptions{PollInterval: time.Second})
-	if err != nil {
+	// Serialize every invalidation with stop, including the startup reload.
+	var mu sync.Mutex
+	var pending func()
+	notify := func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if ctx.Err() == nil {
+			changed()
+		}
+	}
+	stop := func() {
+		mu.Lock()
+		pending = nil
+		cancel()
+		mu.Unlock()
+	}
+	if !mygo.App.IsReady() {
+		pending = func() {
+			if err := f.watch(ctx, key, notify); err != nil && ctx.Err() == nil {
+				slog.Error("persist: starting deferred file watch", "dir", f.dir, "err", err)
+			}
+			notify()
+		}
+		// MyGo may retain a removed listener. Release its captures on either
+		// startup or cancellation, even if the app never runs.
+		ready := func() {
+			mu.Lock()
+			start := pending
+			pending = nil
+			mu.Unlock()
+			if start != nil {
+				start()
+			}
+		}
+		off := mygo.App.OnReady(ready)
+		if mygo.App.IsReady() { // Ready may have fired before registration.
+			ready()
+		}
+		return func() {
+			stop()
+			off()
+		}, nil
+	}
+	if err := f.watch(ctx, key, notify); err != nil {
 		cancel()
 		return nil, err
+	}
+	return stop, nil
+}
+
+func (f *files) watch(ctx context.Context, key string, changed func()) error {
+	w, err := mygo.WatchFiles(ctx, f.dir, mygo.FileWatchOptions{PollInterval: time.Second})
+	if err != nil {
+		return err
 	}
 	name := filename(key)
 	go func() {
@@ -125,9 +176,7 @@ func (f *files) Watch(key string, changed func()) (func(), error) {
 		for {
 			events, err := w.Next(ctx)
 			if err != nil {
-				if ctx.Err() == nil {
-					changed()
-				}
+				changed()
 				return
 			}
 			for _, event := range events {
@@ -138,5 +187,5 @@ func (f *files) Watch(key string, changed func()) (func(), error) {
 			}
 		}
 	}()
-	return cancel, nil
+	return nil
 }
