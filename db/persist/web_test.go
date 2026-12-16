@@ -26,6 +26,9 @@ func TestStorageExceptions(t *testing.T) {
 		}
 	}()
 	g.Call("eval", `Object.defineProperty(globalThis, "localStorage", {configurable:true, get(){throw new Error("SecurityError")}})`)
+	if store, err := persist.OpenApp("gallery"); store != nil || err == nil || !strings.Contains(err.Error(), "SecurityError") {
+		t.Fatal("OpenApp did not propagate storage failure", err)
+	}
 	if _, err := persist.OpenWebStorage("prefs"); err == nil || !strings.Contains(err.Error(), "SecurityError") {
 		t.Fatal(err)
 	}
@@ -46,7 +49,8 @@ func TestStorageExceptions(t *testing.T) {
 	}
 }
 
-func TestStorageEventsAndCleanup(t *testing.T) {
+func installStorage(t *testing.T) js.Value {
+	t.Helper()
 	g := js.Global()
 	if !g.Get("addEventListener").IsUndefined() {
 		t.Skip("requires Node globals")
@@ -76,7 +80,51 @@ func TestStorageEventsAndCleanup(t *testing.T) {
      delete globalThis.restoreTestStorage;
    };
  })()`)
-	defer g.Call("restoreTestStorage")
+	t.Cleanup(func() { g.Call("restoreTestStorage") })
+	return g
+}
+
+func TestOpenAppWebNamespaces(t *testing.T) {
+	installStorage(t)
+	for _, tc := range []struct {
+		name, namespace string
+	}{{"preferences", "mygoui.prefs.v1"}, {"gallery-prefs.json", "mygoui/gallery-prefs.json"}} {
+		legacy, err := persist.OpenWebStorage(tc.namespace, persist.WithoutWatch())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var data *ui.Signal[string]
+		w := ui.NewTester(func() { data = db.Persist(legacy, "theme", "") }, 100, 100)
+		data.Set(tc.name)
+		w.Close()
+		if err := legacy.Close(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		opts := []persist.Option{persist.WithoutWatch()}
+		if tc.name != "preferences" {
+			opts = append(opts, persist.WithStoreName(tc.name))
+		}
+		store, err := persist.OpenApp("mygoui", opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w = ui.NewTester(func() { data = db.Persist(store, "theme", "") }, 100, 100)
+		if err := store.Flush(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		w.Frame()
+		if data.Peek() != tc.name {
+			t.Fatal("lost preferences", tc.name, data.Peek())
+		}
+		w.Close()
+		if err := store.Close(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestStorageEventsAndCleanup(t *testing.T) {
+	g := installStorage(t)
 	store, err := persist.OpenWebStorage("prefs")
 	if err != nil {
 		t.Fatal(err)

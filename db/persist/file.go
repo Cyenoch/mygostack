@@ -24,12 +24,36 @@ type files struct {
 	settings
 }
 
+func openApp(appName string, s settings) (*db.Store, error) {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	name := filepath.Join(appName, s.storeName)
+	if err := root.MkdirAll(name, 0700); err != nil {
+		return nil, err
+	}
+	return openFile(filepath.Join(dir, name), s)
+}
+
 // OpenFile opens a private application directory. An empty dir uses the
 // executable name under UserConfigDir. Use one Store per directory.
 // Bindings made before App.Run read and write immediately. External change
 // notifications start when MyGo is ready, with a reload to cover the gap.
 // Deferred watch startup errors are logged. Use WithoutWatch for headless use.
 func OpenFile(dir string, opts ...Option) (*db.Store, error) {
+	return openFile(dir, configure(opts))
+}
+
+func openFile(dir string, s settings) (*db.Store, error) {
 	if dir == "" {
 		root, err := os.UserConfigDir()
 		if err != nil {
@@ -48,7 +72,7 @@ func OpenFile(dir string, opts ...Option) (*db.Store, error) {
 	if err := os.MkdirAll(absolute, 0700); err != nil {
 		return nil, err
 	}
-	return db.NewStore(&files{absolute, configure(opts)}), nil
+	return db.NewStore(&files{absolute, s}), nil
 }
 func filename(key string) string { return fmt.Sprintf("%x.json", sha256.Sum256([]byte(key))) }
 func (f *files) Load(ctx context.Context, key string) ([]byte, error) {

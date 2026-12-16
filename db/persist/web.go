@@ -17,15 +17,27 @@ type web struct {
 	settings
 }
 
+func openApp(appName string, s settings) (*db.Store, error) {
+	name := appName + ".prefs.v1"
+	if s.storeName != "preferences" {
+		name = appName + "/" + s.storeName
+	}
+	return openWebStorage(name, s)
+}
+
 // OpenWebStorage opens a namespace in this origin's localStorage.
 func OpenWebStorage(namespace string, opts ...Option) (store *db.Store, err error) {
+	return openWebStorage(namespace, configure(opts))
+}
+
+func openWebStorage(namespace string, s settings) (store *db.Store, err error) {
 	defer storageError(&err)
 	g := js.Global()
 	storage := g.Get("Reflect").Call("get", g, "localStorage")
 	if storage.IsUndefined() || storage.IsNull() {
 		return nil, errors.New("persist: localStorage unavailable")
 	}
-	return db.NewStore(&web{storage, fmt.Sprintf("%d:%s:", len(namespace), namespace), configure(opts)}), nil
+	return db.NewStore(&web{storage, fmt.Sprintf("%d:%s:", len(namespace), namespace), s}), nil
 }
 func storageError(err *error) {
 	if value := recover(); value != nil {

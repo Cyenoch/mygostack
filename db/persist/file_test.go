@@ -6,6 +6,7 @@ import (
 	"context"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"runtime"
 	"testing"
 	"weak"
@@ -86,6 +87,64 @@ func TestFileCloseDuringWatchStartup(t *testing.T) {
 func TestFileCloseBeforeAppRun(t *testing.T) {
 	if !releasedBeforeRun {
 		t.Fatal("pending app readiness retained a closed store")
+	}
+}
+
+func isolatedConfig(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	for _, key := range []string{"HOME", "XDG_CONFIG_HOME", "AppData"} {
+		t.Setenv(key, home)
+	}
+	root, err := os.UserConfigDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rel, err := filepath.Rel(home, root); err != nil || !filepath.IsLocal(rel) {
+		t.Skip("no isolated config directory")
+	}
+	return root
+}
+
+func TestOpenAppRejectsRedirectedDirectory(t *testing.T) {
+	root := isolatedConfig(t)
+	if err := os.MkdirAll(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(root, "gallery")); err != nil {
+		t.Skip(err)
+	}
+	if _, err := persist.OpenApp("gallery"); err == nil {
+		t.Fatal("followed symlink outside config directory")
+	}
+	if entries, err := os.ReadDir(outside); err != nil || len(entries) != 0 {
+		t.Fatal(entries, err)
+	}
+}
+
+func TestOpenAppUsesConfigDirectory(t *testing.T) {
+	root := isolatedConfig(t)
+	for _, name := range []string{"preferences", "gallery-prefs.json"} {
+		opts := []persist.Option{persist.WithoutWatch()}
+		if name != "preferences" {
+			opts = append(opts, persist.WithStoreName(name))
+		}
+		store, err := persist.OpenApp("mygoui", opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var data *ui.Signal[int]
+		w := ui.NewTester(func() { data = db.Persist(store, "theme", 0) }, 120, 80)
+		data.Set(3)
+		w.Close()
+		if err := store.Close(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		files, err := os.ReadDir(filepath.Join(root, "mygoui", name))
+		if err != nil || len(files) != 1 {
+			t.Fatal(files, err)
+		}
 	}
 }
 
