@@ -484,3 +484,235 @@ func TestEditCommandAndPause(t *testing.T) {
 		t.Fatal("copy did not stay in the field")
 	}
 }
+
+func TestUseOverlayInputCompositionAndToggles(t *testing.T) {
+	r := NewRegistry()
+	open := ui.NewSignal(false)
+	query := ui.NewSignal("")
+	var submits, saves int
+	var navKeys []ui.Key
+	var toggleSources []InvokeSource
+
+	r.RegisterAll(
+		Spec{
+			ID: "palette",
+			Shortcuts: []Chord{
+				MustChord("Mod+K"),
+				MustChord("Ctrl+Shift+P"),
+				Single(0, ui.KeySlash),
+			},
+			Run: func(c ExecContext) {
+				toggleSources = append(toggleSources, c.Via)
+				open.Set(!open.Peek())
+			},
+		},
+		Spec{
+			ID:        "save",
+			Shortcuts: []Chord{MustChord("Mod+S")},
+			Run:       func(ExecContext) { saves++ },
+		},
+	)
+
+	w := tester(t, func() {
+		Mount(r)
+		ui.Dialog(open, func(panel ui.Element) {
+			bar := ui.Row()
+			bar.Children(func() {
+				in := ui.TextInput(query).OnSubmit(func() { submits++ })
+				in.Label("Palette Search")
+				UseOverlayInput(r, in, OverlayInputOptions{Toggle: "palette"})
+				in.Focus()
+			})
+			bar.OnKey(func(k ui.KeyEvent) bool {
+				switch k.Key {
+				case ui.KeyUp, ui.KeyDown, ui.KeyPageUp, ui.KeyPageDown, ui.KeyHome, ui.KeyEnd:
+					navKeys = append(navKeys, k.Key)
+					return true
+				}
+				return false
+			})
+		})
+	})
+
+	// Open via primary chord while mounted on root.
+	w.Key(ui.Cmd, ui.KeyK)
+	if !open.Peek() || len(toggleSources) != 1 || toggleSources[0] != SourceShortcut {
+		t.Fatalf("expected palette to open via Mod+K, open=%v sources=%v", open.Peek(), toggleSources)
+	}
+
+	// Start IME composition: Enter, Escape, nav keys, and toggle chords must be blocked.
+	w.Compose("に", 1)
+	w.Key(0, ui.KeyEnter)
+	w.Key(0, ui.KeyEscape)
+	for _, k := range []ui.Key{ui.KeyDown, ui.KeyUp, ui.KeyPageDown, ui.KeyPageUp, ui.KeyHome, ui.KeyEnd, ui.KeyTab} {
+		w.Key(0, k)
+	}
+	w.Key(ui.Cmd, ui.KeyK)
+	w.Key(ui.Ctrl|ui.Shift, ui.KeyP)
+	w.Key(ui.Cmd, ui.KeyS)
+	if !open.Peek() || submits != 0 || len(navKeys) != 0 || len(toggleSources) != 1 || saves != 0 {
+		t.Fatalf("IME leaked key: open=%v submits=%d nav=%v toggles=%v saves=%d",
+			open.Peek(), submits, navKeys, toggleSources, saves)
+	}
+
+	// End composition: navigation, Enter, and Escape deliver cleanly.
+	w.Compose("", 0)
+	w.Key(0, ui.KeyDown)
+	w.Key(0, ui.KeyUp)
+	w.Key(0, ui.KeyPageDown)
+	w.Key(0, ui.KeyPageUp)
+	if !slices.Equal(navKeys, []ui.Key{ui.KeyDown, ui.KeyUp, ui.KeyPageDown, ui.KeyPageUp}) {
+		t.Fatalf("expected navigation keys after composition, got %v", navKeys)
+	}
+	w.Key(0, ui.KeyEnter)
+	if submits != 1 {
+		t.Fatalf("expected OnSubmit after composition, got %d", submits)
+	}
+	// Bare typing alternate chord '/' stays text inside the search field.
+	w.Key(0, ui.KeySlash)
+	w.Type("/")
+	if !open.Peek() || query.Peek() != "/" || len(toggleSources) != 1 {
+		t.Fatalf("typing key leaked toggle: open=%v query=%q toggles=%v", open.Peek(), query.Peek(), toggleSources)
+	}
+
+	// Escape closes the dialog when not composing.
+	w.Key(0, ui.KeyEscape)
+	if open.Peek() {
+		t.Fatal("Escape did not close dialog when not composing")
+	}
+
+	// Re-open, then close with primary toggle chord (repeat ignored).
+	w.Key(ui.Cmd, ui.KeyK)
+	if !open.Peek() {
+		t.Fatal("failed to re-open with primary chord")
+	}
+	w.KeyRepeat(ui.Cmd, ui.KeyK)
+	if !open.Peek() || len(toggleSources) != 2 {
+		t.Fatalf("key repeat toggled overlay: open=%v toggles=%v", open.Peek(), toggleSources)
+	}
+	w.Key(ui.Cmd, ui.KeyK)
+	if open.Peek() || len(toggleSources) != 3 {
+		t.Fatalf("primary chord did not close overlay: open=%v toggles=%v", open.Peek(), toggleSources)
+	}
+
+	// Re-open, inactive window ignores toggle chord, then alternate chord closes when active.
+	w.Key(ui.Ctrl|ui.Shift, ui.KeyP)
+	if !open.Peek() {
+		t.Fatal("failed to re-open with alternate chord")
+	}
+	w.SetWindowActive(false)
+	w.Key(ui.Cmd, ui.KeyK)
+	w.Key(ui.Ctrl|ui.Shift, ui.KeyP)
+	if !open.Peek() || len(toggleSources) != 4 {
+		t.Fatalf("inactive window processed toggle shortcut: open=%v toggles=%v", open.Peek(), toggleSources)
+	}
+	w.SetWindowActive(true)
+	w.Key(ui.Ctrl|ui.Shift, ui.KeyP)
+	if open.Peek() || len(toggleSources) != 5 {
+		t.Fatalf("alternate chord did not close active overlay: open=%v toggles=%v", open.Peek(), toggleSources)
+	}
+
+	// Unmounting while composing must clean up UseComposition with zero leaks.
+	w.Key(ui.Cmd, ui.KeyK)
+	w.Compose("に", 1)
+	open.Set(false)
+	w.Frame()
+	w.Key(ui.Cmd, ui.KeyS)
+	if saves != 1 {
+		t.Fatalf("composition count leaked on overlay unmount, saves=%d", saves)
+	}
+}
+
+func TestUseOverlayInputNilRegistryAndNonModalOverlay(t *testing.T) {
+	// Nil registry still protects Enter/Escape while composing.
+	open := ui.NewSignal(true)
+	var submits int
+	w1 := tester(t, func() {
+		ui.Dialog(open, func(ui.Element) {
+			in := ui.TextInput(ui.NewSignal("")).OnSubmit(func() { submits++ })
+			in.Label("Bare")
+			UseOverlayInput(nil, in)
+			UseOverlayInput(nil, nil)
+			in.Focus()
+		})
+	})
+	w1.Compose("あ", 1)
+	w1.Key(0, ui.KeyEnter)
+	w1.Key(0, ui.KeyEscape)
+	if !open.Peek() || submits != 0 {
+		t.Fatalf("nil registry leaked composing keys: open=%v submits=%d", open.Peek(), submits)
+	}
+	w1.Compose("", 0)
+	w1.Key(0, ui.KeyEnter)
+	if submits != 1 {
+		t.Fatalf("expected submit after composition, got %d", submits)
+	}
+
+	// Non-modal ui.Overlay with Mount(r) must invoke toggle once (not double-fire with Mount).
+	r := NewRegistry()
+	show := ui.NewSignal(true)
+	var toggles int
+	r.Register(Spec{
+		ID:        "toggle",
+		Shortcuts: []Chord{MustChord("Mod+K")},
+		Run: func(ExecContext) {
+			toggles++
+			show.Set(!show.Peek())
+		},
+	})
+	w2 := tester(t, func() {
+		Mount(r)
+		ui.Show(show, func() {
+			ui.Overlay(func() {
+				in := ui.TextInput(ui.NewSignal(""))
+				in.Label("Floating")
+				UseOverlayInput(r, in, OverlayInputOptions{Toggle: "toggle"})
+				in.Focus()
+			})
+		})
+	})
+	w2.Key(ui.Cmd, ui.KeyK)
+	if show.Peek() || toggles != 1 {
+		t.Fatalf("expected single toggle close in non-modal overlay, show=%v toggles=%d", show.Peek(), toggles)
+	}
+
+	// Dynamic SetShortcuts updates toggle chord immediately.
+	show.Set(true)
+	w2.Frame()
+	r.SetShortcuts("toggle", MustChord("Mod+P"))
+	w2.Key(ui.Cmd, ui.KeyK)
+	if !show.Peek() {
+		t.Fatal("old shortcut should not toggle after SetShortcuts")
+	}
+	w2.Key(ui.Cmd, ui.KeyP)
+	if show.Peek() || toggles != 2 {
+		t.Fatalf("rebound shortcut did not toggle overlay, show=%v toggles=%d", show.Peek(), toggles)
+	}
+}
+
+func BenchmarkUseOverlayInputToggle(b *testing.B) {
+	r := NewRegistry()
+	open := ui.NewSignal(true)
+	var toggles int
+	r.Register(Spec{
+		ID:        "palette",
+		Shortcuts: []Chord{MustChord("Mod+K"), MustChord("Ctrl+Shift+P")},
+		Run:       func(ExecContext) { toggles++ },
+	})
+	w := ui.NewTester(func() {
+		ui.Dialog(open, func(ui.Element) {
+			in := ui.TextInput(ui.NewSignal(""))
+			UseOverlayInput(r, in, OverlayInputOptions{Toggle: "palette"})
+			in.Focus()
+		})
+	}, 720, 540)
+	defer w.Close()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		w.Key(ui.Cmd, ui.KeyK)
+	}
+	if toggles != b.N {
+		b.Fatalf("toggles=%d want=%d", toggles, b.N)
+	}
+}

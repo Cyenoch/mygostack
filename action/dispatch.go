@@ -260,6 +260,69 @@ func UseComposition(r *Registry, composing func() bool) {
 	})
 }
 
+// OverlayInputOptions configures [UseOverlayInput].
+type OverlayInputOptions struct {
+	// Toggle identifies an action in the registry whose single-key shortcuts
+	// remain active while the overlay input has focus (for example, allowing
+	// the shortcut that opened a modal palette to close it).
+	Toggle ID
+}
+
+// UseOverlayInput binds an overlay text input's IME composition lifetime to r
+// and guards Enter, Escape, navigation keys, and Toggle shortcuts while an
+// IME composition is active. When not composing in an active window, single-key
+// shortcuts bound to Toggle invoke the action via [SourceShortcut].
+//
+// Call UseOverlayInput after any custom input.OnKey handlers on the same element
+// because MyGo invokes the most recently attached OnKey handler first.
+func UseOverlayInput(r *Registry, input *ui.TextInputElement, opts ...OverlayInputOptions) {
+	if len(opts) > 1 {
+		panic("action: expected at most one OverlayInputOptions")
+	}
+	if input == nil {
+		return
+	}
+	var toggle ID
+	if len(opts) > 0 {
+		toggle = opts[0].Toggle
+	}
+	if r != nil {
+		UseComposition(r, input.Composing)
+	}
+	active := ui.Current().WindowActive()
+	input.OnKey(func(key ui.KeyEvent) bool {
+		if input.Composing() {
+			switch key.Key {
+			case ui.KeyEnter, ui.KeyEscape,
+				ui.KeyUp, ui.KeyDown, ui.KeyPageUp, ui.KeyPageDown, ui.KeyHome, ui.KeyEnd, ui.KeyTab:
+				return true
+			}
+			return r.matchOverlayToggle(toggle, key)
+		}
+		if !active.Peek() || !r.matchOverlayToggle(toggle, key) {
+			return false
+		}
+		return key.Repeat || r.Invoke(toggle, SourceShortcut)
+	})
+}
+
+func (r *Registry) matchOverlayToggle(toggle ID, key ui.KeyEvent) bool {
+	if r == nil || toggle == "" || r.paused.Peek() {
+		return false
+	}
+	s := r.byID[toggle]
+	if !r.available(s) {
+		return false
+	}
+	for _, c := range s.Shortcuts {
+		k, ok := c.SingleShortcut()
+		if ok && k.Key == key.Key && k.Mods == key.Mods && (!typingKey(k) || s.AllowInText) {
+			return true
+		}
+	}
+	return false
+}
+
 // KeysDown runs before MyGo updates the modifiers for the press. Reject an
 // unrelated key immediately. For matching keys, let native dispatch decide
 // the modifiers and cancel only if this prefix survives the event.
