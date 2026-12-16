@@ -2,6 +2,22 @@
 
 All notable changes to **MyGo Stack** are documented in this file.
 
+## [v0.5.1](https://github.com/Cyenoch/mygostack/compare/v0.5.0...v0.5.1) — 2026-12-16
+
+
+### Bug Fixes
+
+- **pace,ai:** Fix zero-epoch Wait spacing and hydrated paused-turn Finish preservation ([8ae550e](https://github.com/Cyenoch/mygostack/commit/8ae550e83d73b6b9f5e9ca1e1a24d9b9d6d0c3db))
+- **site:** Give AI playground action bar cross-platform font margin ([099d656](https://github.com/Cyenoch/mygostack/commit/099d65602ad10cf0d4b0a5231de298a75d6059cf))
+
+
+### Refactor & Chore
+
+- **site:** Bump site version metadata to v0.5.1 ([d907514](https://github.com/Cyenoch/mygostack/commit/d907514c5d3499421e7a69a8b177c8b4a1d3460c))
+- **oracle:** Close mutant-schemata gaps across db, router, history, action, pace, and ai ([73ddfb8](https://github.com/Cyenoch/mygostack/commit/73ddfb8e355c8b8d22f558c23e7a8e071f163238))
+- **oracle:** Add internal/cmd/oraclegaps AST mutant-schemata audit tool ([9a77867](https://github.com/Cyenoch/mygostack/commit/9a77867741d351fb3800e1d999537e1a55455dfb))
+- **oracle:** Add Wave 2B Model-Based Oracles for action, fuzzy, pace, and ai ([1f43ba2](https://github.com/Cyenoch/mygostack/commit/1f43ba2ddd90b5539190ab06224b0ae1842082fe))
+
 ## [v0.5.0](https://github.com/Cyenoch/mygostack/compare/v0.4.0...v0.5.0) — 2026-12-16
 
 
