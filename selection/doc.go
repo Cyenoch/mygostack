@@ -3,13 +3,23 @@
 //
 // Key architectural guarantees:
 //   - Zero-copy bridge to MyGo native collections: Model[K] directly owns a
-//     *ui.Set[K] and *ui.Signal[K] exposed via Set() and FocusSignal(), which
-//     plug straight into ui.List, ui.GridView, ui.Table, and ui.Tree via
-//     .SelectMany(sel.Set()).Select(sel.FocusSignal()) with zero state drift.
-//   - Zero-value key disambiguation: Model[K] derives a unified focusState[K]
-//     memo ({key, has}) paired with *ui.Selector[focusState[K]], so key 0 or ""
-//     never collides with "no focus" while keeping O(1) per-row focus updates
-//     even on focus appearance, clearFocus, and external ui.List clicks.
+//     *ui.Set[K] and *ui.Signal[K] exposed via Set() and FocusSignal(). For
+//     nonzero row keys (for example, 1-based IDs, non-empty strings, or a
+//     wrapper such as struct{ ID int; Valid bool } with Valid: true for rows),
+//     they plug into ui.List, ui.GridView, ui.Table, and ui.Tree via
+//     .SelectMany(sel.Set()).Select(sel.FocusSignal()).
+//   - Zero-value key and native Select contract: Focused() distinguishes
+//     (0, false) (unfocused) from (0, true) (focused on key 0), and writing
+//     zero explicitly via FocusSignal().Set(0) focuses zero. Native Select
+//     treats every present key, including zero, as a real row (and with
+//     SelectMany, that key is the keyboard/range origin). To represent empty
+//     native focus, reserve zero or map IDs to a nonzero key such as
+//     struct{ ID int; Valid bool } with Valid: true for rows. For raw zero
+//     keys, use IsFocused(k) for custom focus rendering and Set() for
+//     membership instead of native Select. Internally, Model[K] derives a
+//     unified focusState[K] memo ({key, has}) paired with
+//     *ui.Selector[focusState[K]] for O(1) per-row focus updates across focus
+//     appearance, clearFocus, and external ui.List clicks.
 //   - List reconciliation: Sync, SyncDisabled, and allocation-free SyncItems
 //     handle filtering, sorting, insertions, deletions, and disabled items with
 //     explicit PrunePolicy (PruneMissing / KeepMissing), FocusRepair

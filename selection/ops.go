@@ -230,7 +230,7 @@ func (m *Model[K]) Select(keys ...K) {
 	if len(keys) == 1 {
 		k := keys[0]
 		if idx, ok := m.index[k]; ok && !m.disabled[idx] {
-			m.setAdd(k)
+			m.selected.Add(k)
 			m.rangeSpan = 0
 			m.hasRangeSpan = false
 		}
@@ -272,7 +272,7 @@ func (m *Model[K]) Deselect(keys ...K) {
 		}
 		m.rangeSpan = 0
 		m.hasRangeSpan = false
-		m.setDelete(k)
+		m.selected.Delete(k)
 		return
 	}
 
@@ -397,7 +397,7 @@ func (m *Model[K]) clearSelection() bool {
 	m.rangeSpan = 0
 	m.hasRangeSpan = false
 	if m.opts.Mode == None {
-		return m.setClear()
+		return m.selected.Clear()
 	}
 	if m.opts.DisallowEmpty && m.visibleCnt.Peek() > 0 {
 		visSel := m.visibleSelectedCountPeek()
@@ -425,7 +425,7 @@ func (m *Model[K]) clearSelection() bool {
 			return m.keepOnlyKey(keep)
 		}
 	}
-	return m.setClear()
+	return m.selected.Clear()
 }
 
 // Focus moves focus to k if k is present and enabled, reporting whether focus
@@ -495,7 +495,7 @@ func (m *Model[K]) keepOnlyKey(k K) bool {
 		return false
 	}
 	if n == 0 {
-		return m.setAdd(k)
+		return m.selected.Set(k, true)
 	}
 	m.buf = append(m.buf[:0], k)
 	m.setReplace(m.buf)
@@ -507,7 +507,7 @@ func (m *Model[K]) toggleAt(idx int) {
 	if m.opts.Mode == Single {
 		if m.selected.PeekHas(k) {
 			if !m.opts.DisallowEmpty {
-				m.setDelete(k)
+				m.selected.Delete(k)
 			}
 		} else {
 			m.keepOnlyKey(k)
@@ -515,10 +515,10 @@ func (m *Model[K]) toggleAt(idx int) {
 	} else {
 		if m.selected.PeekHas(k) {
 			if !m.opts.DisallowEmpty || m.canDeselect(k) {
-				m.setDelete(k)
+				m.selected.Delete(k)
 			}
 		} else {
-			m.setAdd(k)
+			m.selected.Add(k)
 		}
 	}
 	m.anchor = k
@@ -552,7 +552,7 @@ func (m *Model[K]) addRange(lo, hi int) {
 		return
 	}
 	if m.selected.PeekLen() == 0 && lo == hi {
-		m.setAdd(m.keys[lo])
+		m.selected.Add(m.keys[lo])
 		return
 	}
 	m.buf = m.buf[:0]

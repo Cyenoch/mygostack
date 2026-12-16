@@ -134,71 +134,22 @@ func New[K comparable](opts ...Options) *Model[K] {
 	}
 
 	var zero K
-	focusSig := ui.NewSignal(zero)
-	focusVer := ui.NewSignal(uint64(0))
-	selected := ui.NewSet[K]()
-
 	m := &Model[K]{
-		opts:       cfg,
-		selected:   selected,
-		focusSig:   focusSig,
-		focusVer:   focusVer,
-		visibleCnt: ui.NewSignal(0),
-		listGen:    ui.NewSignal(0),
-		index:      make(map[K]int),
-		focusIdx:   -1,
+		opts:     cfg,
+		selected: ui.NewSet[K](),
+		// A native click can write zero while the signal already holds zero.
+		focusSig:     ui.NewSignalFunc(zero, func(a, b K) bool { return a == b && b != zero }),
+		clearPending: true,
+		visibleCnt:   ui.NewSignal(0),
+		listGen:      ui.NewSignal(0),
+		index:        make(map[K]int),
+		focusIdx:     -1,
 	}
 
-	var (
-		init           bool
-		lastVer        uint64
-		lastSig        K
-		lastSelfSetVer uint64
-		cur            focusState[K]
-	)
 	m.focusMemo = ui.NewMemo(func() focusState[K] {
-		ver := focusVer.Get()
-		k := focusSig.Get()
-		selLen := selected.Len()
-		if !init {
-			init = true
-			lastVer = ver
-			lastSig = k
-			lastSelfSetVer = m.selfSetVer
-			if m.modelFocusActive {
-				cur = focusState[K]{key: m.modelFocusKey, has: true}
-			} else {
-				cur = focusState[K]{}
-			}
-			return cur
-		}
-		if ver != lastVer {
-			lastVer = ver
-			lastSig = k
-			lastSelfSetVer = m.selfSetVer
-			if m.modelFocusActive {
-				cur = focusState[K]{key: m.modelFocusKey, has: true}
-			} else {
-				cur = focusState[K]{}
-			}
-			return cur
-		}
-		if k != lastSig {
-			lastSig = k
-			lastSelfSetVer = m.selfSetVer
-			cur = focusState[K]{key: k, has: true}
-			return cur
-		}
-		if m.selfSetVer != lastSelfSetVer {
-			lastSelfSetVer = m.selfSetVer
-			return cur
-		}
-		if !cur.has && selLen > 0 && selected.PeekHas(k) {
-			if idx, ok := m.index[k]; ok && !m.disabled[idx] {
-				cur = focusState[K]{key: k, has: true}
-			}
-		}
-		return cur
+		st := focusState[K]{key: m.focusSig.Get(), has: !m.clearPending}
+		m.clearPending = false
+		return st
 	})
 	m.focusSel = ui.NewSelector[focusState[K]](m.focusMemo)
 	return m

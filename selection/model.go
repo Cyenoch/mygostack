@@ -15,7 +15,6 @@ type Model[K comparable] struct {
 
 	selected   *ui.Set[K]
 	focusSig   *ui.Signal[K]
-	focusVer   *ui.Signal[uint64]
 	focusMemo  *ui.Memo[focusState[K]]
 	focusSel   *ui.Selector[focusState[K]]
 	visibleCnt *ui.Signal[int]
@@ -26,12 +25,9 @@ type Model[K comparable] struct {
 	disabled []bool
 	index    map[K]int
 
-	focusIdx         int
-	modelFocusActive bool
-	modelFocusKey    K
-	modelFocusVer    uint64
-	syncedFocus      focusState[K]
-	selfSetVer       uint64
+	focusIdx     int
+	clearPending bool
+	syncedFocus  focusState[K]
 
 	anchor       K
 	hasAnchor    bool
@@ -47,7 +43,16 @@ type Model[K comparable] struct {
 func (m *Model[K]) Set() *ui.Set[K] { return m.selected }
 
 // FocusSignal returns the underlying focus key signal for direct zero-copy
-// bridging to MyGo native collections (.Select(sel.FocusSignal())).
+// bridging to MyGo native collections (.Select(sel.FocusSignal()), assuming
+// nonzero row keys).
+//
+// FocusSignal holds the zero value of K when unfocused; writing zero explicitly
+// focuses zero. Native Select treats every present key, including zero, as a
+// real row (and with SelectMany, that key is the keyboard/range origin). To
+// represent empty native focus, reserve zero or map IDs to a nonzero key such
+// as struct{ ID int; Valid bool } with Valid: true for rows. For raw zero
+// keys, use IsFocused for custom focus rendering and Set() for membership, and
+// use Focused to distinguish (0, false) from (0, true).
 func (m *Model[K]) FocusSignal() *ui.Signal[K] { return m.focusSig }
 
 // IsSelected reports whether k is currently selected, subscribing only to k.
@@ -62,7 +67,8 @@ func (m *Model[K]) IsFocused(k K) bool {
 }
 
 // Focused returns the currently focused key and whether focus is present,
-// subscribing reactively to focus changes.
+// distinguishing unfocused (0, false) from an explicit zero-key focus (0, true)
+// and subscribing reactively to focus changes.
 func (m *Model[K]) Focused() (K, bool) {
 	st := m.focusMemo.Get()
 	return st.key, st.has
@@ -210,7 +216,7 @@ func (m *Model[K]) reconcile(changed bool) {
 
 func (m *Model[K]) reconcileSelection() {
 	if m.opts.Mode == None {
-		m.setClear()
+		m.selected.Clear()
 		return
 	}
 	n := m.selected.PeekLen()
@@ -265,14 +271,11 @@ func (m *Model[K]) reconcileFocus() {
 	st := m.focusMemo.Peek()
 	if !st.has {
 		m.focusIdx = -1
-		m.modelFocusActive = false
 		m.syncedFocus = focusState[K]{}
 		return
 	}
 	if idx, ok := m.index[st.key]; ok && !m.disabled[idx] {
 		m.focusIdx = idx
-		m.modelFocusActive = true
-		m.modelFocusKey = st.key
 		m.syncedFocus = st
 		return
 	}
@@ -323,7 +326,7 @@ func (m *Model[K]) enforceDisallowEmpty() {
 	if m.opts.Mode == Single {
 		m.keepOnlyKey(k)
 	} else {
-		m.setAdd(k)
+		m.selected.Add(k)
 	}
 	if !m.hasAnchor {
 		m.anchor = k
@@ -373,63 +376,27 @@ func (m *Model[K]) focusedVisibleEnabled() (K, bool) {
 }
 
 func (m *Model[K]) setFocusAt(idx int) {
-	k := m.keys[idx]
 	m.focusIdx = idx
-	target := focusState[K]{key: k, has: true}
-	m.syncedFocus = target
-	if m.modelFocusActive && m.modelFocusKey == k && m.focusMemo.Peek() == target {
-		return
+	m.syncedFocus = focusState[K]{key: m.keys[idx], has: true}
+	if m.focusMemo.Peek() != m.syncedFocus {
+		m.focusSig.Set(m.syncedFocus.key)
 	}
-	m.modelFocusActive = true
-	m.modelFocusKey = k
-	m.modelFocusVer++
-	m.focusSig.Set(k)
-	m.focusVer.Set(m.modelFocusVer)
 }
 
 func (m *Model[K]) clearFocus() {
 	m.focusIdx = -1
 	m.syncedFocus = focusState[K]{}
-	if !m.modelFocusActive && !m.focusMemo.Peek().has {
-		return
-	}
-	m.modelFocusActive = false
-	var zero K
-	m.modelFocusKey = zero
-	m.modelFocusVer++
-	m.focusVer.Set(m.modelFocusVer)
-}
-
-func (m *Model[K]) setAdd(k K) bool {
-	if m.selected.PeekHas(k) {
-		return false
-	}
-	m.selfSetVer++
-	return m.selected.Set(k, true)
-}
-
-func (m *Model[K]) setDelete(k K) bool {
-	if !m.selected.PeekHas(k) {
-		return false
-	}
-	m.selfSetVer++
-	return m.selected.Set(k, false)
-}
-
-func (m *Model[K]) setClear() bool {
-	if m.selected.PeekLen() == 0 {
-		return false
-	}
-	m.selfSetVer++
-	return m.selected.Clear()
+	m.clearPending = true
+	m.focusSig.Set(m.syncedFocus.key)
+	// Consume the clear before another Set(0) in the same event batch.
+	m.focusMemo.Peek()
 }
 
 func (m *Model[K]) setReplace(keys []K) {
 	if len(keys) == 0 {
-		m.setClear()
+		m.selected.Clear()
 		return
 	}
-	m.selfSetVer++
 	m.selected.Replace(keys...)
 }
 

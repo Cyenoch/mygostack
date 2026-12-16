@@ -487,7 +487,113 @@ func TestDuplicateKeysDeduplicated(t *testing.T) {
 	}
 }
 
+func TestRepairClearResetsFocusSignal(t *testing.T) {
+	sel := selection.New[string](selection.Options{FocusRepair: selection.RepairClear})
+	keys := []string{"a", "b"}
+	sel.Sync(keys)
+	sel.Focus("b")
+	sel.Sync(keys[:1])
+	if k, ok := sel.Focused(); ok || k != "" || sel.IsFocused("b") {
+		t.Fatalf("after removal, Focused() = (%q, %v), want no focus", k, ok)
+	}
+	if k := sel.FocusSignal().Peek(); k != "" {
+		t.Errorf("after removal, FocusSignal holds %q, want empty key", k)
+	}
+
+	sel.Sync(keys)
+	if _, ok := sel.Focused(); ok || sel.IsFocused("b") {
+		t.Fatal("restoring b also restored focus")
+	}
+	sel.Click("b", 0)
+	if !sel.IsFocused("b") || sel.FocusSignal().Peek() != "b" {
+		t.Fatal("clicking the restored row should focus b")
+	}
+}
+
+func TestRepairClearSelectionChangesDoNotFocusZero(t *testing.T) {
+	sel := selection.New[int](selection.Options{FocusRepair: selection.RepairClear})
+	sel.Sync([]int{0, 1, 2})
+	sel.Click(0, 0)
+	sel.MoveFocus(1, false)
+	sel.Sync([]int{0, 2})
+	if _, ok := sel.Focused(); ok || !sel.IsSelected(0) {
+		t.Fatal("expected zero selected with no focus after repair")
+	}
+	sel.Set().Add(2)
+	if k, ok := sel.Focused(); ok || sel.IsFocused(0) {
+		t.Fatalf("adding 2 to the selection changed focus to (%d, %v)", k, ok)
+	}
+}
+
+func TestNativeRefocusSelectedZeroAfterRepairClear(t *testing.T) {
+	for _, disallowEmpty := range []bool{false, true} {
+		sel := selection.New[int](selection.Options{FocusRepair: selection.RepairClear, DisallowEmpty: disallowEmpty})
+		items := ui.NewSignalFunc([]int{0, 1, 2}, nil)
+		tt := ui.NewTester(func() {
+			ui.WatchFunc(items.Get, func(cur, _ []int) { sel.Sync(cur) }, nil)
+			ui.List(items, func(k int) int { return k }, func(k int, _ ui.ListRow) {
+				ui.Textf("row%d", k)
+			}).SelectMany(sel.Set()).Select(sel.FocusSignal()).Style(style.Grow(1))
+		}, 300, 200)
+		if disallowEmpty {
+			sel.Click(1, 0)
+		} else {
+			sel.Click(0, 0)
+			sel.MoveFocus(1, false)
+		}
+		items.Set([]int{0, 2})
+		tt.Frame()
+		if _, ok := sel.Focused(); ok || !sel.IsSelected(0) {
+			t.Fatal("expected zero selected with no focus after repair")
+		}
+		if err := tt.Click("row0"); err != nil {
+			t.Fatal(err)
+		}
+		if k, ok := sel.Focused(); !ok || k != 0 || !sel.IsFocused(0) {
+			t.Errorf("DisallowEmpty=%v: after clicking zero, Focused() = (%d, %v)", disallowEmpty, k, ok)
+		}
+		assertNoDiagnostics(t, tt)
+	}
+}
+
 func TestFocusRepairAndDisallowEmpty(t *testing.T) {
+	t.Run("RepairClear clears a disabled external focus with zero still visible", func(t *testing.T) {
+		sel := selection.New[int](selection.Options{FocusRepair: selection.RepairClear})
+		keys := []int{0, 1}
+		sel.Sync(keys)
+		sel.Select(0)
+		sel.FocusSignal().Set(1)
+		if !sel.IsFocused(1) {
+			t.Fatal("external signal write should focus 1")
+		}
+		sel.SyncDisabled(keys, func(_ int, k int) bool { return k == 1 })
+		if k, ok := sel.Focused(); ok || k != 0 || sel.IsFocused(0) || sel.FocusSignal().Peek() != 0 {
+			t.Fatalf("after disabling 1, Focused() = (%d, %v), signal = %d", k, ok, sel.FocusSignal().Peek())
+		}
+		sel.Focus(0)
+		if k, ok := sel.Focused(); !ok || k != 0 || !sel.IsFocused(0) {
+			t.Fatalf("after focusing zero, Focused() = (%d, %v), want (0, true)", k, ok)
+		}
+	})
+
+	for _, key := range []string{"a", ""} {
+		t.Run("external focus after repair in the same event: "+key, func(t *testing.T) {
+			sel := selection.New[string](selection.Options{FocusRepair: selection.RepairClear})
+			sel.Sync([]string{key, "b"})
+			sel.Focus("b")
+			tt := ui.NewTester(func() {
+				ui.Shortcut(0, ui.KeyDelete, func() {
+					sel.Sync([]string{key})
+					sel.FocusSignal().Set(key)
+				})
+			}, 100, 100)
+			tt.Key(0, ui.KeyDelete)
+			if k, ok := sel.Focused(); !ok || k != key {
+				t.Fatalf("after external write, Focused() = (%q, %v), want (%q, true)", k, ok, key)
+			}
+		})
+	}
+
 	t.Run("RepairNearest moves focus to surviving enabled neighbor", func(t *testing.T) {
 		sel := selection.New[int](selection.Options{FocusRepair: selection.RepairNearest})
 		sel.Sync([]int{10, 20, 30, 40})
@@ -513,7 +619,7 @@ func TestFocusRepairAndDisallowEmpty(t *testing.T) {
 
 		// Empty list clears focus.
 		sel.Sync(nil)
-		if _, ok := sel.Focused(); ok {
+		if _, ok := sel.Focused(); ok || sel.FocusSignal().Peek() != 0 {
 			t.Fatal("expected focus cleared on empty list")
 		}
 	})
@@ -577,6 +683,56 @@ func TestRangeSpanResetOnReorder(t *testing.T) {
 	} else {
 		assertSliceEqual(t, sel.SelectedInOrder(), []int{4, 3, 2})
 	}
+}
+
+func TestRepairClearListHighlightAndCopy(t *testing.T) {
+	keys := []string{"a", "b"}
+	items := ui.NewSignalFunc(keys, nil)
+	sel := selection.New[string](selection.Options{FocusRepair: selection.RepairClear})
+	var copied []string
+	tt := ui.NewTester(func() {
+		ui.WatchFunc(items.Get, func(cur, _ []string) { sel.Sync(cur) }, nil)
+		ui.Shortcut(ui.Cmd, ui.KeyC, func() {
+			if k := sel.FocusSignal().Peek(); k != "" {
+				copied = append(copied, k)
+			}
+		})
+		ui.List(items, func(k string) string { return k }, func(k string, row ui.ListRow) {
+			ui.Text(func() string {
+				if row.Selected() {
+					return "*" + k
+				}
+				return k
+			})
+		}).Select(sel.FocusSignal()).Style(style.Grow(1))
+	}, 200, 100)
+
+	if err := tt.Click("b"); err != nil {
+		t.Fatal(err)
+	}
+	if !tt.HasExactText("*b") {
+		t.Fatal("clicking b should highlight it")
+	}
+	tt.Key(ui.Cmd, ui.KeyC)
+	assertSliceEqual(t, copied, []string{"b"})
+	items.Set(keys[:1])
+	tt.Frame()
+	tt.Key(ui.Cmd, ui.KeyC)
+	if len(copied) != 1 {
+		t.Errorf("copy acted on the removed row: %v", copied)
+	}
+	items.Set(keys)
+	tt.Frame()
+	if !tt.HasExactText("a") || !tt.HasExactText("b") {
+		t.Fatalf("expected both rows without a highlight, got %v", tt.Texts())
+	}
+	if err := tt.Click("b"); err != nil {
+		t.Fatal(err)
+	}
+	if !sel.IsFocused("b") || !tt.HasExactText("*b") {
+		t.Fatal("clicking the restored row should focus and highlight b")
+	}
+	assertNoDiagnostics(t, tt)
 }
 
 func TestIntegrationWithMyGoListAndTester(t *testing.T) {
