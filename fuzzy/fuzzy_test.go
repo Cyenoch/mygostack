@@ -413,6 +413,112 @@ func TestSearchFieldsInto(t *testing.T) {
 	assertRangeInvariants(t, data[0].keywords, res[1].Ranges)
 }
 
+func TestSearchFieldsIntoCrossFieldTerms(t *testing.T) {
+	items := [][2]string{
+		{"Open File", "workspace project"},
+		{"Open", "workspace"},
+		{"Open", "workspace"},
+		{"Open", "project"},
+	}
+	m := fuzzy.NewMatcher()
+	weight := func(f int) int { return 2 - f }
+	text := func(i, f int) string { return items[i][f] }
+	const query = "open workspace"
+	if got := m.SearchFieldsInto(nil, fuzzy.Compile(query), len(items), 2, weight, text); len(got) != 0 {
+		t.Fatalf("default search accepted split terms: %+v", got)
+	}
+	p := fuzzy.Compile(query, fuzzy.WithCrossFieldTerms(true))
+	got := m.SearchFieldsInto(nil, p, len(items), 2, weight, text)
+	if len(got) != 3 || got[0].Index != 1 || got[1].Index != 2 || got[2].Index != 0 {
+		t.Fatalf("expected exact hits in input order, then the longer hit: %+v", got)
+	}
+	for _, hit := range got {
+		if hit.Field != 0 || !slices.Equal(hit.Ranges, []fuzzy.Range{{Start: 0, End: 4}}) {
+			t.Fatalf("expected highlighted title prefix: %+v", hit)
+		}
+	}
+	// The longer title and keywords add five and eight unmatched runes.
+	if got[0].Score != got[1].Score || got[0].Score-got[2].Score != 13 {
+		t.Fatalf("expected both fields' length penalties to count once: %+v", got)
+	}
+}
+
+func TestCrossFieldContributionAndHighlights(t *testing.T) {
+	// The first field wins the longest term. The other terms together select
+	// the second field, which also contains a lower-scoring match for "abc".
+	fields := []string{"abc", "设置🚀 /abc"}
+	p := fuzzy.Compile("abc 🚀 / 置 设置", fuzzy.WithCrossFieldTerms(true), fuzzy.WithWeights(fuzzy.Weights{Match: 10, FirstChar: 1}))
+	m := fuzzy.NewMatcher()
+	text := func(i, f int) string { return fields[f] }
+	got := m.SearchFieldsInto(nil, p, 1, 2, nil, text)
+	// abc = 31, 🚀 = 10, / = 10, 置 = 10, 设置 = 21.
+	if len(got) != 1 || got[0].Field != 1 || got[0].Score != 82 {
+		t.Fatalf("expected field 1 to contribute 51 of 82 points: %+v", got)
+	}
+	s := fields[got[0].Field]
+	ranges := got[0].Ranges
+	assertRangeInvariants(t, s, ranges)
+	if !slices.Equal(ranges, []fuzzy.Range{{Start: 0, End: 10}, {Start: 11, End: len(s)}}) {
+		t.Fatalf("expected two merged runs around the space: %+v", ranges)
+	}
+	hl := style.Of(style.FontWeight(style.Bold))
+	spans := fuzzy.SpansInto(nil, s, ranges, hl)
+	if len(spans) != 3 || spans[0].Text != "设置🚀" || spans[0].Style != hl || spans[2].Text != "/abc" || spans[2].Style != hl {
+		t.Fatalf("unexpected highlighted spans: %+v", spans)
+	}
+	tr := fuzzy.TextRangesInto(nil, s, ranges, ui.TextRange{})
+	if len(tr) != 2 || tr[0].Start != 0 || tr[0].End != 3 || tr[1].Start != 4 || tr[1].End != 8 {
+		t.Fatalf("expected rune ranges [0,3) and [4,8): %+v", tr)
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		got = m.SearchFieldsInto(got, p, 1, 2, nil, text)
+	}); allocs != 0 {
+		t.Fatalf("cross-field search allocated %v times per run", allocs)
+	}
+}
+
+func TestCrossFieldWeightsAndTies(t *testing.T) {
+	m := fuzzy.NewMatcher()
+	fields := []string{"ab", "ba"}
+	text := func(i, f int) string { return fields[f] }
+	for _, tc := range []struct {
+		query     string
+		weights   [2]int
+		wantField int
+	}{
+		{"", [2]int{1, 2}, 1},
+		{"a", [2]int{1, 10}, 1},
+		{"b a", [2]int{1, 1}, 0},
+		{"a b", [2]int{0, -1}, -1},
+		{"b ba", [2]int{1, 0}, -1},
+	} {
+		p := fuzzy.Compile(tc.query, fuzzy.WithCrossFieldTerms(true))
+		got := m.SearchFieldsInto(nil, p, 1, 2, func(f int) int { return tc.weights[f] }, text)
+		if tc.wantField < 0 {
+			if len(got) != 0 {
+				t.Fatalf("disabled fields matched: %+v", got)
+			}
+		} else if len(got) != 1 || got[0].Field != tc.wantField {
+			t.Fatalf("query %q: want field %d, got %+v", tc.query, tc.wantField, got)
+		}
+	}
+}
+
+func TestCrossFieldNegativeScores(t *testing.T) {
+	gap := "a" + strings.Repeat("x", 100) + "b"
+	long := "z" + strings.Repeat("x", 120)
+	items := [][3]string{{"", gap, long}, {gap, gap, long}}
+	p := fuzzy.Compile("ab z", fuzzy.WithCrossFieldTerms(true))
+	got := fuzzy.NewMatcher().SearchFieldsInto(nil, p, len(items), 3,
+		func(f int) int { return 3 - f }, func(i, f int) string { return items[i][f] })
+	if len(got) != 2 || got[0].Index != 1 || got[0].Score != got[1].Score+1 || got[0].Score >= 0 {
+		t.Fatalf("higher field weight should improve a negative alignment: %+v", got)
+	}
+	if got[0].Field != 2 || got[1].Field != 2 {
+		t.Fatalf("expected the least negative contributor, skipping unused fields: %+v", got)
+	}
+}
+
 func TestSearchFieldsIntoLongTextMonotonicity(t *testing.T) {
 	m := fuzzy.NewMatcher()
 	p := fuzzy.Compile("s")

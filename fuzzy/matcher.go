@@ -35,6 +35,13 @@ type Matcher struct {
 	termRanges   []Range
 	fieldBest    []Range
 	fieldCand    []Range
+	fieldTotals  []fieldTotal
+}
+
+type fieldTotal struct {
+	score       int
+	contributed bool
+	ranges      []Range
 }
 
 // NewMatcher allocates a reusable [Matcher].
@@ -110,14 +117,20 @@ func (m *Matcher) SearchInto(dst []Match, p Pattern, n int, text func(i int) str
 	return dst
 }
 
-// SearchFieldsInto searches n items each having fields text slots (accessed
-// via text(i, field)). For each matching field, its alignment score is scaled
+// SearchFieldsInto searches n items using text(i, field). By default, the
+// best field matching the entire pattern wins. Its alignment score is scaled
 // monotonically by weight(field) (or 1 if weight is nil; fields with
 // weight <= 0 are skipped) before adding length penalty, preventing negative
 // length penalties on long strings from inverting field priority.
 //
+// With [WithCrossFieldTerms] enabled, every term must match. Each term adds
+// its best weighted score, including its own length penalty, to the item and
+// to the winning field. Field identifies the highest-scoring contributor and
+// Ranges highlights all terms found in that field. Ties between fields favor
+// the lower index. An empty query selects the highest positive weight.
+//
 // Matches are appended into dst[:0], sorted by descending Score (ascending
-// Index on ties), with Field and Ranges identifying the highest-scoring field.
+// Index on ties).
 // Each Match.Ranges slice points into m's reusable internal slab and remains
 // valid until the next call on m.
 func (m *Matcher) SearchFieldsInto(
@@ -159,32 +172,20 @@ func (m *Matcher) SearchFieldsInto(
 		return dst
 	}
 
-	for i := 0; i < n; i++ {
-		bestScore := 0
-		bestField := -1
-		m.fieldBest = m.fieldBest[:0]
-
-		for f := 0; f < fields; f++ {
-			w := 1
-			if weight != nil {
-				w = weight(f)
-			}
-			if w <= 0 {
-				continue
-			}
-			m.fieldCand = m.fieldCand[:0]
-			alignScore, lenPenalty, ok := m.matchPatternParts(p, text(i, f), &m.fieldCand)
-			if !ok {
-				continue
-			}
-			weighted := weightAlignScore(alignScore, w) + lenPenalty
-			if bestField < 0 || weighted > bestScore {
-				bestScore = weighted
-				bestField = f
-				m.fieldBest, m.fieldCand = m.fieldCand, m.fieldBest
-			}
+	cross := p.cfg.crossFieldTerms && len(p.terms) > 1
+	if cross {
+		if cap(m.fieldTotals) < fields {
+			m.fieldTotals = make([]fieldTotal, fields)
 		}
-
+		m.fieldTotals = m.fieldTotals[:fields]
+	}
+	for i := 0; i < n; i++ {
+		var bestScore, bestField int
+		if cross {
+			bestScore, bestField = m.matchAcrossFields(p, i, weight, text)
+		} else {
+			bestScore, bestField = m.matchBestField(p, i, fields, weight, text, nil)
+		}
 		if bestField < 0 {
 			continue
 		}
@@ -206,6 +207,66 @@ func (m *Matcher) SearchFieldsInto(
 		dst = dst[:p.cfg.maxResults]
 	}
 	return dst
+}
+
+func (m *Matcher) matchBestField(p Pattern, i, fields int, weight func(int) int, text func(int, int) string, totals []fieldTotal) (bestScore, bestField int) {
+	bestField = -1
+	for f := 0; f < fields; f++ {
+		w := 1
+		if weight != nil {
+			w = weight(f)
+		}
+		if w <= 0 {
+			continue
+		}
+		out := &m.fieldCand
+		if totals != nil {
+			// Any field may win on aggregate, so keep all its matching terms.
+			out = &totals[f].ranges
+		} else {
+			m.fieldCand = m.fieldCand[:0]
+		}
+		alignScore, lenPenalty, ok := m.matchPatternParts(p, text(i, f), out)
+		if !ok {
+			continue
+		}
+		weighted := weightAlignScore(alignScore, w) + lenPenalty
+		if bestField < 0 || weighted > bestScore {
+			bestScore = weighted
+			bestField = f
+			if totals == nil {
+				m.fieldBest, m.fieldCand = m.fieldCand, m.fieldBest
+			}
+		}
+	}
+	return bestScore, bestField
+}
+
+func (m *Matcher) matchAcrossFields(p Pattern, i int, weight func(int) int, text func(int, int) string) (total, field int) {
+	for f := range m.fieldTotals {
+		m.fieldTotals[f] = fieldTotal{ranges: m.fieldTotals[f].ranges[:0]}
+	}
+	terms := p.terms
+	for t := range terms {
+		p.terms = terms[t : t+1]
+		p.totalQueryLen = len(terms[t].runes)
+		bestScore, bestField := m.matchBestField(p, i, len(m.fieldTotals), weight, text, m.fieldTotals)
+		if bestField < 0 {
+			return 0, -1
+		}
+		total += bestScore
+		m.fieldTotals[bestField].score += bestScore
+		m.fieldTotals[bestField].contributed = true
+	}
+	field = -1
+	for f, result := range m.fieldTotals {
+		if result.contributed && (field < 0 || result.score > m.fieldTotals[field].score) {
+			field = f
+		}
+	}
+	m.fieldBest = m.fieldBest[:0]
+	coalesceRangeSlice(m.fieldTotals[field].ranges, &m.fieldBest)
+	return total, field
 }
 
 func weightAlignScore(alignScore, w int) int {

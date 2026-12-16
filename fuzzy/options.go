@@ -21,8 +21,8 @@ type Match struct {
 	Ranges []Range // sorted, non-overlapping, merged UTF-8 byte ranges
 }
 
-// FieldMatch describes a multi-field search hit, identifying which field
-// produced the winning score and Ranges.
+// FieldMatch describes a multi-field search hit. Ranges are byte offsets
+// in the field that contributed the most to Score.
 type FieldMatch struct {
 	Match
 	Field int // index of the best-scoring field for Ranges
@@ -60,10 +60,11 @@ func DefaultWeights() Weights {
 }
 
 type config struct {
-	caseSensitive bool
-	multiTerm     bool
-	maxResults    int
-	weights       Weights
+	caseSensitive   bool
+	multiTerm       bool
+	crossFieldTerms bool
+	maxResults      int
+	weights         Weights
 }
 
 func defaultConfig() config {
@@ -90,6 +91,15 @@ func WithCaseSensitive(on bool) Option {
 func WithMultiTerm(on bool) Option {
 	return func(c *config) {
 		c.multiTerm = on
+	}
+}
+
+// WithCrossFieldTerms lets [Matcher.SearchFieldsInto] match each query term
+// in a different positive-weight field. By default, one field must match all
+// terms. [WithMultiTerm] controls how the query is split.
+func WithCrossFieldTerms(on bool) Option {
+	return func(c *config) {
+		c.crossFieldTerms = on
 	}
 }
 

@@ -80,12 +80,19 @@ func BenchmarkSearchInto10kSK(b *testing.B) {
 }
 
 func BenchmarkSearchFieldsInto10k(b *testing.B) {
+	benchmarkSearchFieldsInto10k(b, fuzzy.Compile("navbtn"))
+}
+
+func BenchmarkSearchFieldsInto10kCrossField(b *testing.B) {
+	benchmarkSearchFieldsInto10k(b, fuzzy.Compile("navbtn command", fuzzy.WithCrossFieldTerms(true)))
+}
+
+func benchmarkSearchFieldsInto10k(b *testing.B, p fuzzy.Pattern) {
 	titles := makeBenchItems(10000)
 	keywords := make([]string, 10000)
 	for i := range keywords {
 		keywords[i] = "action command palette shortcut"
 	}
-	p := fuzzy.Compile("navbtn")
 	m := fuzzy.NewMatcher()
 	dst := make([]fuzzy.FieldMatch, 0, 1024)
 	weightFn := func(f int) int {
@@ -102,6 +109,9 @@ func BenchmarkSearchFieldsInto10k(b *testing.B) {
 	}
 
 	dst = m.SearchFieldsInto(dst, p, len(titles), 2, weightFn, textFn)
+	if len(dst) != 500 {
+		b.Fatalf("expected 500 hits, got %d", len(dst))
+	}
 
 	b.ReportAllocs()
 	b.ResetTimer()
