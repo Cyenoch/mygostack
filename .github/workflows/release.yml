@@ -1,0 +1,86 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. v0.4.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  GOWORK: 'off'
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Resolve and validate release tag
+        env:
+          RAW_TAG: ${{ inputs.tag || github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ ! "$RAW_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release tag '$RAW_TAG' (expected vX.Y.Z or vX.Y.Z-prerelease)" >&2
+            exit 1
+          fi
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if ! gh release view "$RAW_TAG" --repo "$GH_REPO" > /dev/null 2>&1 && ! gh api "repos/$GH_REPO/git/ref/tags/$RAW_TAG" > /dev/null 2>&1; then
+              echo "::error::Tag '$RAW_TAG' does not exist in $GH_REPO" >&2
+              exit 1
+            fi
+          fi
+          echo "RELEASE_TAG=$RAW_TAG" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Verify tests, vet, and WASM build
+        run: |
+          go mod verify
+          go vet ./...
+          go test -race -count=1 ./...
+          (cd examples/db-sqlite && go vet ./... && go test -race -count=1 ./...)
+          (cd site && go vet ./... && go test -race -count=1 ./...)
+          GOOS=js GOARCH=wasm CGO_ENABLED=0 go build ./router ./query ./form ./db ./db/persist ./pace ./table ./action ./history ./fsm ./selection ./fuzzy
+          if GOOS=js GOARCH=wasm CGO_ENABLED=0 go list -deps ./router ./query ./form ./db ./db/persist ./pace ./table ./action ./history ./fsm ./selection ./fuzzy | sort -u | grep -E '^(regexp|net/http|database/sql|testing|flag|os/exec|runtime/trace)$'; then
+            echo "Prohibited dependency found in WASM graph"
+            exit 1
+          fi
+      - name: Generate release notes
+        uses: orhun/git-cliff-action@a9a95522b26fe6403f7bb24031f21fb573d0f5ff # v4.9.1
+        with:
+          config: cliff.toml
+          args: --latest --strip header -o RELEASE_NOTES.md
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" --notes-file RELEASE_NOTES.md
+          else
+            prerelease=()
+            [[ "$RELEASE_TAG" == *-* ]] && prerelease=(--prerelease)
+            gh release create "$RELEASE_TAG" --verify-tag --notes-file RELEASE_NOTES.md "${prerelease[@]}"
+          fi

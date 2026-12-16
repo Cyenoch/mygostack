@@ -1,0 +1,58 @@
+# git-cliff configuration for MyGo Stack
+# https://git-cliff.org/docs/configuration
+
+[changelog]
+header = """
+# Changelog
+
+All notable changes to **MyGo Stack** are documented in this file.
+
+"""
+body = """
+{% if version %}\
+    {% if previous.version %}\
+        ## [{{ version }}](https://github.com/Cyenoch/mygostack/compare/{{ previous.version }}...{{ version }}) — {{ timestamp | date(format="%Y-%m-%d") }}
+    {% else %}\
+        ## [{{ version }}](https://github.com/Cyenoch/mygostack/releases/tag/{{ version }}) — {{ timestamp | date(format="%Y-%m-%d") }}
+    {% endif %}\
+{% else %}\
+    ## [Unreleased]
+{% endif %}
+{% for group, commits in commits | group_by(attribute="group") %}
+### {{ group | striptags | trim | upper_first }}
+
+{% for commit in entry_commits | default(value=commits) %}\
+- {% if commit.scope %}**{{ commit.scope }}:** {% endif %}\
+{% if commit.breaking %}[**breaking**] {% endif %}\
+{{ commit.message | split(pat="\n") | first | trim | upper_first }} \
+([{{ commit.id | truncate(length=7, end="") }}](https://github.com/Cyenoch/mygostack/commit/{{ commit.id }}))
+{% endfor %}
+{% endfor %}
+"""
+footer = ""
+trim = true
+render_always = true
+
+[git]
+conventional_commits = true
+filter_unconventional = false
+require_conventional = false
+split_commits = false
+protect_breaking_commits = true
+commit_parsers = [
+    { message = "^chore\\(release\\)", skip = true },
+    { message = "^chore\\(deps.*\\)", skip = true },
+    { message = "^[Bb]ump v?[0-9]+\\.[0-9]+", skip = true },
+    { message = "^Merge ", skip = true },
+    { message = "^feat", group = "<!-- 0 -->Features" },
+    { message = "^fix", group = "<!-- 1 -->Bug Fixes" },
+    { message = "^perf", group = "<!-- 2 -->Performance" },
+    { message = "^doc", group = "<!-- 3 -->Documentation" },
+    { message = "^refactor|^chore|^test|^ci|^build|^style", group = "<!-- 4 -->Refactor & Chore" },
+    { message = ".*", group = "<!-- 4 -->Refactor & Chore" },
+]
+filter_commits = false
+fail_on_unmatched_commit = false
+topo_order = false
+sort_commits = "newest"
+recurse_submodules = false
