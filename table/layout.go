@@ -59,6 +59,43 @@ type columnOrder struct {
 // Use RestoreLayout to replace all preferences, including omitted widths.
 func (g *Table[T]) Layout() *ui.Signal[ui.TableLayout] { return g.layout }
 
+type reader[T any] struct {
+	s *ui.Signal[T]
+}
+
+func (r reader[T]) Get() T  { return r.s.Get() }
+func (r reader[T]) Peek() T { return r.s.Peek() }
+
+// ColumnsVersion requires ColumnLayout and returns a read-only signal that
+// increments only when column visibility, pin side, or visible order changes.
+// Plain width changes do not increment it.
+func (g *Table[T]) ColumnsVersion() ui.Reader[uint64] {
+	if g.colVer == nil {
+		return nil
+	}
+	return reader[uint64]{g.colVer}
+}
+
+// SetOrder sets the preferred column order, placing columns first followed by
+// any omitted columns in their previous order. Pin partitions still group
+// visible columns into Left, Unpinned, and Right.
+func (g *Table[T]) SetOrder(columns ...ColumnRef) {
+	if g.layout == nil {
+		panic("table: layout unavailable")
+	}
+	requested := make([]string, len(columns))
+	for i, col := range columns {
+		requested[i] = g.layoutHeader(col).ID
+	}
+	g.setPreferredOrder(requested)
+	visible := g.publishOrder()
+	l := g.layout.Peek()
+	if !slices.Equal(l.Order, visible) {
+		l.Order = visible
+		g.layout.Set(l)
+	}
+}
+
 // RestoreLayout applies saved order and widths before returning. It records
 // the preferred order even when it matches the current pinned partitions.
 // An omitted width restores the declared default even when a pin masks a
@@ -226,6 +263,9 @@ func (g *Table[T]) installLayout(columns []Column[T]) {
 	// Only an external restore or a native drag supplies a new preference.
 	order := ui.NewMemoFunc(func() []string { return g.layout.Get().Order }, slices.Equal[[]string])
 	g.order = &columnOrder{preferred: ids}
+	g.colVer = ui.NewSignal(uint64(0))
+	prevOrder := slices.Clone(g.publishOrder())
+	prevPins := visiblePins(prevOrder, pins, nil)
 	ui.WatchFunc(func() []string {
 		g.pins.Get()
 		g.hidden.Len()
@@ -239,6 +279,12 @@ func (g *Table[T]) installLayout(columns []Column[T]) {
 			l := g.layout.Peek()
 			l.Order = visible
 			g.layout.Set(l)
+		}
+		curPins := g.pins.Peek()
+		if !structureEqual(visible, curPins, prevOrder, prevPins) {
+			prevOrder = slices.Clone(visible)
+			prevPins = visiblePins(visible, curPins, prevPins)
+			g.colVer.Set(g.colVer.Peek() + 1)
 		}
 	}, nil)
 	g.positions = ui.NewMemo(func() *Layout {
@@ -305,4 +351,24 @@ func (g *Table[T]) setPreferredOrder(requested []string) {
 		}
 	}
 	g.order.preferred = preferred
+}
+
+func structureEqual(order []string, pins map[string]Pin, prevOrder []string, prevPins []Pin) bool {
+	if !slices.Equal(order, prevOrder) {
+		return false
+	}
+	for i, id := range order {
+		if pins[id] != prevPins[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func visiblePins(order []string, pins map[string]Pin, dst []Pin) []Pin {
+	dst = slices.Grow(dst[:0], len(order))[:len(order)]
+	for i, id := range order {
+		dst[i] = pins[id]
+	}
+	return dst
 }

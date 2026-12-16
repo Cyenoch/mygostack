@@ -40,7 +40,7 @@ ui.Table(grid.Rows, table.Row[Record].ID, grid.UIColumns(), renderCell).
 
 `grid.RestoreLayout(saved)` records the preferred order even when it matches the current pinned order. Missing columns follow in their previous relative order. You can read `grid.UIColumns()` immediately in the same event handler. Omitted widths reset to declared defaults. For resizable unpinned columns, `grid.Layout()` publishes the reset as an explicit width so mounted headers update too.
 
-Drag to reorder within the visible left, center and right partitions. Use `grid.SetPin(team, table.Left)` to move between them. Native freezing supports the leading edge only. Custom renderers can use `grid.VisibleColumns().Right` and its suffix offsets. Remount the table subtree after changing visibility or pinning, changing the width of a native `Fixed` header, or resetting a pinned width that was overridden at mount.
+Drag to reorder within the visible left, center and right partitions. Use `grid.SetPin(team, table.Left)` to move between them, and `grid.SetOrder(...)` to change preferred column order. Native freezing supports the leading edge only. Custom renderers can use `grid.VisibleColumns().Right` and its suffix offsets. Remount the table subtree (for example via `ui.DynamicOn(grid.ColumnsVersion().Get, ...)`) when `ColumnsVersion()` increments on visibility, pin, or visible column-order changes, when changing the width of a native `Fixed` header, or when resetting a pinned width that was overridden at mount; plain width changes never increment `ColumnsVersion()`.
 
 ## Grouping and column references
 
@@ -186,8 +186,10 @@ type PositionedColumn struct {
     Offset float32
 }
 type Layout struct { Left, Center, Right []PositionedColumn }
+func (g *Table[T]) ColumnsVersion() ui.Reader[uint64]
 func (g *Table[T]) Layout() *ui.Signal[ui.TableLayout]
 func (g *Table[T]) RestoreLayout(saved ui.TableLayout)
+func (g *Table[T]) SetOrder(columns ...ColumnRef)
 func (g *Table[T]) SetPin(column ColumnRef, pin Pin)
 func (g *Table[T]) SetVisible(column ColumnRef, visible bool)
 func (g *Table[T]) SetWidth(column ColumnRef, width float32)

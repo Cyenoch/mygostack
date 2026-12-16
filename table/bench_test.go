@@ -27,6 +27,24 @@ func BenchmarkTable(b *testing.B) {
 					i ^= 1
 				}
 			})
+			b.Run("GlobalFilter", func(b *testing.B) {
+				idCol := table.Ordered("id", item.key)
+				searchCols := []table.Column[item]{
+					idCol.Column(table.Searchable(idCol)),
+					team.Column(table.Searchable(team)),
+					cost.Column(),
+				}
+				g := table.New(func() []item { return data }, item.key, searchCols, table.GlobalFilter(), table.Pagination(50))
+				queries := []string{"a 10", "b 20"}
+				g.SetGlobalFilter(queries[1])
+				g.Rows()
+				i := 0
+				for b.Loop() {
+					g.SetGlobalFilter(queries[i])
+					g.Rows()
+					i ^= 1
+				}
+			})
 			orders := [][]ui.SortOrder{
 				{{Column: "team"}, {Column: "cost", Descending: true}},
 				{{Column: "team", Descending: true}, {Column: "cost"}},

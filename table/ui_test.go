@@ -505,3 +505,202 @@ func TestNativeBindings(t *testing.T) {
 		t.Fatal(tt.Untracked(), tt.OwnedWrites(), tt.StaticEffects())
 	}
 }
+
+func TestColumnsVersion(t *testing.T) {
+	noLayout := table.New(func() []item { return nil }, item.key, columns)
+	if noLayout.ColumnsVersion() != nil {
+		t.Fatal("expected nil ColumnsVersion when ColumnLayout is disabled")
+	}
+
+	cols := []table.Column[item]{
+		team.Column().Header(ui.TableColumn{Width: 100}),
+		cost.Column().Header(ui.TableColumn{Width: 100, Frozen: true}),
+		table.Display[item]("action").Header(ui.TableColumn{Width: 80}),
+	}
+	g := table.New(func() []item { return nil }, item.key, cols, table.ColumnLayout())
+	ver := g.ColumnsVersion()
+	if ver == nil {
+		t.Fatal("expected non-nil ColumnsVersion with ColumnLayout")
+	}
+	if _, writable := any(ver).(*ui.Signal[uint64]); writable {
+		t.Fatal("ColumnsVersion must be read-only ui.Reader[uint64]")
+	}
+	if got := ver.Peek(); got != 0 {
+		t.Fatalf("initial ColumnsVersion = %d, want 0", got)
+	}
+
+	// Width changes and width-only RestoreLayout must not bump.
+	g.SetWidth(team, 140)
+	g.SetWidth(cost, 0)
+	g.RestoreLayout(ui.TableLayout{Widths: map[string]float32{"team": 160}})
+	if got := ver.Peek(); got != 0 {
+		t.Fatalf("width changes bumped ColumnsVersion to %d, want 0", got)
+	}
+
+	// Visibility toggle + no-op.
+	g.SetVisible(table.ID("action"), false)
+	if got := ver.Peek(); got != 1 {
+		t.Fatalf("after hide action, ColumnsVersion = %d, want 1", got)
+	}
+	g.SetVisible(table.ID("action"), false)
+	if got := ver.Peek(); got != 1 {
+		t.Fatalf("duplicate hide bumped ColumnsVersion to %d, want 1", got)
+	}
+	// Pinning a hidden column must not trigger a remount while hidden.
+	g.SetPin(table.ID("action"), table.Right)
+	if got := ver.Peek(); got != 1 {
+		t.Fatalf("pinning hidden column bumped ColumnsVersion to %d, want 1", got)
+	}
+	g.SetVisible(table.ID("action"), true)
+	if got := ver.Peek(); got != 2 {
+		t.Fatalf("after show action, ColumnsVersion = %d, want 2", got)
+	}
+
+	// Pin/unpin + no-op.
+	g.SetPin(cost, table.Left) // already Left
+	if got := ver.Peek(); got != 2 {
+		t.Fatalf("no-op SetPin bumped ColumnsVersion to %d, want 2", got)
+	}
+	g.SetPin(cost, table.Unpinned)
+	if got := ver.Peek(); got != 3 {
+		t.Fatalf("after unpin cost, ColumnsVersion = %d, want 3", got)
+	}
+
+	// SetOrder: reordering within unpinned partition vs no-op.
+	g.SetOrder(cost, team, table.ID("action"))
+	if got := ver.Peek(); got != 4 {
+		t.Fatalf("after SetOrder, ColumnsVersion = %d, want 4", got)
+	}
+	g.SetOrder(cost, team, table.ID("action"))
+	if got := ver.Peek(); got != 4 {
+		t.Fatalf("no-op SetOrder bumped ColumnsVersion to %d, want 4", got)
+	}
+
+	// RestoreLayout: width-only vs structural order change.
+	g.RestoreLayout(ui.TableLayout{
+		Order:  []string{"cost", "team", "action"},
+		Widths: map[string]float32{"team": 180},
+	})
+	if got := ver.Peek(); got != 4 {
+		t.Fatalf("matching RestoreLayout bumped ColumnsVersion to %d, want 4", got)
+	}
+	g.RestoreLayout(ui.TableLayout{
+		Order:  []string{"team", "cost", "action"},
+		Widths: map[string]float32{"team": 180},
+	})
+	if got := ver.Peek(); got != 5 {
+		t.Fatalf("structural RestoreLayout ColumnsVersion = %d, want 5", got)
+	}
+
+	// Pin masks preferred order until unpinned.
+	g.SetPin(cost, table.Left) // ver = 6, visible = [cost, team, action]
+	g.SetOrder(team, cost, table.ID("action"))
+	if got := ver.Peek(); got != 6 {
+		t.Fatalf("masked SetOrder bumped ColumnsVersion to %d, want 6", got)
+	}
+	g.SetPin(cost, table.Unpinned) // ver = 7, visible = [team, cost, action]
+	if got := ver.Peek(); got != 7 {
+		t.Fatalf("after unpin, ColumnsVersion = %d, want 7", got)
+	}
+
+	// Partial SetOrder and duplicate ColumnRef preserve omitted relative order.
+	g.SetOrder(cost, cost) // ver = 8 -> [cost, team, action]
+	if got, order := ver.Peek(), g.Layout().Peek().Order; got != 8 || !slices.Equal(order, []string{"cost", "team", "action"}) {
+		t.Fatalf("partial/duplicate SetOrder: ver=%d order=%v, want 8 and [cost team action]", got, order)
+	}
+
+	// Unknown column ID panics without changing ColumnsVersion.
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected SetOrder with unknown ID to panic")
+			}
+		}()
+		g.SetOrder(table.ID("unknown"))
+	}()
+	if got := ver.Peek(); got != 8 {
+		t.Fatalf("panicking SetOrder changed ColumnsVersion to %d, want 8", got)
+	}
+}
+
+func TestColumnsVersionNativeDragAndRemount(t *testing.T) {
+	header := ui.TableColumn{Width: 100}
+	cols := []table.Column[item]{
+		team.Column().Header(header),
+		cost.Column().Header(header),
+		table.Display[item]("action").Header(header),
+	}
+	g := table.New(func() []item { return records(2) }, item.key, cols, table.ColumnLayout())
+	var mounts int
+	var width float32
+	tt := ui.NewTester(func() {
+		ui.DynamicOn(g.ColumnsVersion().Get, func(_ uint64) {
+			mounts++
+			headers := g.UIColumns()
+			ui.Table(g.Rows, table.Row[item].ID, headers, func(r table.Row[item], col int) {
+				ui.Text(headers[col].ID + r.ID())
+			}).Columns(g.Layout())
+		})
+		ui.Effect(func() {
+			if c := g.VisibleColumns().Center; len(c) > 1 {
+				width = c[1].Width
+			}
+		})
+	}, 600, 240)
+	defer tt.Close()
+	tt.Frame()
+	if mounts != 1 || g.ColumnsVersion().Peek() != 0 {
+		t.Fatalf("initial mounts=%d ver=%d, want 1 and 0", mounts, g.ColumnsVersion().Peek())
+	}
+
+	// Drag column boundary to resize width -> 0 version bumps, 0 remounts.
+	tt.Press(ui.Point{X: 198, Y: 15}, 0)
+	tt.MoveTo(ui.Point{X: 228, Y: 15})
+	tt.Release(ui.Point{X: 228, Y: 15})
+	tt.Frame()
+	if mounts != 1 || g.ColumnsVersion().Peek() != 0 || width != 130 {
+		t.Fatalf("width drag mounts=%d ver=%d width=%v, want 1, 0, 130", mounts, g.ColumnsVersion().Peek(), width)
+	}
+
+	// Programmatic SetWidth & width-only RestoreLayout -> still 0 bumps / 1 mount.
+	g.SetWidth(team, 120)
+	tt.Frame()
+	g.RestoreLayout(ui.TableLayout{Widths: map[string]float32{"team": 110, "cost": 130}})
+	tt.Frame()
+	if mounts != 1 || g.ColumnsVersion().Peek() != 0 {
+		t.Fatalf("width updates mounts=%d ver=%d, want 1 and 0", mounts, g.ColumnsVersion().Peek())
+	}
+
+	// Visibility toggle -> remounts once.
+	g.SetVisible(table.ID("action"), false)
+	tt.Frame()
+	if mounts != 2 || g.ColumnsVersion().Peek() != 1 || len(g.UIColumns()) != 2 {
+		t.Fatalf("after hide: mounts=%d ver=%d cols=%d", mounts, g.ColumnsVersion().Peek(), len(g.UIColumns()))
+	}
+
+	// Pin toggle -> remounts once.
+	g.SetPin(cost, table.Left)
+	tt.Frame()
+	if mounts != 3 || g.ColumnsVersion().Peek() != 2 || !g.UIColumns()[0].Frozen || g.UIColumns()[0].ID != "cost" {
+		t.Fatalf("after pin: mounts=%d ver=%d cols=%+v", mounts, g.ColumnsVersion().Peek(), g.UIColumns())
+	}
+
+	// Show + unpin -> remounts, then drag-reorder unpinned columns bumps version & remounts.
+	g.SetVisible(table.ID("action"), true)
+	g.SetPin(cost, table.Unpinned)
+	tt.Frame()
+	prevVer := g.ColumnsVersion().Peek()
+	prevMounts := mounts
+	tt.Press(ui.Point{X: 150, Y: 15}, 0)
+	tt.MoveTo(ui.Point{X: 220, Y: 15})
+	tt.MoveTo(ui.Point{X: 280, Y: 15})
+	tt.Release(ui.Point{X: 280, Y: 15})
+	tt.Frame()
+	if g.ColumnsVersion().Peek() != prevVer+1 || mounts != prevMounts+1 {
+		t.Fatalf("drag reorder: ver=%d (prev %d) mounts=%d (prev %d)", g.ColumnsVersion().Peek(), prevVer, mounts, prevMounts)
+	}
+
+	if len(tt.Untracked())+len(tt.OwnedWrites())+len(tt.StaticEffects()) != 0 {
+		t.Fatal(tt.Untracked(), tt.OwnedWrites(), tt.StaticEffects())
+	}
+}

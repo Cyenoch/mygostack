@@ -146,3 +146,84 @@ func TestPipeline(t *testing.T) {
 		t.Fatal("old page mutated")
 	}
 }
+
+func TestGlobalFilterCrossFieldMultiTerm(t *testing.T) {
+	type record struct {
+		id, team, region string
+		notes            string
+	}
+	teamF := table.Ordered("team", func(r record) string { return r.team })
+	regionF := table.Ordered("region", func(r record) string { return r.region })
+	notesF := table.Ordered("notes", func(r record) string { return r.notes })
+	cols := []table.Column[record]{
+		teamF.Column(table.Searchable(teamF)),
+		regionF.Column(table.Searchable(regionF)),
+		notesF.Column(), // NOT searchable
+	}
+	rows := []record{
+		{id: "1", team: "Acme Corp", region: "us-east-1", notes: "hidden"},
+		{id: "2", team: "Acme Corp", region: "eu-west-1", notes: "east"},
+		{id: "3", team: "Beta LLC", region: "us-east-1", notes: "acme"},
+		{id: "4", team: "Café Nord", region: "ap-Tokyo", notes: ""},
+	}
+	g := table.New(func() []record { return rows }, func(r record) string { return r.id }, cols,
+		table.Filtering(), table.GlobalFilter(), table.Faceting())
+
+	ids := func() []string {
+		got := make([]string, len(g.Rows()))
+		for i, r := range g.Rows() {
+			got[i] = r.ID()
+		}
+		return got
+	}
+
+	// Empty and whitespace-only queries match all rows.
+	for _, q := range []string{"", "   \t\n "} {
+		g.SetGlobalFilter(q)
+		if got := ids(); !slices.Equal(got, []string{"1", "2", "3", "4"}) {
+			t.Fatalf("query %q = %v, want all", q, got)
+		}
+	}
+
+	// Single-term query matches across searchable columns only (ignores notes).
+	g.SetGlobalFilter("acme")
+	if got := ids(); !slices.Equal(got, []string{"1", "2"}) {
+		t.Fatalf("single term 'acme' = %v, want [1 2]", got)
+	}
+
+	// Multi-term cross-field: AND across terms, OR across searchable columns.
+	for _, q := range []string{"acme east", "east acme", "  ACME\tEAST  ", "acme us 1"} {
+		g.SetGlobalFilter(q)
+		if got := ids(); !slices.Equal(got, []string{"1"}) {
+			t.Fatalf("query %q = %v, want [1]", q, got)
+		}
+	}
+
+	// Missing second term rejects row 1 even though notes contains "east" on row 2.
+	g.SetGlobalFilter("beta west")
+	if got := ids(); len(got) != 0 {
+		t.Fatalf("query 'beta west' = %v, want empty", got)
+	}
+
+	// Non-ASCII case-insensitive cross-field match.
+	g.SetGlobalFilter("CAFÉ tokyo")
+	if got := ids(); !slices.Equal(got, []string{"4"}) {
+		t.Fatalf("unicode query = %v, want [4]", got)
+	}
+
+	// >8 terms exercises heap fallback beyond stack buffer.
+	g.SetGlobalFilter("a c m e c o r p us east")
+	if got := ids(); !slices.Equal(got, []string{"1"}) {
+		t.Fatalf(">8 terms query = %v, want [1]", got)
+	}
+
+	// Combined with column filter & faceting.
+	g.SetGlobalFilter("acme")
+	g.SetFilters(regionF.Equals("us-east-1"))
+	if got := ids(); !slices.Equal(got, []string{"1"}) {
+		t.Fatalf("combined filter = %v, want [1]", got)
+	}
+	if fv := table.Facet(g, regionF).FacetedValues(); !maps.Equal(fv, map[string]int{"us-east-1": 1, "eu-west-1": 1}) {
+		t.Fatalf("facet with global filter = %v", fv)
+	}
+}

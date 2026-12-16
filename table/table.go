@@ -7,6 +7,8 @@ import (
 	"cmp"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -36,7 +38,7 @@ const (
 // Filtering enables typed column filters.
 func Filtering() Feature { return func(c *config) { c.filtering = local } }
 
-// GlobalFilter enables case-insensitive substring matching across Searchable and SearchText columns.
+// GlobalFilter enables case-insensitive multi-term matching across Searchable and SearchText columns.
 func GlobalFilter() Feature { return func(c *config) { c.global = true } }
 
 // Faceting enables on-demand counts and bounds over locally loaded rows.
@@ -109,7 +111,7 @@ type Table[T any] struct {
 	core, filtered, visible *ui.Memo[*model[T]]
 	filters                 *ui.Signal[[]Filter[T]]
 	global                  *ui.Signal[string]
-	search                  []func(T, string) bool
+	search                  []func(T) string
 	sort                    *ui.Signal[[]ui.SortOrder]
 	size                    *ui.Signal[int]
 	page                    *ui.Memo[int]
@@ -122,6 +124,7 @@ type Table[T any] struct {
 	pinnedFlex              map[string]bool
 	hidden                  *ui.Set[string]
 	positions               *ui.Memo[*Layout]
+	colVer                  *ui.Signal[uint64]
 }
 
 // New constructs a lazy table. Keys and column IDs must be unique and nonempty.
@@ -259,9 +262,23 @@ func (g *Table[T]) filter(except string) *model[T] {
 	if g.filters != nil {
 		filters = g.filters.Get()
 	}
-	query := strings.ToLower(strings.TrimSpace(g.GlobalFilter()))
-	if len(filters) == 0 && query == "" {
+	var termBuf [8]string
+	terms := appendLowerTerms(termBuf[:0], g.GlobalFilter())
+	if len(filters) == 0 && len(terms) == 0 {
 		return m
+	}
+	var colValBuf [8]string
+	var colReadyBuf [8]bool
+	var colVals []string
+	var colReady []bool
+	if len(terms) > 1 && len(g.search) > 1 {
+		if len(g.search) <= len(colValBuf) {
+			colVals = colValBuf[:len(g.search)]
+			colReady = colReadyBuf[:len(g.search)]
+		} else {
+			colVals = make([]string, len(g.search))
+			colReady = make([]bool, len(g.search))
+		}
 	}
 	indices := make([]int, 0, len(m.indices))
 rows:
@@ -271,12 +288,138 @@ rows:
 				continue rows
 			}
 		}
-		if query != "" && !slices.ContainsFunc(g.search, func(match func(T, string) bool) bool { return match(v, query) }) {
+		if len(terms) > 0 && !matchGlobalTerms(v, g.search, terms, colVals, colReady) {
 			continue
 		}
 		indices = append(indices, i)
 	}
 	return &model[T]{snapshot: m.snapshot, indices: indices}
+}
+
+func appendLowerTerms(dst []string, query string) []string {
+	trimmed := strings.TrimSpace(query)
+	if trimmed == "" {
+		return dst
+	}
+	lower := strings.ToLower(trimmed)
+	for i := 0; i < len(lower); {
+		i = scanSpaceRun(lower, i, true)
+		if i >= len(lower) {
+			break
+		}
+		start := i
+		i = scanSpaceRun(lower, i, false)
+		dst = append(dst, lower[start:i])
+	}
+	return dst
+}
+
+func scanSpaceRun(s string, i int, wantSpace bool) int {
+	for i < len(s) {
+		if b := s[i]; b < utf8.RuneSelf {
+			if (b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f') != wantSpace {
+				break
+			}
+			i++
+		} else {
+			r, size := utf8.DecodeRuneInString(s[i:])
+			if unicode.IsSpace(r) != wantSpace {
+				break
+			}
+			i += size
+		}
+	}
+	return i
+}
+
+func matchGlobalTerms[T any](v T, search []func(T) string, terms []string, colVals []string, colReady []bool) bool {
+	if len(terms) == 1 {
+		term := terms[0]
+		for _, fn := range search {
+			if containsFold(fn(v), term) {
+				return true
+			}
+		}
+		return false
+	}
+	if len(search) == 1 {
+		text := search[0](v)
+		for _, term := range terms {
+			if !containsFold(text, term) {
+				return false
+			}
+		}
+		return true
+	}
+	clear(colReady)
+terms:
+	for _, term := range terms {
+		for c, fn := range search {
+			if !colReady[c] {
+				colVals[c] = fn(v)
+				colReady[c] = true
+			}
+			if containsFold(colVals[c], term) {
+				continue terms
+			}
+		}
+		return false
+	}
+	return true
+}
+
+func containsFold(s, lowerNeedle string) bool {
+	if len(lowerNeedle) == 0 {
+		return true
+	}
+	if isASCII(s) {
+		if !isASCII(lowerNeedle) {
+			return false
+		}
+		return containsASCIIFold(s, lowerNeedle)
+	}
+	return strings.Contains(strings.ToLower(s), lowerNeedle)
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+func containsASCIIFold(s, lowerNeedle string) bool {
+	n := len(lowerNeedle)
+	if n > len(s) {
+		return false
+	}
+	c0 := lowerNeedle[0]
+	for i := 0; i <= len(s)-n; i++ {
+		b := s[i]
+		if 'A' <= b && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		if b != c0 {
+			continue
+		}
+		match := true
+		for j := 1; j < n; j++ {
+			sb := s[i+j]
+			if 'A' <= sb && sb <= 'Z' {
+				sb += 'a' - 'A'
+			}
+			if sb != lowerNeedle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
 }
 
 // SortBy is the signal shared with ui.Table.SortBy.

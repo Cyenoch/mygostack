@@ -55,7 +55,7 @@ func By[T, V any](id string, get func(T) V, compare func(V, V) int) Field[T, V] 
 type Column[T any] struct {
 	header       ui.TableColumn
 	compare      func(T, T) int
-	search       func(T, string) bool
+	search       func(T) string
 	group        func(T) string
 	groupCompare func(*model[T]) func(int, int) int
 }
@@ -84,7 +84,7 @@ func SearchText[T, V any](f Field[T, V], text func(V) string) ColumnOption[T] {
 	}
 	return columnOption[T](func(c *Column[T]) {
 		c.checkOption(f.id, "search", c.search != nil)
-		c.search = func(v T, q string) bool { return strings.Contains(strings.ToLower(text(f.get(v))), q) }
+		c.search = func(v T) string { return text(f.get(v)) }
 	})
 }
 
