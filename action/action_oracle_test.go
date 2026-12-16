@@ -620,6 +620,10 @@ func propActionDispatch() oracle.Property[a1Op, a1Obs, a1Obs] {
 				Enters: []string{"multi-stroke-chord-candidates-and-timeout"},
 				Build: func(base []a1Op) []a1Op {
 					prefix := []a1Op{
+						// Equal Scope + Equal Priority tie on Mod+S: earliest registration (IDIdx=2) MUST win over IDIdx=3!
+						{Kind: a1Register, IDIdx: 2, ScopeIdx: 0, ChordIdx: 0, Priority: 2},
+						{Kind: a1Register, IDIdx: 3, ScopeIdx: 0, ChordIdx: 0, Priority: 2},
+						{Kind: a1SendStroke, StrokeIdx: 0},                     // Mod+S -> runs act2 (not act3!)
 						{Kind: a1Register, IDIdx: 0, ScopeIdx: 0, ChordIdx: 2}, // "g i"
 						{Kind: a1Register, IDIdx: 1, ScopeIdx: 0, ChordIdx: 3}, // "g d"
 						{Kind: a1SendStroke, StrokeIdx: 1},                     // "g" -> ChordPending, Candidates=2
@@ -1247,6 +1251,7 @@ const (
 	a3OverlayComposeOff
 	a3OverlayTapEnter
 	a3OverlayTapDown
+	a3RecorderTapShiftEscape
 )
 
 var a3KindNames = [...]string{
@@ -1255,7 +1260,7 @@ var a3KindNames = [...]string{
 	"a3RecorderPressEscape", "a3RecorderReleaseEscape", "a3TapModO",
 	"a3WindowBlur", "a3WindowActivate",
 	"a3TapOverlayToggle", "a3OverlayComposeOn", "a3OverlayComposeOff",
-	"a3OverlayTapEnter", "a3OverlayTapDown",
+	"a3OverlayTapEnter", "a3OverlayTapDown", "a3RecorderTapShiftEscape",
 }
 
 type a3Op struct {
@@ -1311,7 +1316,7 @@ type refA3Model struct {
 	overlayOpen  bool
 	composing    bool
 	recListening bool
-	actDownBound bool
+	actDownChord string
 
 	heldKeys     []ui.Key
 	resetLockedC bool
@@ -1422,9 +1427,9 @@ func stepRefA3(st refA3Model, op a3Op) (refA3Model, a3Obs) {
 		m.addHeld(ui.KeyO)
 		if m.recListening {
 			m.recListening = false
-			m.actDownBound = true
+			m.actDownChord = "Mod+O"
 			m.swallowO = true
-		} else if !m.composing && m.actDownBound {
+		} else if !m.composing && m.actDownChord == "Mod+O" {
 			m.events = append(m.events, "actDown")
 		}
 
@@ -1451,9 +1456,9 @@ func stepRefA3(st refA3Model, op a3Op) (refA3Model, a3Obs) {
 		m.releaseAllPhysicalKeysBeforeTap()
 		if m.recListening {
 			m.recListening = false
-			m.actDownBound = true
+			m.actDownChord = "Mod+O"
 		} else if !m.composing {
-			if m.actDownBound {
+			if m.actDownChord == "Mod+O" {
 				m.events = append(m.events, "actDown")
 			}
 			m.events = append(m.events, "upO")
@@ -1507,6 +1512,21 @@ func stepRefA3(st refA3Model, op a3Op) (refA3Model, a3Obs) {
 		if m.winActive && m.overlayOpen && !m.recListening && !m.composing {
 			m.events = append(m.events, "navDown")
 		}
+
+	case a3RecorderTapShiftEscape:
+		if !m.winActive || m.overlayOpen {
+			break
+		}
+		m.releaseAllPhysicalKeysBeforeTap()
+		if m.recListening {
+			// Shift+Escape (mods != 0) must commit as a valid chord, NOT cancel like bare Escape!
+			m.recListening = false
+			m.actDownChord = "Shift+Escape"
+		} else if !m.composing {
+			if m.actDownChord == "Shift+Escape" {
+				m.events = append(m.events, "actDown")
+			}
+		}
 	}
 
 	recPhase := action.RecordIdle
@@ -1519,7 +1539,7 @@ func stepRefA3(st refA3Model, op a3Op) (refA3Model, a3Obs) {
 		Composing:    m.composing,
 		RecPhase:     recPhase,
 		HeldKeyCount: len(m.heldKeys),
-		ActDownBound: m.actDownBound,
+		ActDownBound: m.actDownChord != "",
 		Events:       slices.Clone(m.events),
 		TesterClean:  true,
 	}
@@ -1739,6 +1759,13 @@ func driveActionTransientAndIME(_ *oracle.Env, ops []a3Op, observe func(int, str
 			if winActive && overlayOpen.Peek() && rec.State().Peek().Phase == action.RecordIdle {
 				tt.Key(0, ui.KeyDown)
 			}
+
+		case a3RecorderTapShiftEscape:
+			if !winActive || overlayOpen.Peek() {
+				break
+			}
+			releaseAllPhys()
+			tt.Key(ui.Shift, ui.KeyEscape)
 		}
 		tt.Frame()
 
@@ -1788,6 +1815,13 @@ func propActionTransientAndIME() oracle.Property[a3Op, a3Obs, a3Obs] {
 				},
 				Build: func(base []a3Op) []a3Op {
 					prefix := []a3Op{
+						// 0. Bare Escape cancels Recorder, whereas Shift+Escape (mods != 0) binds Shift+Escape!
+						{Kind: a3RecorderStart},
+						{Kind: a3RecorderPressEscape},
+						{Kind: a3RecorderReleaseEscape},
+						{Kind: a3RecorderStart},
+						{Kind: a3RecorderTapShiftEscape},
+						{Kind: a3RecorderTapShiftEscape}, // fires actDown on Shift+Escape!
 						// 1. Recorder auto-commit on KeyPress(Mod+O) swallows KeyRelease(Mod+O) TriggerKeyUp!
 						{Kind: a3RecorderStart},
 						{Kind: a3RecorderPressModO},

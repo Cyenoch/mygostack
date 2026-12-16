@@ -826,6 +826,14 @@ func propHistoryTimeline() oracle.Property[htOp, htObs, htObs] {
 						{Kind: htStackPush, Vals: []int{4}, Label: "type"},
 						{Kind: htStackJump, JumpIdx: 0},
 						{Kind: htCmdExecute, Vals: []int{10}, Label: "fmt"},
+						{Kind: htCmdMarkSaved},
+						{Kind: htCmdExecute, Vals: []int{11}, Label: "fmt"},
+						{Kind: htCmdExecute, Vals: []int{12}, Label: "fmt"},
+						{Kind: htCmdExecute, Vals: []int{13}, Label: "fmt"}, // evicts saved Cmd1 into c.baseRev!
+						{Kind: htCmdUndo},
+						{Kind: htCmdUndo},
+						{Kind: htCmdUndo}, // cursor==0 -> currentRev()==baseRev==savedRev => Dirty==false!
+						{Kind: htCmdExecute, Vals: []int{14}, Label: "fmt"},
 						{Kind: htCmdClear},
 					}
 					return slices.Concat(prefix, base[:min(len(base), 8)])

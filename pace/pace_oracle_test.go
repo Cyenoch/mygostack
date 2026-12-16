@@ -1557,7 +1557,7 @@ const (
 	p3BatchMaxSize   = 3
 	p3BatchMaxWaitMs = 100
 	p3Limit          = 3
-	p3Burst          = 4
+	p3Burst          = 7
 	p3WindowNs       = int64(120 * time.Millisecond)
 )
 
@@ -1635,7 +1635,7 @@ func decodeP3Ops(b *oracle.ByteStream) []p3Op {
 		ops[i] = p3Op{
 			Strategy: strat,
 			Kind:     p3OpKind(b.Byte() % byte(len(p3KindNames))),
-			N:        b.IntRange(-1, 5),
+			N:        b.IntRange(-1, 7),
 			DeltaIdx: b.Byte() % byte(len(p3AdvanceChoices)),
 		}
 	}
@@ -2033,9 +2033,11 @@ func propPaceBatchRateLimit() oracle.Property[p3Op, p3Obs, p3Obs] {
 						{Strategy: st, Kind: p3BatchAdd},               // MaxSize=3 flush
 						{Strategy: st, Kind: p3BatchAdd},               // item 4 buffered
 						{Strategy: st, Kind: p3AdvanceMs, DeltaIdx: 2}, // +100ms MaxWait flush
-						{Strategy: st, Kind: p3RLAllowN, N: 4},         // drains all 4 burst tokens
+						{Strategy: st, Kind: p3RLAllowN, N: 7},         // drains all 7 burst tokens
+						{Strategy: st, Kind: p3AdvanceMs, DeltaIdx: 3}, // +125ms = 1 whole window + 5ms -> refills 3 tokens (< 7 burst!)
+						{Strategy: st, Kind: p3RLAllowN, N: 3},         // drains all 3 refilled tokens (0 whole tokens left)
 						{Strategy: st, Kind: p3RLAllowN, N: 1},         // rejected (0 tokens left)
-						{Strategy: st, Kind: p3RLSleepExactRetryAfter}, // sleeps exact ceil(120ms/3)=40ms (testing -1ns reject + exact admit!)
+						{Strategy: st, Kind: p3RLSleepExactRetryAfter}, // sleeps exact remaining RetryAfter (testing -1ns reject + exact admit!)
 					}
 					for i := range base {
 						base[i].Strategy = st

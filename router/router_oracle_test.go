@@ -1,12 +1,12 @@
 // Router oracles verifying QueryWriter PreserveOrder/SafeChars, SearchCodec
 // canonical round-trips, and Navigator guards, blockers, and KeepAlive LRU bounds.
 //
-//   w := router.NewQueryWriter(router.QueryWriterOptions{PreserveOrder: true})
-//   w.String("a", "1"); w.String("b", "2"); w.Raw().Del("a"); w.String("a", "3")
-//   w.Encode() // -> "b=2&a=3" (deleting a key drops its stale insertion slot)
+//	w := router.NewQueryWriter(router.QueryWriterOptions{PreserveOrder: true})
+//	w.String("a", "1"); w.String("b", "2"); w.Raw().Del("a"); w.String("a", "3")
+//	w.Encode() // -> "b=2&a=3" (deleting a key drops its stale insertion slot)
 //
-//   codec.Decode(NewQueryReader(ParseQuery(codec.EncodeQuery(s)))) // -> normalize(s)
-//   nav.Push(loopRoute) // -> Phase()==NavIdle, LastError()==ErrTooManyRedirects
+//	codec.Decode(NewQueryReader(ParseQuery(codec.EncodeQuery(s)))) // -> normalize(s)
+//	nav.Push(loopRoute) // -> Phase()==NavIdle, LastError()==ErrTooManyRedirects
 package router_test
 
 import (
@@ -71,9 +71,14 @@ func decodeQWOps(b *oracle.ByteStream) []qwOp {
 		if kind == qwRawSet && rawDeleted[key] {
 			kind = qwSet
 		}
+		skipObs := kind == qwRawDel && b.Bool()
 		switch kind {
 		case qwRawDel:
-			rawDeleted[key] = true
+			if skipObs {
+				rawDeleted[key] = true
+			} else {
+				clear(rawDeleted)
+			}
 		case qwSet, qwOmit, qwStrings, qwCSV:
 			clear(rawDeleted)
 		}
@@ -83,7 +88,7 @@ func decodeQWOps(b *oracle.ByteStream) []qwOp {
 			Val:        oracle.Pick(b, qwVals...),
 			Val2:       oracle.Pick(b, qwVals...),
 			SafePreset: preset,
-			SkipObs:    kind == qwRawDel && b.Bool(),
+			SkipObs:    skipObs,
 		}
 	}
 	return ops
@@ -333,7 +338,10 @@ func propQueryWriter() oracle.Property[qwOp, qwObs, qwExpect] {
 				Enters: []string{"unrecorded-raw-extra", "safechars-delimiter-guard"},
 				Build: func(_ []qwOp) []qwOp {
 					return []qwOp{
+						{Kind: qwSet, Key: "a", Val: "1", SafePreset: 3},
 						{Kind: qwSet, Key: "b", Val: "x,y&z=1#2+3 4", SafePreset: 3},
+						// Encode() on qwRawDel(SkipObs:false) prunes "a" from w.order so subsequent Raw().Set("a") sorts into extra tail.
+						{Kind: qwRawDel, Key: "a", SafePreset: 3, SkipObs: false},
 						{Kind: qwRawSet, Key: "d", Val: "raw1", SafePreset: 3},
 						{Kind: qwRawSet, Key: "a", Val: "raw2", SafePreset: 3},
 					}
@@ -839,25 +847,27 @@ func formatNavOp(op navOp) string {
 }
 
 type navObs struct {
-	Location         string
-	Phase            router.NavPhase
-	ErrKind          string
-	Blocked          bool
-	HiddenCached     int
-	InactiveRecomput int
-	ActiveBalanceErr bool
+	Location           string
+	Phase              router.NavPhase
+	ErrKind            string
+	Blocked            bool
+	HiddenCached       int
+	LastGuardIsReplace bool
+	InactiveRecomput   int
+	ActiveBalanceErr   bool
 }
 
 func digestNavObs(o navObs) string {
-	return fmt.Sprintf("%s|%s|%s|%v|%d|%d|%v",
-		o.Location, o.Phase, o.ErrKind, o.Blocked, o.HiddenCached, o.InactiveRecomput, o.ActiveBalanceErr)
+	return fmt.Sprintf("%s|%s|%s|%v|%d|%v|%d|%v",
+		o.Location, o.Phase, o.ErrKind, o.Blocked, o.HiddenCached, o.LastGuardIsReplace, o.InactiveRecomput, o.ActiveBalanceErr)
 }
 
 type navExpect struct {
-	Location string
-	Phase    router.NavPhase
-	ErrKind  string
-	Blocked  bool
+	Location           string
+	Phase              router.NavPhase
+	ErrKind            string
+	Blocked            bool
+	LastGuardIsReplace bool
 }
 
 func noteLoc(id int, tag string) string {
@@ -884,6 +894,7 @@ func modelNavigator(ops []navOp) []navExpect {
 	}
 	history := []string{"/"}
 	at := 0
+	lastGuardReplace := false
 	dirty := false
 	guardMode := "allow"
 	lastErr := ""
@@ -911,6 +922,9 @@ func modelNavigator(ops []navOp) []navExpect {
 		if redirects > 8 {
 			lastErr = "redirects"
 			return
+		}
+		if !approved[p.loc] {
+			lastGuardReplace = p.isReplace && !p.isGo
 		}
 		if dirty && pathOnly(cur) != pathOnly(p.loc) && !approved[p.loc] {
 			cp := p
@@ -998,10 +1012,11 @@ func modelNavigator(ops []navOp) []navExpect {
 			phase = router.NavBlocking
 		}
 		out[i] = navExpect{
-			Location: history[at],
-			Phase:    phase,
-			ErrKind:  lastErr,
-			Blocked:  held != nil,
+			Location:           history[at],
+			Phase:              phase,
+			ErrKind:            lastErr,
+			Blocked:            held != nil,
+			LastGuardIsReplace: lastGuardReplace,
 		}
 	}
 	return out
@@ -1121,6 +1136,7 @@ func propNavigator() oracle.Property[navOp, navObs, navExpect] {
 		Driver: func(_ *oracle.Env, ops []navOp, observe func(int, string, navObs)) {
 			guardMode := "allow"
 			dirty := false
+			lastGuardReplace := false
 			asyncStarted := make(chan struct{}, 1)
 			asyncCanceled := make(chan struct{}, 1)
 
@@ -1174,7 +1190,10 @@ func propNavigator() oracle.Property[navOp, navObs, navExpect] {
 				return nil
 			}
 			bindBlocker := func(rc router.PageContext) {
-				b := router.UseLeaveGuard(rc, func() bool { return dirty })
+				b := router.UseBlocker(rc, func(tx router.Transition) bool {
+					lastGuardReplace = tx.IsReplace
+					return dirty && tx.FromPath != tx.ToPath
+				})
 				blockers = append(blockers, b)
 				ui.OnCleanup(func() {
 					if idx := slices.Index(blockers, b); idx >= 0 {
@@ -1325,13 +1344,14 @@ func propNavigator() oracle.Property[navOp, navObs, navExpect] {
 					}
 				}
 				observe(i, "nav", navObs{
-					Location:         nav.Location(),
-					Phase:            nav.Phase(),
-					ErrKind:          classifyNavErr(nav.LastError()),
-					Blocked:          activeBlocker() != nil,
-					HiddenCached:     hiddenCached,
-					InactiveRecomput: inactiveReads,
-					ActiveBalanceErr: balanceErr,
+					Location:           nav.Location(),
+					Phase:              nav.Phase(),
+					ErrKind:            classifyNavErr(nav.LastError()),
+					Blocked:            activeBlocker() != nil,
+					HiddenCached:       hiddenCached,
+					LastGuardIsReplace: lastGuardReplace,
+					InactiveRecomput:   inactiveReads,
+					ActiveBalanceErr:   balanceErr,
 				})
 			}
 		},
@@ -1352,6 +1372,9 @@ func propNavigator() oracle.Property[navOp, navObs, navExpect] {
 				}
 				if got.HiddenCached > 2 {
 					return oracle.Violate(rec.Step, "keepalive-cap", lawID, fmt.Sprintf("hidden cached pages=%d exceeds MaxKeepAlive(2)", got.HiddenCached))
+				}
+				if v := oracle.Differs(rec.Step, "guard-is-replace", lawID, got.LastGuardIsReplace, want.LastGuardIsReplace, strconv.FormatBool); !v.Pass {
+					return v
 				}
 				if got.InactiveRecomput > 0 {
 					return oracle.Violate(rec.Step, "inactive-search-frozen", lawID, "inactive KeepAlive page recomputed Search memo")

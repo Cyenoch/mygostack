@@ -173,7 +173,11 @@ func modelDBCollection(ops []dcOp) []dcObs {
 			rows = d2
 			publish(t1)
 		case dcTxNoOp:
-			// Touches nothing -> 0 notifications.
+			// Concurrent committed write while draft makes zero mutations:
+			// no-op Tx must return nil without clobbering the concurrent write or emitting extra Hub events.
+			var touched map[int]bool
+			rows, touched = naiveUpsert(rows, dbItem{op.K2, "noop-bg:" + v2})
+			publish(touched)
 		case dcTxError:
 			outcome = "err"
 		case dcTxPanic:
@@ -248,6 +252,8 @@ func driveDBCollection(ops []dcOp, observe func(int, string, dcObs), corruptPubl
 			col.Delete(op.K1, op.K2, op.K3)
 		case dcTxCommit:
 			err := col.Tx(func(b *db.Batch[int, dbItem]) error {
+				// Concurrent no-op delete of an absent key must NOT bump rev or cause ErrConflict.
+				col.Delete(999)
 				b.Upsert(dbItem{op.K1, "tx:" + v1}, dbItem{op.K2, "tx:" + v2})
 				b.Delete(op.K3)
 				draftAgreed = verifyBatchGetAgrees(b.Rows(), b.Get)
@@ -258,7 +264,9 @@ func driveDBCollection(ops []dcOp, observe func(int, string, dcObs), corruptPubl
 			}
 		case dcTxNoOp:
 			err := col.Tx(func(b *db.Batch[int, dbItem]) error {
+				b.Delete(999)
 				draftAgreed = verifyBatchGetAgrees(b.Rows(), b.Get)
+				col.Upsert(dbItem{op.K2, "noop-bg:" + v2})
 				return nil
 			})
 			if err != nil {
@@ -354,6 +362,8 @@ func propDBCollection() oracle.Property[dcOp, dcObs, dcObs] {
 						{Kind: dcDeleteMulti, K1: 0, K2: 2, K3: 5},
 						{Kind: dcTxPanic, K1: 4, K2: 1, K3: 3, ValTag: 3},
 						{Kind: dcTxConcurrentConflict, K1: 1, K2: 4, ValTag: 4},
+						{Kind: dcTxCommit, K1: 1, K2: 2, K3: 4, ValTag: 6},
+						{Kind: dcTxNoOp, K1: 0, K2: 5, ValTag: 7},
 						{Kind: dcTxError, K1: 1, K2: 3, ValTag: 5},
 					}
 				},

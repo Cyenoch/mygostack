@@ -146,6 +146,17 @@ func verifyTranscriptIntegrity(committed []ai.Message, snap ai.Snapshot) (ok boo
 					break
 				}
 				if m.Parts[rj].Kind == ai.PartToolResult && !usedRes[rj] && m.Parts[rj].ID == p.ID {
+					res := m.Parts[rj]
+					if p.ToolState != res.ToolState || p.Outcome != res.Outcome {
+						return false, fmt.Sprintf("committed msg %s tool_call %q state/outcome (%s,%s) != result (%s,%s)",
+							m.ID, p.ID, p.ToolState, p.Outcome, res.ToolState, res.Outcome)
+					}
+					if bytes.Contains(res.Output, []byte(`"server_ok"`)) && p.Outcome != ai.OutcomeOK {
+						return false, fmt.Sprintf("committed msg %s approved server tool %q got outcome %s", m.ID, p.ID, p.Outcome)
+					}
+					if bytes.Contains(res.Output, []byte(`"server denied:`)) && p.Outcome != ai.OutcomeError {
+						return false, fmt.Sprintf("committed msg %s denied server tool %q got outcome %s", m.ID, p.ID, p.Outcome)
+					}
 					usedRes[rj] = true
 					paired = true
 					break
@@ -583,7 +594,7 @@ func driveAISessionFSM(env *oracle.Env, ops []a1AIOp, observe func(int, string, 
 				if !yield(ai.TextDelta("hello"), nil) {
 					return
 				}
-				yield(ai.RunFinish(ai.FinishStop, ai.Usage{InputTokens: 5, OutputTokens: 3}), nil)
+				yield(ai.RunFinish(ai.FinishStop, ai.Usage{InputTokens: 5, OutputTokens: 3, ReasoningTokens: 12, TotalTokens: 20}), nil)
 
 			case scrFinishLengthWithMalformedData:
 				// Stream partial non-JSON DataDelta and an unanswered tool call when FinishLength hits!
@@ -834,6 +845,22 @@ func driveAISessionFSM(env *oracle.Env, ops []a1AIOp, observe func(int, string, 
 			})
 		}
 		intOK, intMsg := verifyTranscriptIntegrity(comm, snap)
+		if intOK {
+			var wantTotal int
+			for _, cm := range comm {
+				t := cm.Usage.TotalTokens
+				if t <= 0 {
+					t = cm.Usage.InputTokens + cm.Usage.OutputTokens
+				}
+				wantTotal += t
+			}
+			if st.Phase == ai.PhaseIdle || st.Phase == ai.PhaseStopped || st.Phase == ai.PhaseFailed {
+				if gotTotal := sess.Usage().TotalTokens; gotTotal != wantTotal {
+					intOK = false
+					intMsg = fmt.Sprintf("Session.Usage().TotalTokens = %d, want %d", gotTotal, wantTotal)
+				}
+			}
+		}
 		if intOK && integrityOverrideErr != "" {
 			intOK = false
 			intMsg = integrityOverrideErr
@@ -1683,7 +1710,8 @@ func driveAIFramingAndTwoLane(env *oracle.Env, ops []a3AIOp, observe func(int, s
 				}
 			}
 			fullBytes := slices.Clone(wire.Bytes())
-			wire.WriteString("data: [DONE]" + nl + nl)
+			// Append unterminated post-[DONE] frame so ReadSSE must terminate immediately on "data: [DONE]".
+			wire.WriteString("data: [DONE]" + nl + `data: {"kind":"text_delta","delta":"IGNORED_AFTER_DONE"}`)
 			withDone := wire.Bytes()
 
 			// 1. Contiguous vs arbitrary chunk-split reader on valid stream.
