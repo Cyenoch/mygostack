@@ -11,7 +11,7 @@ import (
 )
 
 func TestRenderIndexHTMLIncludesSEOAndLoader(t *testing.T) {
-	page := renderIndexHTML("site.0123456789ab.wasm", 123456, "v0.5.0")
+	page := renderIndexHTML("site.0123456789ab.wasm", 123456, "v0.5.1")
 
 	required := []string{
 		`<title>MyGo Stack — Headless Application Primitives for Go &amp; MyGo</title>`,
@@ -25,7 +25,7 @@ func TestRenderIndexHTMLIncludesSEOAndLoader(t *testing.T) {
 		`fetch("./site.0123456789ab.wasm")`,
 		`<script src="wasm_exec.js"></script>`,
 		`<noscript>`,
-		`go get github.com/Cyenoch/mygostack@v0.5.0`,
+		`go get github.com/Cyenoch/mygostack@v0.5.1`,
 		`cmd/mygostackgen`,
 	}
 	for _, want := range required {
@@ -44,7 +44,7 @@ func TestRenderIndexHTMLIncludesSEOAndLoader(t *testing.T) {
 		}
 	}
 
-	rootPage := renderIndexHTML("site.0123456789ab.wasm", 123456, "v0.5.0", "/")
+	rootPage := renderIndexHTML("site.0123456789ab.wasm", 123456, "v0.5.1", "/")
 	if !strings.Contains(rootPage, `<link rel="canonical" href="https://cyenoch.github.io/" />`) {
 		t.Errorf("expected root base canonical URL, got:\n%s", rootPage)
 	}

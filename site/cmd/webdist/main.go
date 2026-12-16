@@ -24,7 +24,7 @@ import (
 var loaderTemplate string
 
 const (
-	defaultVersion = "0.5.0"
+	defaultVersion = "0.5.1"
 	defaultBase    = "/mygostack"
 )
 

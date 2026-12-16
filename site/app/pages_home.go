@@ -398,7 +398,7 @@ func ProfileView() {
 					rc.Nav.Push(homeRoute.Target())
 				}
 			},
-			Description: "Install MyGo Stack v0.5.0 in Go 1.27.3+ and pair headless state primitives with native MyGo or MyGo UI.",
+			Description: "Install MyGo Stack v0.5.1 in Go 1.27.3+ and pair headless state primitives with native MyGo or MyGo UI.",
 		})
 
 		surfaceCard("1. Prerequisites & Installation", "Single direct runtime dependency: github.com/egoist/mygo v1.0.0-beta.13+", nil, func() {
@@ -408,7 +408,7 @@ func ProfileView() {
 					kit.BadgeWith("egoist/mygo v1.0.0-beta.13+", kit.BadgeOptions{Tone: kit.BadgeNeutral, Pill: true})
 					kit.BadgeWith("WASM Clean", kit.BadgeOptions{Tone: kit.BadgeSuccess, Dot: true, Pill: true})
 				})
-				kit.Snippet("go get github.com/Cyenoch/mygostack@v0.5.0", kit.SnippetOptions{
+				kit.Snippet("go get github.com/Cyenoch/mygostack@v0.5.1", kit.SnippetOptions{
 					Prefix:      "$",
 					Label:       "Install mygostack",
 					NotifyToast: true,

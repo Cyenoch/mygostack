@@ -2,7 +2,7 @@
   "name": "MyGo Stack",
   "slug": "mygostack-site",
   "identifier": "com.cyenoch.mygostack.site",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "license": "MIT",
   "main": "./cmd/site",
   "out": ".mygo/build",
