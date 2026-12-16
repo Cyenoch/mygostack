@@ -490,6 +490,164 @@ func TestActionConflictKeepsCommandNamesVisible(t *testing.T) {
 	}
 }
 
+func TestActionV040CapabilitiesAndRecorder(t *testing.T) {
+	tt := ui.NewTesterWith(func() {
+		ViewWith(Options{InitialLocation: "/packages/action"})
+	}, 1440, 900, ui.TesterOptions{ReduceMotion: true})
+	t.Cleanup(func() {
+		tt.Close()
+		assertCleanDiagnostics(t, tt)
+	})
+	tt.Frame()
+
+	// Initial state: Chord.Parts() keycaps rendered, Held=None, Hint Off, Overrides={}.
+	if !tt.HasText("None") || !tt.HasText("Hint Off") || !tt.HasText("{}") || !tt.HasText("Hold-to-Peek") {
+		t.Fatalf("missing initial v0.4.0 playground elements: texts=%v", tt.Texts())
+	}
+
+	// Hold modifier for 250ms HintDelay -> Held updates and HintVisible flips to Hint On.
+	tt.HoldModifiers(ui.Cmd)
+	tt.Advance(260 * time.Millisecond)
+	tt.Frame()
+	if !tt.HasText("Hint On") {
+		t.Fatalf("expected Hint On after holding Cmd for 250ms, texts=%v", tt.Texts())
+	}
+	tt.HoldModifiers(0)
+	tt.Frame()
+	if !tt.HasText("Hint Off") {
+		t.Fatalf("expected Hint Off after releasing Cmd, texts=%v", tt.Texts())
+	}
+
+	// Switch hint mode to Always and back to Match Held.
+	if err := tt.Click("Always"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("Hint On") {
+		t.Fatalf("expected Hint On in Always mode, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("Match Held"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+
+	// HeldKeys tracks Space press and TriggerKeyUp fires demo.peek on release.
+	tt.KeyPress(0, ui.KeySpace)
+	if !tt.HasText("Space") {
+		t.Fatalf("expected Held strip to show Space, texts=%v", tt.Texts())
+	}
+	tt.KeyRelease(0, ui.KeySpace)
+	tt.Frame()
+	if !tt.HasText("invoked demo.peek (via=Shortcut)") || !tt.HasText("None") {
+		t.Fatalf("expected TriggerKeyUp invocation for demo.peek and Held reset, texts=%v", tt.Texts())
+	}
+
+	// Recorder captures Mod+P for demo.save, updates keycaps & Overrides JSON, then Reset All restores default.
+	if err := tt.Click("Record Shortcut"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("Listening for demo.save") {
+		t.Fatalf("recorder did not enter listening state, texts=%v", tt.Texts())
+	}
+	tt.Key(ui.Cmd, ui.KeyP)
+	tt.Frame()
+	if !tt.HasText("Custom") || !tt.HasText(`"demo.save"`) || !tt.HasExactText("P") {
+		t.Fatalf("expected Custom override and keycap P after recording, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("Reset All"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("{}") || tt.HasText("Custom") {
+		t.Fatalf("expected Reset All to clear overrides, texts=%v", tt.Texts())
+	}
+
+	// Backspace unbinds via AllowUnbind -> renders "Unbound", and single-target Reset restores it.
+	if err := tt.Click("Record Shortcut"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Key(0, ui.KeyBackspace)
+	tt.Frame()
+	if !tt.HasExactText("Unbound") {
+		t.Fatalf("expected Unbound after Backspace clear, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("Reset"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if tt.HasExactText("Unbound") || !tt.HasText("{}") {
+		t.Fatalf("expected single-target Reset to restore demo.save, texts=%v", tt.Texts())
+	}
+}
+
+func TestActionMobileLayoutCleanDiagnostics(t *testing.T) {
+	tt := ui.NewTesterWith(func() {
+		ViewWith(Options{InitialLocation: "/packages/action"})
+	}, 390, 844, ui.TesterOptions{ReduceMotion: true})
+	t.Cleanup(func() {
+		tt.Close()
+		assertCleanDiagnostics(t, tt)
+	})
+	tt.Frame()
+	if !tt.HasText("Save Document") || !tt.HasText("Hint Off") || !tt.HasText("Record Shortcut") {
+		t.Fatalf("mobile /packages/action missing expected controls: texts=%v", tt.Texts())
+	}
+}
+
+func TestActionRecordButtonFitsAcrossViewports(t *testing.T) {
+	for _, vp := range []struct {
+		name string
+		w, h float32
+	}{
+		{"Desktop1440", 1440, 900},
+		{"Compact1024", 1024, 900},
+		{"Mobile390", 390, 844},
+	} {
+		t.Run(vp.name, func(t *testing.T) {
+			var state *SiteState
+			tt := ui.NewTesterWith(func() {
+				state = ViewWith(Options{InitialLocation: "/packages/action"})
+			}, vp.w, vp.h, ui.TesterOptions{ReduceMotion: true})
+			t.Cleanup(func() {
+				tt.Close()
+				assertCleanDiagnostics(t, tt)
+			})
+			tt.Frame()
+
+			btnRect, ok := tt.Find("Record Shortcut")
+			if !ok {
+				t.Fatal("Record Shortcut button not found")
+			}
+			resetBefore, ok := tt.Find("Reset")
+			if !ok {
+				t.Fatal("Reset button not found")
+			}
+			textW := state.window.ShapeText("Record Shortcut", s.Of(s.FontSize(13), s.FontWeight(s.Semibold)), 0).Width
+			if btnRect.W < textW+16 {
+				t.Fatalf("%s: Record Shortcut pill width %.1f too narrow for text %.1f", vp.name, btnRect.W, textW)
+			}
+			if btnRect.X < 0 || btnRect.X+btnRect.W > vp.w {
+				t.Fatalf("%s: Record Shortcut overflows viewport %.0f: %+v", vp.name, vp.w, btnRect)
+			}
+
+			// Toggling to Cancel keeps sibling Reset button in exact position (zero jitter).
+			if err := tt.Click("Record Shortcut"); err != nil {
+				t.Fatal(err)
+			}
+			tt.Frame()
+			cancelRect, ok := tt.Find("Cancel")
+			if !ok {
+				t.Fatal("Cancel button not found while recording")
+			}
+			resetAfter, ok := tt.Find("Reset")
+			if !ok || resetAfter != resetBefore || cancelRect != btnRect {
+				t.Fatalf("%s: button toggle shifted layout: btn %+v->%+v reset %+v->%+v", vp.name, btnRect, cancelRect, resetBefore, resetAfter)
+			}
+		})
+	}
+}
+
 func TestActionConflictsAndFuzzyFiltering(t *testing.T) {
 	t.Run("ActionConflicts", func(t *testing.T) {
 		tt := ui.NewTesterWith(func() {

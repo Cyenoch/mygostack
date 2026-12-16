@@ -32,7 +32,7 @@ func renderBrandMark(tokens func() kit.Tokens) {
 			s.FontSize(15), s.FontWeight(kit.TypeScale.HeadingWeight),
 			s.LetterSpacing(-0.35), s.NoWrap(true),
 		).Style(s.When(isPhone, s.FontSize(14))).Style(s.TextColor(func() s.Color { return tokens().Foreground }))
-		kit.BadgeWith("v0.3.0", kit.BadgeOptions{
+		kit.BadgeWith("v0.4.0", kit.BadgeOptions{
 			Tone: kit.BadgeNeutral,
 			Size: kit.Small,
 			Pill: true,
@@ -356,7 +356,7 @@ func renderSidebar(state *SiteState, borderless bool) ui.Element {
 						}
 					})
 				})
-				ui.Text("MyGo Stack v0.3.0 · 11 packages").BaseStyle(s.FontSize(11), s.SingleLine(true), s.MinWidth(0)).
+				ui.Text("MyGo Stack v0.4.0 · 11 packages").BaseStyle(s.FontSize(11), s.SingleLine(true), s.MinWidth(0)).
 					Style(s.TextColor(func() s.Color { return tokens().TextMuted }))
 			})
 		},

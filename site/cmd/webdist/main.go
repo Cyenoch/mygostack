@@ -23,7 +23,7 @@ import (
 //go:embed loader.html
 var loaderTemplate string
 
-const defaultVersion = "0.3.0"
+const defaultVersion = "0.4.0"
 
 func main() {
 	outDir := flag.String("out", "dist/web", "Output directory for static web distribution")

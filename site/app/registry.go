@@ -290,30 +290,45 @@ ui.Button("Validate").Disabled(func() bool { return !m.Can(evValidate) }).
 			Icon:       lucide.Command(),
 			Capability: "IME-safe",
 			Tagline:    "Resolve keyboard shortcut conflicts.",
-			Summary:    "Define commands once to drive command palettes, menus, toolbars, conflict inspection, dynamic shortcut rebinding, multi-stroke chords, and IME composition guards.",
-			Keywords:   "action command registry shortcut chord conflict scope menu palette ime overlay",
+			Summary:    "Define commands once to drive command palettes, menus, toolbars, conflict inspection, dynamic overrides, keycap parts, held-key hints, multi-step recording, and IME composition guards.",
+			Keywords:   "action command registry shortcut chord conflict scope menu palette ime overlay held keys hints recorder overrides parts keyup",
 			Highlights: []string{
-				"Single Spec drives CommandItems(), FillMenu(), Binding(), and CheatSheet()",
-				"Live Conflicts() inspection and runtime SetShortcuts rebinding",
-				"UseScope / UseScopeWhen tie command availability to component lifetimes",
-				"UseOverlayInput / UseComposition protect IME candidates from shortcut capture",
+				"Single Spec drives CommandItems(), FillMenu(), Binding(), CheatSheet(), and TriggerKeyUp / RequireReset",
+				"HeldKeys(), HeldModifiers(), IsKeyHeld(), and hold-to-reveal HintMatching hints with deterministic delay",
+				"JSON-ready Overrides() / ApplyOverrides(), ResetShortcuts(), and platform-aware Chord.Parts() keycaps",
+				"Headless multi-step UseRecorder with automatic pause isolation, conflict checks, and release-swallow",
 			},
 			RenderPlayground: func(state *SiteState, _ string) { renderActionPlayground(state) },
-			NativeCode: `r := action.NewRegistry()
+			NativeCode: `r := action.NewRegistry(action.RegistryOptions{
+    HintMode:  action.HintMatching,
+    HintDelay: 250 * time.Millisecond,
+})
 r.RegisterAll(
-    action.Spec{ID: "save", Label: "Save", Category: "File",
+    action.Spec{ID: "save", Label: "Save", Category: "File", RequireReset: true,
         Shortcuts: []action.Chord{action.MustChord("Mod+S")}, Run: saveDoc},
-    action.Spec{ID: "goto.inbox", Label: "Go to Inbox", Category: "Navigate",
-        Shortcuts: []action.Chord{action.MustChord("g i")}, Run: openInbox},
+    action.Spec{ID: "peek", Label: "Peek", Trigger: action.TriggerKeyUp,
+        Shortcuts: []action.Chord{action.Single(0, ui.KeySpace)}, Run: endPeek},
 )
 action.Mount(r)
-action.UseScope(r, "editor")
+rec := action.UseRecorder(r, action.RecorderOptions{MaxSteps: 2, AutoCommit: true})
+_ = rec.State()
+
+if chords := r.Shortcuts("save"); len(chords) > 0 {
+    _ = chords[0].Parts() // e.g. [["⌘", "S"]] on macOS
+}
+data, _ := json.Marshal(r.Overrides())`,
+			MyGoUICode: `palette := command.NewState()
+kit.ActionPalette(palette, r, kit.ActionPaletteOptions{Toggle: "palette.toggle"})
 
 ui.Button("Save").
     Disabled(func() bool { return !r.Binding("save").Get().Enabled }).
-    OnClick(func() { r.Invoke("save", action.SourceButton) })`,
-			MyGoUICode: `palette := command.NewState()
-kit.ActionPalette(palette, r, kit.ActionPaletteOptions{Toggle: "palette.toggle"})
+    OnClick(func() { r.Invoke("save", action.SourceButton) })
+
+ui.Show(func() bool { return r.Binding("save").Get().ShowHint }, func() {
+    for _, stroke := range r.Shortcuts("save")[0].Parts() {
+        kit.Badge(strings.Join(stroke, "+"), kit.Override{})
+    }
+})
 
 for _, c := range r.Conflicts() {
     kit.BadgeWith(c.Chord.String(), kit.BadgeOptions{Tone: kit.BadgeDanger})
