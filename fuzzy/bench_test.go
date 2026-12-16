@@ -79,6 +79,34 @@ func BenchmarkSearchInto10kSK(b *testing.B) {
 	}
 }
 
+func BenchmarkFieldRangesInto(b *testing.B) {
+	p := fuzzy.Compile("open workspace 置 🚀 设置", fuzzy.WithCrossFieldTerms(true))
+	m := fuzzy.NewMatcher()
+	dst := m.FieldRangesInto(nil, "设置🚀 Open", &p)
+	b.ReportAllocs()
+	for b.Loop() {
+		dst = m.FieldRangesInto(dst, "设置🚀 Open", &p)
+	}
+}
+
+func BenchmarkMatchFields(b *testing.B) {
+	p := fuzzy.Compile("open 工作区")
+	m := fuzzy.NewMatcher()
+	field := func(f int) (string, int) {
+		if f == 0 {
+			return "Open", 1
+		}
+		return "工作区🚀", 3
+	}
+	if _, ok := m.MatchFields(&p, 2, field, fuzzy.WithCrossFieldTerms(true)); !ok {
+		b.Fatal("expected cross-field match")
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		m.MatchFields(&p, 2, field, fuzzy.WithCrossFieldTerms(true))
+	}
+}
+
 func BenchmarkSearchFieldsInto10k(b *testing.B) {
 	benchmarkSearchFieldsInto10k(b, fuzzy.Compile("navbtn"))
 }

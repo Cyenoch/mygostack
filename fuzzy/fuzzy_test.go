@@ -477,6 +477,100 @@ func TestCrossFieldContributionAndHighlights(t *testing.T) {
 	}
 }
 
+func TestFieldRangesInto(t *testing.T) {
+	const title = "设置🚀 Open"
+	p := fuzzy.Compile("open workspace 置 🚀 设置", fuzzy.WithCrossFieldTerms(true))
+	m := fuzzy.NewMatcher()
+	fields := []string{title, "workspace"}
+	hits := m.SearchFieldsInto(nil, p, 1, 2, func(f int) int { return 1 + f*10 }, func(_, f int) string { return fields[f] })
+	if len(hits) != 1 || hits[0].Field != 1 {
+		t.Fatalf("expected keywords to win, got %+v", hits)
+	}
+	ranges := m.FieldRangesInto([]fuzzy.Range{{Start: 1, End: 2}}, title, &p)
+	assertRangeInvariants(t, title, ranges)
+	hl := style.Of(style.FontWeight(style.Bold))
+	spans := fuzzy.SpansInto(nil, title, ranges, hl)
+	if len(spans) != 3 || spans[0].Text != "设置🚀" || spans[0].Style != hl || spans[2].Text != "Open" || spans[2].Style != hl {
+		t.Fatalf("title highlights = %+v", spans)
+	}
+	tr := fuzzy.TextRangesInto(nil, title, ranges, ui.TextRange{})
+	if len(tr) != 2 || tr[0].Start != 0 || tr[0].End != 3 || tr[1].Start != 4 || tr[1].End != 8 {
+		t.Fatalf("title rune ranges = %+v", tr)
+	}
+	other := m.FieldRangesInto(nil, fields[1], &p)
+	if highlightedText(title, ranges) != "设置🚀Open" || highlightedText(fields[1], other) != "workspace" {
+		t.Fatal("caller-owned highlights changed across fields")
+	}
+	empty := fuzzy.Compile(" ")
+	if len(m.FieldRangesInto(ranges, title, &empty)) != 0 || len(m.FieldRangesInto(ranges, "", &p)) != 0 || len(m.FieldRangesInto(ranges, "xyz", &p)) != 0 {
+		t.Fatal("empty or unmatched input retained highlights")
+	}
+}
+
+func TestMatchFields(t *testing.T) {
+	m := fuzzy.NewMatcher()
+	fields := []string{"Open", "工作区🚀", "Open 工作区🚀"}
+	field := func(i int) (string, int) { return fields[i], []int{1, 3, 0}[i] }
+	p := fuzzy.Compile("open 工作区")
+	if _, ok := m.MatchFields(&p, len(fields), field); ok {
+		t.Fatal("the only field matching the full query is disabled")
+	}
+	got, ok := m.MatchFields(&p, len(fields), field, fuzzy.WithCrossFieldTerms(true))
+	if !ok || got.Index != 0 || got.Field != 1 || highlightedText(fields[1], got.Ranges) != "工作区" {
+		t.Fatalf("unexpected winning field: %+v", got)
+	}
+	cross := fuzzy.Compile("open 工作区", fuzzy.WithCrossFieldTerms(true))
+	want := m.SearchFieldsInto(nil, cross, 1, 3, func(i int) int { _, w := field(i); return w }, func(_, i int) string { return fields[i] })
+	if len(want) != 1 || got.Score != want[0].Score {
+		t.Fatalf("single score %d, batch result %+v", got.Score, want)
+	}
+	if _, ok := m.MatchFields(&p, len(fields), field); ok {
+		t.Fatal("call options leaked into the compiled pattern")
+	}
+	p = fuzzy.Compile("open")
+	if got, ok := m.MatchFields(&p, 3, field); !ok || got.Field != 0 || highlightedText(fields[0], got.Ranges) != "Open" {
+		t.Fatalf("stale field or ranges: %+v", got)
+	}
+	p = fuzzy.Compile("")
+	if got, ok := m.MatchFields(&p, 3, field); !ok || got.Field != 1 || len(got.Ranges) != 0 {
+		t.Fatalf("empty query should select highest weight: %+v", got)
+	}
+	if _, ok := m.MatchFields(&p, 0, nil); ok {
+		t.Fatal("matched without fields")
+	}
+	if _, ok := m.MatchFields(&p, 1, func(int) (string, int) { return "", 0 }); ok {
+		t.Fatal("empty query matched a disabled field")
+	}
+	if got, ok := m.MatchFields(&cross, 3, field); !ok || got.Field != 1 || highlightedText(fields[1], got.Ranges) != "工作区" {
+		t.Fatalf("reused matcher lost cross-field ranges: %+v", got)
+	}
+}
+
+func TestMatchFieldsOptions(t *testing.T) {
+	m := fuzzy.NewMatcher()
+	field := func(i int) (string, int) { return "Open", i + 1 }
+	if got, ok := m.MatchFields(nil, 2, field, fuzzy.WithMultiTerm(true), fuzzy.WithMinScore(1)); !ok || got.Field != 1 || got.Index != 0 || len(got.Ranges) != 0 {
+		t.Fatalf("nil pattern should match as an empty query: %+v", got)
+	}
+	p := fuzzy.Compile("Open", fuzzy.WithCaseSensitive(true), fuzzy.WithMultiTerm(false))
+	if _, ok := m.MatchFields(&p, 2, field, fuzzy.WithCaseSensitive(true), fuzzy.WithMultiTerm(false)); !ok {
+		t.Fatal("matching compile-time options should be accepted")
+	}
+	for name, option := range map[string]fuzzy.Option{
+		"case sensitivity": fuzzy.WithCaseSensitive(false),
+		"term splitting":   fuzzy.WithMultiTerm(true),
+	} {
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				if recover() == nil {
+					t.Fatal("expected panic when changing a compile-time option")
+				}
+			}()
+			m.MatchFields(&p, 2, field, option)
+		})
+	}
+}
+
 func TestCrossFieldWeightsAndTies(t *testing.T) {
 	m := fuzzy.NewMatcher()
 	fields := []string{"ab", "ba"}
@@ -501,6 +595,45 @@ func TestCrossFieldWeightsAndTies(t *testing.T) {
 		} else if len(got) != 1 || got[0].Field != tc.wantField {
 			t.Fatalf("query %q: want field %d, got %+v", tc.query, tc.wantField, got)
 		}
+	}
+}
+
+func TestMinScore(t *testing.T) {
+	long := "a" + strings.Repeat("x", 200)
+	hit, ok := fuzzy.MatchString("a", long)
+	if !ok || hit.Score >= 0 {
+		t.Fatalf("default should include negative scores: %+v", hit)
+	}
+	if _, ok := fuzzy.MatchString("a", long, fuzzy.WithMinScore(hit.Score)); !ok {
+		t.Fatal("the minimum should be inclusive")
+	}
+	if _, ok := fuzzy.MatchString("a", long, fuzzy.WithMinScore(0)); ok {
+		t.Fatal("negative score passed a zero minimum")
+	}
+	items := []string{long, "a"}
+	if got := fuzzy.Search("a", items, fuzzy.WithMinScore(1)); len(got) != 1 || got[0].Index != 1 || !slices.Equal(got[0].Ranges, []fuzzy.Range{{Start: 0, End: 1}}) {
+		t.Fatalf("filtered search = %+v", got)
+	}
+	if got := fuzzy.Search("", items, fuzzy.WithMinScore(1)); len(got) != 2 {
+		t.Fatalf("empty query filtered results: %+v", got)
+	}
+}
+
+func TestMinScoreUsesFinalFieldScore(t *testing.T) {
+	m := fuzzy.NewMatcher()
+	fields := []string{"a", "b"}
+	field := func(f int) (string, int) { return fields[f], 2 }
+	// Each weighted term scores 21. Only the sum clears the threshold.
+	p := fuzzy.Compile("a b", fuzzy.WithWeights(fuzzy.Weights{Match: 10}), fuzzy.WithCrossFieldTerms(true), fuzzy.WithMinScore(42))
+	if got, ok := m.MatchFields(&p, 2, field); !ok || got.Score != 42 {
+		t.Fatalf("expected aggregate score of 42, got %+v", got)
+	}
+	if _, ok := m.MatchFields(&p, 2, field, fuzzy.WithMinScore(43)); ok {
+		t.Fatal("score below minimum passed")
+	}
+	p = fuzzy.Compile("", fuzzy.WithMinScore(43))
+	if _, ok := m.MatchFields(&p, 2, field); !ok {
+		t.Fatal("empty query filtered by minimum")
 	}
 }
 

@@ -36,6 +36,7 @@ type Matcher struct {
 	fieldBest    []Range
 	fieldCand    []Range
 	fieldTotals  []fieldTotal
+	fieldConfig  config
 }
 
 type fieldTotal struct {
@@ -64,12 +65,28 @@ func (m *Matcher) Match(p Pattern, text string) (score int, ranges []Range, ok b
 	if p.Empty() {
 		return 0, nil, true
 	}
-	align, lp, ok := m.matchPatternParts(p, text, &m.rangeSlab)
-	if !ok {
+	align, lp, ok := m.matchPatternParts(&p, text, &m.rangeSlab)
+	if !ok || align+lp < p.cfg.minScore {
 		m.rangeSlab = m.rangeSlab[:0]
 		return 0, nil, false
 	}
 	return align + lp, m.rangeSlab[:len(m.rangeSlab):len(m.rangeSlab)], true
+}
+
+// FieldRangesInto writes the merged UTF-8 byte ranges of every matching term
+// into dst[:0], even if other terms only match in another field. The result
+// belongs to the caller and can be reused with [SpansInto] or [TextRangesInto].
+func (m *Matcher) FieldRangesInto(dst []Range, text string, pattern *Pattern) []Range {
+	dst = dst[:0]
+	if pattern == nil || text == "" {
+		return dst
+	}
+	m.termRanges = m.termRanges[:0]
+	for i := range pattern.terms {
+		m.matchTerm(&pattern.terms[i], text, &pattern.cfg, &m.termRanges)
+	}
+	coalesceRangeSlice(m.termRanges, &dst)
+	return dst
 }
 
 // SearchInto appends matches for p across n items (accessed by text(i)) into
@@ -97,8 +114,8 @@ func (m *Matcher) SearchInto(dst []Match, p Pattern, n int, text func(i int) str
 	for i := 0; i < n; i++ {
 		s := text(i)
 		startSlab := len(m.rangeSlab)
-		align, lp, ok := m.matchPatternParts(p, s, &m.rangeSlab)
-		if !ok {
+		align, lp, ok := m.matchPatternParts(&p, s, &m.rangeSlab)
+		if !ok || align+lp < p.cfg.minScore {
 			m.rangeSlab = m.rangeSlab[:startSlab]
 			continue
 		}
@@ -115,6 +132,59 @@ func (m *Matcher) SearchInto(dst []Match, p Pattern, n int, text func(i int) str
 		dst = dst[:p.cfg.maxResults]
 	}
 	return dst
+}
+
+// MatchFields matches one item using the scoring rules of [Matcher.SearchFieldsInto].
+// A nil pattern matches like an empty query. Field identifies the winning
+// field and Index is zero. Ranges remain valid until the next call on m.
+// Options apply to this call only. Changing case sensitivity or term splitting
+// after [Compile] panics.
+func (m *Matcher) MatchFields(pattern *Pattern, nFields int, field func(fieldIdx int) (text string, weight int), opts ...Option) (FieldMatch, bool) {
+	var p Pattern
+	if pattern != nil {
+		p = *pattern
+	} else {
+		p.cfg = defaultConfig()
+	}
+	if len(opts) > 0 {
+		m.fieldConfig = p.cfg
+		m.fieldConfig.apply(opts)
+		if p.cfg.caseSensitive != m.fieldConfig.caseSensitive || p.cfg.multiTerm != m.fieldConfig.multiTerm {
+			panic("fuzzy: set WithCaseSensitive and WithMultiTerm when compiling the pattern")
+		}
+		p.cfg = m.fieldConfig
+	}
+	if nFields <= 0 {
+		return FieldMatch{}, false
+	}
+	if p.Empty() {
+		best := highestWeight(nFields, func(i int) int { _, w := field(i); return w })
+		if best < 0 {
+			return FieldMatch{}, false
+		}
+		return FieldMatch{Field: best}, true
+	}
+	score, best := m.matchFields(&p, nFields, field)
+	if best < 0 {
+		return FieldMatch{}, false
+	}
+	return FieldMatch{
+		Match: Match{Score: score, Ranges: m.fieldBest[:len(m.fieldBest):len(m.fieldBest)]},
+		Field: best,
+	}, true
+}
+
+func highestWeight(fields int, weight func(int) int) int {
+	if weight == nil {
+		return 0
+	}
+	best, bestWeight := -1, 0
+	for f := range fields {
+		if w := weight(f); w > bestWeight {
+			best, bestWeight = f, w
+		}
+	}
+	return best
 }
 
 // SearchFieldsInto searches n items using text(i, field). By default, the
@@ -147,18 +217,7 @@ func (m *Matcher) SearchFieldsInto(
 		return dst
 	}
 	if p.Empty() {
-		bestField := -1
-		bestW := 0
-		if weight == nil {
-			bestField = 0
-		} else {
-			for f := 0; f < fields; f++ {
-				if w := weight(f); w > bestW {
-					bestW = w
-					bestField = f
-				}
-			}
-		}
+		bestField := highestWeight(fields, weight)
 		if bestField < 0 {
 			return dst
 		}
@@ -172,20 +231,17 @@ func (m *Matcher) SearchFieldsInto(
 		return dst
 	}
 
-	cross := p.cfg.crossFieldTerms && len(p.terms) > 1
-	if cross {
-		if cap(m.fieldTotals) < fields {
-			m.fieldTotals = make([]fieldTotal, fields)
-		}
-		m.fieldTotals = m.fieldTotals[:fields]
-	}
 	for i := 0; i < n; i++ {
-		var bestScore, bestField int
-		if cross {
-			bestScore, bestField = m.matchAcrossFields(p, i, weight, text)
-		} else {
-			bestScore, bestField = m.matchBestField(p, i, fields, weight, text, nil)
-		}
+		bestScore, bestField := m.matchFields(&p, fields, func(f int) (string, int) {
+			w := 1
+			if weight != nil {
+				w = weight(f)
+			}
+			if w <= 0 {
+				return "", w
+			}
+			return text(i, f), w
+		})
 		if bestField < 0 {
 			continue
 		}
@@ -209,13 +265,26 @@ func (m *Matcher) SearchFieldsInto(
 	return dst
 }
 
-func (m *Matcher) matchBestField(p Pattern, i, fields int, weight func(int) int, text func(int, int) string, totals []fieldTotal) (bestScore, bestField int) {
+func (m *Matcher) matchFields(p *Pattern, fields int, field func(int) (string, int)) (score, best int) {
+	if p.cfg.crossFieldTerms && len(p.terms) > 1 {
+		if cap(m.fieldTotals) < fields {
+			m.fieldTotals = make([]fieldTotal, fields)
+		}
+		m.fieldTotals = m.fieldTotals[:fields]
+		score, best = m.matchAcrossFields(*p, field)
+	} else {
+		score, best = m.matchBestField(p, fields, field, nil)
+	}
+	if score < p.cfg.minScore {
+		return 0, -1
+	}
+	return score, best
+}
+
+func (m *Matcher) matchBestField(p *Pattern, fields int, field func(int) (string, int), totals []fieldTotal) (bestScore, bestField int) {
 	bestField = -1
 	for f := 0; f < fields; f++ {
-		w := 1
-		if weight != nil {
-			w = weight(f)
-		}
+		text, w := field(f)
 		if w <= 0 {
 			continue
 		}
@@ -226,7 +295,7 @@ func (m *Matcher) matchBestField(p Pattern, i, fields int, weight func(int) int,
 		} else {
 			m.fieldCand = m.fieldCand[:0]
 		}
-		alignScore, lenPenalty, ok := m.matchPatternParts(p, text(i, f), out)
+		alignScore, lenPenalty, ok := m.matchPatternParts(p, text, out)
 		if !ok {
 			continue
 		}
@@ -242,7 +311,7 @@ func (m *Matcher) matchBestField(p Pattern, i, fields int, weight func(int) int,
 	return bestScore, bestField
 }
 
-func (m *Matcher) matchAcrossFields(p Pattern, i int, weight func(int) int, text func(int, int) string) (total, field int) {
+func (m *Matcher) matchAcrossFields(p Pattern, get func(int) (string, int)) (total, field int) {
 	for f := range m.fieldTotals {
 		m.fieldTotals[f] = fieldTotal{ranges: m.fieldTotals[f].ranges[:0]}
 	}
@@ -250,7 +319,7 @@ func (m *Matcher) matchAcrossFields(p Pattern, i int, weight func(int) int, text
 	for t := range terms {
 		p.terms = terms[t : t+1]
 		p.totalQueryLen = len(terms[t].runes)
-		bestScore, bestField := m.matchBestField(p, i, len(m.fieldTotals), weight, text, m.fieldTotals)
+		bestScore, bestField := m.matchBestField(&p, len(m.fieldTotals), get, m.fieldTotals)
 		if bestField < 0 {
 			return 0, -1
 		}
@@ -371,7 +440,7 @@ func cmpFieldMatch(a, b FieldMatch) int {
 	return cmp.Compare(a.Index, b.Index)
 }
 
-func (m *Matcher) matchPatternParts(p Pattern, text string, outRanges *[]Range) (alignScore, lenPenalty int, ok bool) {
+func (m *Matcher) matchPatternParts(p *Pattern, text string, outRanges *[]Range) (alignScore, lenPenalty int, ok bool) {
 	if len(p.terms) == 0 {
 		return 0, 0, true
 	}
@@ -379,17 +448,14 @@ func (m *Matcher) matchPatternParts(p Pattern, text string, outRanges *[]Range) 
 		return 0, 0, false
 	}
 
-	w := p.cfg.weights
-	cs := p.cfg.caseSensitive
-
 	if len(p.terms) == 1 {
-		sc, textRunes, matched := m.matchTerm(&p.terms[0], text, w, cs, outRanges)
+		sc, textRunes, matched := m.matchTerm(&p.terms[0], text, &p.cfg, outRanges)
 		if !matched {
 			return 0, 0, false
 		}
 		lp := 0
 		if extra := textRunes - p.totalQueryLen; extra > 0 {
-			lp = extra * w.LengthPenalty
+			lp = extra * p.cfg.weights.LengthPenalty
 		}
 		return sc, lp, true
 	}
@@ -398,7 +464,7 @@ func (m *Matcher) matchPatternParts(p Pattern, text string, outRanges *[]Range) 
 	totalScore := 0
 	textRunes := 0
 	for i := range p.terms {
-		sc, runesLen, matched := m.matchTerm(&p.terms[i], text, w, cs, &m.termRanges)
+		sc, runesLen, matched := m.matchTerm(&p.terms[i], text, &p.cfg, &m.termRanges)
 		if !matched {
 			return 0, 0, false
 		}
@@ -409,16 +475,16 @@ func (m *Matcher) matchPatternParts(p Pattern, text string, outRanges *[]Range) 
 	coalesceRangeSlice(m.termRanges, outRanges)
 	lp := 0
 	if extra := textRunes - p.totalQueryLen; extra > 0 {
-		lp = extra * w.LengthPenalty
+		lp = extra * p.cfg.weights.LengthPenalty
 	}
 	return totalScore, lp, true
 }
 
-func (m *Matcher) matchTerm(t *compiledTerm, text string, w Weights, cs bool, outRanges *[]Range) (score int, textRunes int, ok bool) {
+func (m *Matcher) matchTerm(t *compiledTerm, text string, cfg *config, outRanges *[]Range) (score int, textRunes int, ok bool) {
 	if t.asciiOnly {
-		return m.matchTermASCII(t, text, w, cs, outRanges)
+		return m.matchTermASCII(t, text, cfg, outRanges)
 	}
-	return m.matchTermUnicode(t, text, w, cs, outRanges)
+	return m.matchTermUnicode(t, text, cfg.weights, cfg.caseSensitive, outRanges)
 }
 
 func phase1ASCII(q []byte, s string, cs, lettersOnly bool) (first, endFirst int, hasNonASCII, ok bool) {
@@ -481,7 +547,8 @@ func phase1ASCII(q []byte, s string, cs, lettersOnly bool) (first, endFirst int,
 	return 0, 0, hi >= utf8.RuneSelf, false
 }
 
-func (m *Matcher) matchTermASCII(t *compiledTerm, s string, w Weights, cs bool, outRanges *[]Range) (int, int, bool) {
+func (m *Matcher) matchTermASCII(t *compiledTerm, s string, cfg *config, outRanges *[]Range) (int, int, bool) {
+	cs := cfg.caseSensitive
 	q := t.asciiBytes
 	mLen := len(q)
 	n := len(s)
@@ -492,10 +559,11 @@ func (m *Matcher) matchTermASCII(t *compiledTerm, s string, w Weights, cs bool, 
 	first, endFirst, hasNonASCII, ok := phase1ASCII(q, s, cs, t.asciiLettersOnly)
 	if !ok {
 		if t.hasNonASCIIFold && hasNonASCII {
-			return m.matchTermUnicode(t, s, w, cs, outRanges)
+			return m.matchTermUnicode(t, s, cfg.weights, cs, outRanges)
 		}
 		return 0, 0, false
 	}
+	w := cfg.weights
 	if hasNonASCII || !isASCIIString(s[endFirst+1:]) {
 		return m.matchTermUnicode(t, s, w, cs, outRanges)
 	}

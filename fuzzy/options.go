@@ -1,6 +1,7 @@
 package fuzzy
 
 import (
+	"math"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -64,18 +65,28 @@ type config struct {
 	multiTerm       bool
 	crossFieldTerms bool
 	maxResults      int
+	minScore        int
 	weights         Weights
 }
 
 func defaultConfig() config {
 	return config{
 		multiTerm: true,
+		minScore:  math.MinInt,
 		weights:   DefaultWeights(),
 	}
 }
 
-// Option configures [Compile], [MatchString], [Search], and [SearchFunc].
+// Option configures [Compile], [Matcher.MatchFields], [MatchString], [Search], and [SearchFunc].
 type Option func(*config)
+
+func (c *config) apply(opts []Option) {
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+}
 
 // WithCaseSensitive controls whether matching distinguishes letter case.
 // By default (false), ASCII bytes fold without allocation and non-ASCII runes
@@ -94,9 +105,9 @@ func WithMultiTerm(on bool) Option {
 	}
 }
 
-// WithCrossFieldTerms lets [Matcher.SearchFieldsInto] match each query term
-// in a different positive-weight field. By default, one field must match all
-// terms. [WithMultiTerm] controls how the query is split.
+// WithCrossFieldTerms lets [Matcher.MatchFields] and [Matcher.SearchFieldsInto]
+// match each query term in a different positive-weight field. By default, one
+// field must match all terms. [WithMultiTerm] controls how the query is split.
 func WithCrossFieldTerms(on bool) Option {
 	return func(c *config) {
 		c.crossFieldTerms = on
@@ -109,6 +120,12 @@ func WithMaxResults(n int) Option {
 	return func(c *config) {
 		c.maxResults = n
 	}
+}
+
+// WithMinScore requires a final score of at least min, after weighting and
+// length penalties. By default all scores qualify. Empty queries always match.
+func WithMinScore(min int) Option {
+	return func(c *config) { c.minScore = min }
 }
 
 // WithWeights overrides the scoring weights used to evaluate matches.
@@ -138,11 +155,7 @@ type Pattern struct {
 // Compile compiles query with opts into a reusable [Pattern].
 func Compile(query string, opts ...Option) Pattern {
 	cfg := defaultConfig()
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&cfg)
-		}
-	}
+	cfg.apply(opts)
 
 	var parts []string
 	if cfg.multiTerm {
