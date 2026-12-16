@@ -8,12 +8,34 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+// ColumnRef identifies a column by ID across row types.
+type ColumnRef interface {
+	ID() string
+	columnRef()
+}
+
+// ID references a known column by its string ID.
+type ID string
+
+func (id ID) ID() string { return string(id) }
+func (ID) columnRef()    {}
+
+func columnID(column ColumnRef) string {
+	if column == nil {
+		panic("table: nil column reference")
+	}
+	return column.ID()
+}
+
 // Field keeps the projected value type available to predicates and cells.
 type Field[T, V any] struct {
 	id      string
 	get     func(T) V
 	compare func(V, V) int
 }
+
+func (f Field[T, V]) ID() string { return f.id }
+func (Field[T, V]) columnRef()   {}
 
 // Ordered projects a column with cmp.Compare ordering, including its NaN rules.
 func Ordered[T any, V cmp.Ordered](id string, get func(T) V) Field[T, V] {
@@ -38,12 +60,41 @@ type Column[T any] struct {
 	groupCompare func(*model[T]) func(int, int) int
 }
 
-// Searchable includes a text field in global search and uses its original
-// text as the key when grouping by this column.
-func Searchable[T any, V ~string](f Field[T, V]) Column[T] {
-	c := GroupKey(f, func(v V) string { return string(v) })
-	c.search = func(v T, q string) bool { return strings.Contains(strings.ToLower(string(f.get(v))), q) }
-	return c
+func (c Column[T]) ID() string { return c.header.ID }
+func (Column[T]) columnRef()   {}
+
+// ColumnOption adds search, grouping or aggregate ordering to a field's column.
+type ColumnOption[T any] interface {
+	apply(*Column[T])
+}
+
+type columnOption[T any] func(*Column[T])
+
+func (opt columnOption[T]) apply(c *Column[T]) { opt(c) }
+
+// Searchable includes a text field in global search.
+func Searchable[T any, V ~string](f Field[T, V]) ColumnOption[T] {
+	return SearchText(f, func(v V) string { return string(v) })
+}
+
+// SearchText includes the formatted field value in global search.
+func SearchText[T, V any](f Field[T, V], text func(V) string) ColumnOption[T] {
+	if text == nil {
+		panic("table: missing search text for " + f.id)
+	}
+	return columnOption[T](func(c *Column[T]) {
+		c.checkOption(f.id, "search", c.search != nil)
+		c.search = func(v T, q string) bool { return strings.Contains(strings.ToLower(text(f.get(v))), q) }
+	})
+}
+
+func (c Column[T]) checkOption(id, slot string, duplicate bool) {
+	if id != c.ID() {
+		panic("table: " + slot + " for " + id + " applied to column " + c.ID())
+	}
+	if duplicate {
+		panic("table: duplicate " + slot + " for " + id)
+	}
 }
 
 // Contains performs a literal substring match on a text field.
@@ -57,10 +108,16 @@ func Display[T any](id string) Column[T] {
 }
 
 // Column compiles the typed comparison once for heterogeneous column lists.
-func (f Field[T, V]) Column() Column[T] {
+func (f Field[T, V]) Column(opts ...ColumnOption[T]) Column[T] {
 	c := Display[T](f.id)
 	c.header.Sortable = true
 	c.compare = func(a, b T) int { return f.compare(f.get(a), f.get(b)) }
+	for _, opt := range opts {
+		if opt == nil {
+			panic("table: nil column option for " + f.id)
+		}
+		opt.apply(&c)
+	}
 	return c
 }
 

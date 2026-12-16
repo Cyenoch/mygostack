@@ -30,6 +30,8 @@ func TestColumns(t *testing.T) {
     if _, err := grid.ParseSortSpecs([]string{"stock"}, ids); err == nil { t.Fatal("stock sorted") }
     items := []Item{{Name:"A",Ready:true,Cents:2,Updated:clock.Unix(1,0)}, {Name:"B",Cents:3,Updated:clock.Unix(2,0)}}
     g := grid.New(func() []Item {return items}, func(i Item) string {return i.Name}, ItemColumns(),grid.Sorting(),grid.ColumnLayout())
+    g.SetWidth(ItemFields.Cents, 140)
+    if w := g.Layout().Peek().Widths["cost"]; w != 140 { t.Fatal(w) }
     if c:=g.UIColumns(); len(c)!=5 || c[4].Sortable { t.Fatal(c) }
     for _, spec := range []string{"-cost","-updated","ready"} {
         order, err := grid.ParseSortSpecs([]string{spec},ids)

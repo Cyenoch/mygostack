@@ -36,7 +36,7 @@ const (
 // Filtering enables typed column filters.
 func Filtering() Feature { return func(c *config) { c.filtering = local } }
 
-// GlobalFilter enables case-insensitive substring matching across Searchable columns.
+// GlobalFilter enables case-insensitive substring matching across Searchable and SearchText columns.
 func GlobalFilter() Feature { return func(c *config) { c.global = true } }
 
 // Faceting enables on-demand counts and bounds over locally loaded rows.
@@ -117,7 +117,9 @@ type Table[T any] struct {
 	expanded                *ui.Set[string]
 	selected                *ui.Set[string]
 	layout                  *ui.Signal[ui.TableLayout]
+	order                   *columnOrder
 	pins                    *ui.Signal[map[string]Pin]
+	pinnedFlex              map[string]bool
 	hidden                  *ui.Set[string]
 	positions               *ui.Memo[*Layout]
 }
@@ -211,6 +213,12 @@ func New[T any](data func() []T, key func(T) string, columns []Column[T], featur
 		g.selected = ui.NewSet[string]()
 	}
 	return g
+}
+
+// LookupColumn resolves a saved or dynamic ID against the declared columns.
+func (g *Table[T]) LookupColumn(id string) (Column[T], bool) {
+	c, ok := g.columns[id]
+	return c, ok
 }
 
 // SetFilters replaces the active predicates. All must match.

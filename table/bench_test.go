@@ -60,7 +60,7 @@ func BenchmarkTable(b *testing.B) {
 				g := prepared()
 				i := 0
 				for b.Loop() {
-					g.SetWidth("cost", float32(100+i))
+					g.SetWidth(cost, float32(100+i))
 					g.UIColumns()
 					g.Rows()
 					i ^= 1

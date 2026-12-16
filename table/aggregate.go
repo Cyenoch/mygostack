@@ -8,9 +8,10 @@ type Number interface {
 		~uint | ~uint8 | ~uint16 | ~uint32 | ~uint64 | ~uintptr | ~float32 | ~float64
 }
 
-// Aggregate projects a typed result from the original leaves of a group.
+// Aggregate summarizes a group's original leaves. Pass one to Field.Column
+// to order groups by that result, or call Value independently.
 type Aggregate[T, R any] struct {
-	column  Column[T]
+	id      string
 	reduce  func([]T, []int) R
 	compare func(R, R) int
 }
@@ -24,10 +25,9 @@ func (a Aggregate[T, R]) Value(row Row[T]) (R, bool) {
 	return a.reduce(row.source.data, row.source.forest.groups[^row.index].leaves), true
 }
 
-// Column enables group ordering by this aggregate. Each sort computes one
-// result per group and compares the typed results directly.
-func (a Aggregate[T, R]) Column() Column[T] {
-	c := a.column
+// Each sort computes one result per group and compares the typed results directly.
+func (a Aggregate[T, R]) apply(c *Column[T]) {
+	c.checkOption(a.id, "aggregate", c.groupCompare != nil)
 	c.groupCompare = func(m *model[T]) func(int, int) int {
 		values := make([]R, len(m.forest.groups))
 		for i, bucket := range m.forest.groups {
@@ -35,17 +35,16 @@ func (a Aggregate[T, R]) Column() Column[T] {
 		}
 		return func(i, j int) int { return a.compare(values[i], values[j]) }
 	}
-	return c
 }
 
 // Count counts all original rows in the group.
 func Count[T, V any](f Field[T, V]) Aggregate[T, int] {
-	return Aggregate[T, int]{f.Column(), func(_ []T, indices []int) int { return len(indices) }, cmp.Compare[int]}
+	return Aggregate[T, int]{f.id, func(_ []T, indices []int) int { return len(indices) }, cmp.Compare[int]}
 }
 
 // Sum accumulates in the field's type and panics on integer overflow.
 func Sum[T any, V Number](f Field[T, V]) Aggregate[T, V] {
-	return Aggregate[T, V]{f.Column(), func(data []T, indices []int) V {
+	return Aggregate[T, V]{f.id, func(data []T, indices []int) V {
 		var sum V
 		for _, i := range indices {
 			v := f.get(data[i])
@@ -61,7 +60,7 @@ func Sum[T any, V Number](f Field[T, V]) Aggregate[T, V] {
 
 // Avg averages original values in float64, weighting each leaf equally.
 func Avg[T any, V Number](f Field[T, V]) Aggregate[T, float64] {
-	return Aggregate[T, float64]{f.Column(), func(data []T, indices []int) float64 {
+	return Aggregate[T, float64]{f.id, func(data []T, indices []int) float64 {
 		var sum float64
 		for _, i := range indices {
 			sum += float64(f.get(data[i]))
@@ -77,7 +76,7 @@ func Min[T, V any](f Field[T, V]) Aggregate[T, V] { return extreme(f, false) }
 func Max[T, V any](f Field[T, V]) Aggregate[T, V] { return extreme(f, true) }
 
 func extreme[T, V any](f Field[T, V], maximum bool) Aggregate[T, V] {
-	return Aggregate[T, V]{f.Column(), func(data []T, indices []int) V {
+	return Aggregate[T, V]{f.id, func(data []T, indices []int) V {
 		result := f.get(data[indices[0]])
 		for _, i := range indices[1:] {
 			v := f.get(data[i])

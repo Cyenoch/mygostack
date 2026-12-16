@@ -1,17 +1,49 @@
 package table_test
 
 import (
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/Cyenoch/mygostack/table"
 	"github.com/egoist/mygo/ui"
 )
 
+func TestFormattedSearchAndNumericGroupOrder(t *testing.T) {
+	data := []item{{"1", "", 20}, {"2", "", 2}, {"3", "", 3}}
+	col := cost.Column(table.GroupKey(cost, strconv.Itoa), table.SearchText(cost, func(v int) string {
+		return "USD " + strconv.Itoa(v)
+	}))
+	g := table.New(func() []item { return data }, item.key, []table.Column[item]{col},
+		table.GlobalFilter(), table.Grouping(cost), table.Expanding(), table.Sorting(), table.GroupThenSort())
+	g.SetGlobalFilter("usd 2")
+	g.SortBy().Set([]ui.SortOrder{{Column: cost.ID()}})
+	if rows := g.Rows(); len(rows) != 2 || rows[0].GroupKey() != "2" || rows[1].GroupKey() != "20" {
+		t.Fatal("expected numeric group order after formatted search", rows)
+	}
+}
+
+func TestSearchableGroupOrderedByCount(t *testing.T) {
+	data := []item{{"1", "Ax", 0}, {"2", "Cx", 0}, {"3", "AX", 0}, {"4", "Bx", 0}, {"5", "D", 0}}
+	col := team.Column(table.Searchable(team), table.GroupKey(team, strings.ToUpper), table.Count(team))
+	g := table.New(func() []item { return data }, item.key, []table.Column[item]{col},
+		table.GlobalFilter(), table.Grouping(col), table.Sorting(), table.GroupThenSort())
+	g.SetGlobalFilter("x")
+	g.SortBy().Set([]ui.SortOrder{{Column: team.ID()}})
+	rows := g.Rows()
+	if len(rows) != 7 || rows[0].GroupKey() != "CX" || rows[2].GroupKey() != "BX" || rows[4].GroupKey() != "AX" {
+		t.Fatal("expected singleton groups in encounter order before AX", rows)
+	}
+	if rows[5].ID() != "3" || rows[6].ID() != "1" {
+		t.Fatal("expected leaves ordered by team", rows)
+	}
+}
+
 func TestGroupOrderAndExpansion(t *testing.T) {
 	data := []item{{"1", "A", 100}, {"2", "B", 3}, {"3", "B", 2}, {"4", "A", 1}}
 	sum := table.Sum(cost)
-	cols := []table.Column[item]{table.GroupKey(team, func(v string) string { return v }), sum.Column()}
-	features := []table.Feature{table.Grouping("team"), table.Sorting(), table.Expanding(), table.Pagination(3)}
+	cols := []table.Column[item]{team.Column(table.GroupKey(team, strings.ToUpper)), cost.Column(sum)}
+	features := []table.Feature{table.Grouping(team), table.Sorting(), table.Expanding(), table.Pagination(3)}
 	for _, aggregateFirst := range []bool{false, true} {
 		if aggregateFirst {
 			features = append(features, table.GroupThenSort())
@@ -85,7 +117,8 @@ func TestTreeSortsSiblingsByParentValue(t *testing.T) {
 
 func TestSearchWithinGroups(t *testing.T) {
 	data := []item{{"1", "North:East", 1}, {"2", "South", 2}, {"3", "North", 3}}
-	g := table.New(func() []item { return data }, item.key, []table.Column[item]{table.Searchable(team)}, table.GlobalFilter(), table.Grouping("team"), table.Expanding())
+	col := team.Column(table.Searchable(team), table.GroupKey(team, func(v string) string { return v }))
+	g := table.New(func() []item { return data }, item.key, []table.Column[item]{col}, table.GlobalFilter(), table.Grouping(team), table.Expanding())
 	g.SetGlobalFilter("north")
 	if rows := g.Rows(); len(rows) != 2 || rows[0].GroupKey() != "North:East" || rows[1].GroupKey() != "North" {
 		t.Fatal(rows)

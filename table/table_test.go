@@ -5,6 +5,7 @@ import (
 	"math"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/Cyenoch/mygostack/table"
@@ -21,7 +22,7 @@ func (r item) key() string { return r.id }
 func TestFacets(t *testing.T) {
 	rows := []item{{"Anna", "A", 1}, {"Ben", "B", 2}, {"Amy", "B", 3}, {"Anna2", "A", 4}}
 	name := table.Ordered("name", item.key)
-	g := table.New(func() []item { return rows }, item.key, append(columns, table.Searchable(name)), table.Filtering(), table.GlobalFilter(), table.Faceting(), table.Pagination(1))
+	g := table.New(func() []item { return rows }, item.key, append(columns, name.Column(table.Searchable(name))), table.Filtering(), table.GlobalFilter(), table.Faceting(), table.Pagination(1))
 	g.SetGlobalFilter(" A ")
 	g.SetFilters(table.Contains(team, "A"), cost.Range(1, 3))
 	facet := table.Facet(g, team)
@@ -73,6 +74,32 @@ func TestManualAndSearch(t *testing.T) {
 var team = table.Ordered("team", func(r item) string { return r.team })
 var cost = table.Ordered("cost", func(r item) int { return r.cost })
 var columns = []table.Column[item]{team.Column(), cost.Column()}
+
+func TestInvalidColumnOptions(t *testing.T) {
+	for name, build := range map[string]func(){
+		"wrong search field":   func() { team.Column(table.SearchText(cost, strconv.Itoa)) },
+		"wrong grouping field": func() { team.Column(table.GroupKey(cost, strconv.Itoa)) },
+		"wrong aggregate":      func() { team.Column(table.Sum(cost)) },
+		"nil search":           func() { team.Column(table.SearchText(team, nil)) },
+		"nil grouping":         func() { team.Column(table.GroupKey(team, nil)) },
+		"duplicate search":     func() { team.Column(table.Searchable(team), table.SearchText(team, strings.ToUpper)) },
+		"duplicate grouping":   func() { team.Column(table.GroupKey(team, strings.ToLower), table.GroupKey(team, strings.ToUpper)) },
+		"duplicate aggregate":  func() { team.Column(table.Count(team), table.Min(team)) },
+		"missing group key": func() {
+			cols := []table.Column[item]{team.Column(table.Searchable(team))}
+			table.New(func() []item { return nil }, item.key, cols, table.Grouping(team))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				if msg, _ := recover().(string); !strings.Contains(msg, "team") {
+					t.Fatalf("expected panic identifying team column, got %q", msg)
+				}
+			}()
+			build()
+		})
+	}
+}
 
 func records(n int) []item {
 	rows := make([]item, n)

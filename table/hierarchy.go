@@ -8,24 +8,30 @@ import (
 )
 
 // GroupKey defines a stable, unique representation of each grouping value.
-func GroupKey[T, V any](f Field[T, V], encode func(V) string) Column[T] {
+func GroupKey[T, V any](f Field[T, V], encode func(V) string) ColumnOption[T] {
 	if encode == nil {
 		panic("table: missing grouping key for " + f.id)
 	}
-	c := f.Column()
-	c.group = func(v T) string { return encode(f.get(v)) }
-	return c
+	return columnOption[T](func(c *Column[T]) {
+		c.checkOption(f.id, "grouping key", c.group != nil)
+		c.group = func(v T) string { return encode(f.get(v)) }
+	})
 }
 
 // Grouping groups leaves in encounter order, from outermost column to innermost.
 // Row IDs starting with "\x00group:" are reserved for group paths.
-func Grouping(first string, rest ...string) Feature {
-	ids := append([]string{first}, rest...)
+func Grouping(first ColumnRef, rest ...ColumnRef) Feature {
+	ids := make([]string, 1+len(rest))
+	ids[0] = columnID(first)
+	for i, column := range rest {
+		ids[i+1] = columnID(column)
+	}
 	return func(c *config) { c.groups = ids }
 }
 
-// GroupThenSort orders sibling groups by aggregates or grouping fields and
-// sorts leaves within their parents. Equal groups keep encounter order.
+// GroupThenSort orders sibling groups by aggregate, falling back to the
+// grouping field when it has no aggregate. Leaves sort within their parents.
+// Equal groups keep encounter order.
 func GroupThenSort() Feature { return func(c *config) { c.groupFirst = true } }
 
 // Tree connects a flat snapshot by parent ID. Roots have an empty parent ID.
@@ -208,10 +214,10 @@ func (g *Table[T]) sortSiblings(m *model[T]) *model[T] {
 			}
 			left, right := m.forest.groups[x], m.forest.groups[y]
 			var d int
-			if g.config.groups[left.depth] == o.Column {
-				d = g.columns[o.Column].compare(m.data[left.leaves[0]], m.data[right.leaves[0]])
-			} else if comparisons[i] != nil {
+			if comparisons[i] != nil {
 				d = comparisons[i](x, y)
+			} else if g.config.groups[left.depth] == o.Column {
+				d = g.columns[o.Column].compare(m.data[left.leaves[0]], m.data[right.leaves[0]])
 			}
 			if d != 0 {
 				return d
