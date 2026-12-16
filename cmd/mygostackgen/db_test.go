@@ -87,8 +87,8 @@ func TestInvalidation(t *testing.T) {
         var list *store.Live[[]Todo]
         active:=view.NewSignal(true)
         w:=view.NewTester(func(){
-            detail=r.UseGetTodo(view.Current(),func() int64{return 7},active)
-            list=r.UseListTodos(view.Current())
+            detail=r.UseGetTodo(func() int64{return 7},store.LiveOptions{Active:active})
+            list=r.UseListTodos()
         },100,100)
         defer w.Close()
         step:=func(){synctest.Wait();w.Frame()}
@@ -145,14 +145,14 @@ type Store struct {
 	}
 	invalid(t, strings.Replace(prefix, "*sql.Tx", "*sql.DB", 1)+set+" `db:\"write,all\"`}", "13:", "WithTx")
 	invalid(t, prefix+get+" `db:\"read,row=todos\"`}\nvar StoreRepo int", "14:", "StoreRepo")
-	invalid(t, prefix+get+" `db:\"read,row=todos\"`}\ntype bool int", "14:", "bool")
 }
 
 func TestDBLocalNames(t *testing.T) {
 	dir := module(t)
 	write(t, dir, "store.go", `package demo
 import ("context"; "database/sql")
-type r int64
+type opts int64
+type r struct{ ID opts }
 type arg1 string
 type result int
 type Queries struct{}
@@ -162,9 +162,9 @@ func (*Queries) Update(context.Context,arg1)(result,error){return 1,nil}
 //mygostack:db
 type Store struct {
     Queries *Queries
-    Todos r `+"`db:\"table=todos\"`"+`
+    Todos opts `+"`db:\"table=todos\"`"+`
     Notes arg1 `+"`db:\"table=notes\"`"+`
-    Get func(context.Context,r)(string,error) `+"`db:\"read,row=todos\"`"+`
+    Get func(context.Context,r)(string,error) `+"`db:\"read,row=todos,key=ID\"`"+`
     Update func(context.Context,arg1)(result,error) `+"`db:\"write,row=notes\"`"+`
 }`)
 	testGenerated(t, dir, "store_mygostack_gen.go")

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -19,7 +21,7 @@ func TestPersistDebounceAndCleanup(t *testing.T) {
 	s := db.NewStore(b)
 	var a, c *ui.Signal[string]
 	w := ui.NewTester(func() {
-		a = db.Persist(s, "theme", "light", db.Debounce[string](time.Second))
+		a = db.Persist(s, "theme", "light", db.Debounce(time.Second))
 		c = db.Persist(s, "theme", "light")
 	}, 100, 100)
 	if err := s.Flush(ctx); err != nil {
@@ -128,7 +130,7 @@ func TestRetryFailedWrite(t *testing.T) {
 
 func TestMigrateThenDowngrade(t *testing.T) {
 	b := persist.NewMemory()
-	bind := func(opts ...db.Option[int]) (*db.Store, *ui.Tester, *ui.Signal[int]) {
+	bind := func(opts ...db.Option) (*db.Store, *ui.Tester, *ui.Signal[int]) {
 		s := db.NewStore(b)
 		var n *ui.Signal[int]
 		w := ui.NewTester(func() { n = db.Persist(s, "n", 0, opts...) }, 100, 100)
@@ -140,7 +142,7 @@ func TestMigrateThenDowngrade(t *testing.T) {
 	if err := s.Close(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	s, w, n = bind(db.Migrate[int](3, func(from int, p []byte) ([]byte, error) {
+	s, w, n = bind(db.Migrate(3, func(from int, p []byte) ([]byte, error) {
 		p[0]++
 		return p, nil
 	}))
@@ -257,6 +259,59 @@ func TestEditDuringLoadSurvivesTimeout(t *testing.T) {
 	}
 }
 
+func requirePanic(t *testing.T, fn func(), parts ...string) {
+	t.Helper()
+	defer func() {
+		p := recover()
+		if p == nil {
+			t.Fatalf("expected panic containing %q", parts)
+		}
+		for _, part := range parts {
+			if !strings.Contains(fmt.Sprint(p), part) {
+				t.Fatalf("panic %q missing %q", p, part)
+			}
+		}
+	}()
+	fn()
+}
+
+func TestPersistIncompleteCodec(t *testing.T) {
+	requirePanic(t, func() { db.Codec(func(string) ([]byte, error) { return nil, nil }, nil) }, "codec")
+	requirePanic(t, func() { db.Equal(strings.EqualFold).Codec(nil, func([]byte) (string, error) { return "", nil }) }, "codec")
+}
+
+func TestPersistPreferenceChains(t *testing.T) {
+	encode := func(s string) ([]byte, error) { return []byte(s), nil }
+	decode := func(p []byte) (string, error) { return string(p), nil }
+	b := persist.NewMemory()
+	for i, pref := range []db.Preference[string]{
+		db.Codec(encode, decode).Equal(strings.EqualFold),
+		db.Equal(strings.EqualFold).Codec(encode, decode),
+	} {
+		s := db.NewStore(b)
+		var value *ui.Signal[string]
+		w := ui.NewTester(func() {
+			value = pref.Persist(s, "theme", "light", db.Debounce(time.Hour))
+		}, 100, 100)
+		if err := s.Flush(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		w.Frame()
+		if i == 0 {
+			value.Set("dark")
+		}
+		value.Set("DARK")
+		if value.Peek() != "dark" {
+			t.Fatal(value.Peek())
+		}
+		w.Close()
+		checkUI(t, w)
+		if err := s.Close(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestInvalidCodecOutputPreservesLastGoodValue(t *testing.T) {
 	b := persist.NewMemory()
 	s := db.NewStore(b)
@@ -268,7 +323,7 @@ func TestInvalidCodecOutputPreservesLastGoodValue(t *testing.T) {
 		return string(v), nil
 	})
 	var sig *ui.Signal[string]
-	w := ui.NewTester(func() { sig = db.Persist(s, "key", "fallback", codec) }, 100, 100)
+	w := ui.NewTester(func() { sig = codec.Persist(s, "key", "fallback") }, 100, 100)
 	sig.Set("valid")
 	w.Frame()
 	if err := s.Flush(t.Context()); err != nil {
@@ -293,7 +348,7 @@ func TestContinuousEditsHaveBoundedDelay(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := persist.OpenMemory()
 		var sig *ui.Signal[int]
-		w := ui.NewTester(func() { sig = db.Persist(s, "n", 0, db.Debounce[int](time.Second)) }, 100, 100)
+		w := ui.NewTester(func() { sig = db.Persist(s, "n", 0, db.Debounce(time.Second)) }, 100, 100)
 		synctest.Wait()
 		for i := 1; i <= 10; i++ {
 			sig.Set(i)

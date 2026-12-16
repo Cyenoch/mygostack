@@ -29,7 +29,10 @@ type Batch[K comparable, T any] struct {
 // NewCollection takes a stable key extractor. Concurrent writes may call it
 // concurrently. An extraction panic aborts the entire batch before mutation.
 func NewCollection[K comparable, T any](key func(T) K) *Collection[K, T] {
-	return &Collection[K, T]{data: Batch[K, T]{key: key, index: make(map[K]int)}}
+	return &Collection[K, T]{
+		data: Batch[K, T]{key: key, index: make(map[K]int)},
+		hub:  Hub{keys: map[string]any{"": keyTag[K]{}}},
+	}
 }
 func (c *Collection[K, T]) Hub() *Hub       { return &c.hub }
 func (c *Collection[K, T]) Table() Table[K] { return Table[K]{} }

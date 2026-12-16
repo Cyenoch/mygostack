@@ -86,15 +86,32 @@ func (l *Live[T]) Optimistic(apply func(T) T) (finish func(error), err error) {
 	}, nil
 }
 
+// LiveOptions configures a live query on the current window.
+type LiveOptions struct {
+	Active    ui.Reader[bool] // Nil keeps the query active.
+	UIContext *ui.Context     // Defaults to ui.Current() and must match it.
+}
+
 // UseLive follows a reactive key and an optional route activity reader. Run
 // executes on a goroutine and must only use immutable inputs. The dependency
 // must cover every write that can affect the result, including missing rows.
-func UseLive[K comparable, T any](win *ui.Context, hub *Hub, key func() K, dep func(K) Dependency, run func(context.Context, K) (T, error), active ...ui.Reader[bool]) *Live[T] {
+func UseLive[K comparable, T any](hub *Hub, key func() K, dep func(K) Dependency, run func(context.Context, K) (T, error), opts ...LiveOptions) *Live[T] {
+	if len(opts) > 1 {
+		panic("db: UseLive accepts at most one LiveOptions")
+	}
+	win := ui.Current()
+	var active ui.Reader[bool]
+	if len(opts) == 1 {
+		if c := opts[0].UIContext; c != nil && c != win {
+			panic("db: UseLive UIContext must match the current window")
+		}
+		active = opts[0].Active
+	}
 	type selection struct {
 		key    K
 		active bool
 	}
-	selected := ui.NewMemo(func() selection { return selection{key(), len(active) == 0 || active[0].Get()} })
+	selected := ui.NewMemo(func() selection { return selection{key(), active == nil || active.Get()} })
 	l := &Live[T]{signal: ui.NewSignalFunc(Result[T]{}, nil).OwnedWrite()}
 	var detach func()
 	ui.Watch(selected.Get, func(sel, prev selection) {

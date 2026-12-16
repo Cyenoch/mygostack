@@ -38,7 +38,7 @@ func TestLiveTodo(t *testing.T) {
 	var live *db.Live[Todo]
 	var reads atomic.Int64
 	w := ui.NewTester(func() {
-		live = db.UseLive(ui.Current(), &repo.Hub, key.Get, Todos.Row, func(ctx context.Context, id int64) (Todo, error) {
+		live = db.UseLive(&repo.Hub, key.Get, Todos.Row, func(ctx context.Context, id int64) (Todo, error) {
 			reads.Add(1)
 			return repo.GetTodo(ctx, id)
 		})
@@ -121,6 +121,17 @@ func TestConcurrentRename(t *testing.T) {
 	}
 	if v, err := a.GetTodo(t.Context(), 1); err != nil || v.Revision != 2 {
 		t.Fatal(v, err)
+	}
+}
+
+func TestMismatchedTableKeyRollsBackInsert(t *testing.T) {
+	repo := openTest(t, filepath.Join(t.TempDir(), "todos.sqlite"))
+	defer repo.Hub.Subscribe(db.NewTable[int]("todos").All(), func() { t.Fatal("uncommitted insert published") })()
+	if err := repo.Create(t.Context(), 1, "conflicting key"); err == nil {
+		t.Fatal("insert accepted with mismatched table key")
+	}
+	if _, err := repo.GetTodo(t.Context(), 1); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal("expected rollback", err)
 	}
 }
 

@@ -71,61 +71,77 @@ func (f format) read(data []byte) (r record, migrated bool, err error) {
 	return r, migrated, f.validate(r.Payload)
 }
 
-type options[T any] struct {
+type persistConfig struct {
 	format
-	equal  func(T, T) bool
-	encode func(T) ([]byte, error)
-	decode func([]byte) (T, error)
-	delay  time.Duration
+	delay time.Duration
 }
 
 // Option configures a preference. Bind each key with the same type and schema.
-type Option[T any] func(*options[T])
+type Option func(*persistConfig)
+
+// Preference configures how values are compared and stored. Its zero value
+// uses JSON and compares encoded bytes.
+type Preference[T any] struct {
+	equal  func(T, T) bool
+	encode func(T) ([]byte, error)
+	decode func([]byte) (T, error)
+}
 
 // Equal controls signal equality. Values must be immutable snapshots.
-func Equal[T any](equal func(T, T) bool) Option[T] { return func(o *options[T]) { o.equal = equal } }
+func Equal[T any](equal func(T, T) bool) Preference[T] { return Preference[T]{}.Equal(equal) }
+
+// Equal returns a copy with the supplied equality function.
+func (p Preference[T]) Equal(equal func(T, T) bool) Preference[T] {
+	p.equal = equal
+	return p
+}
 
 // Codec replaces JSON. Functions must be deterministic, concurrency-safe and
 // treat input bytes as immutable. Decode also validates incoming values.
-func Codec[T any](encode func(T) ([]byte, error), decode func([]byte) (T, error)) Option[T] {
-	return func(o *options[T]) { o.encode = encode; o.decode = decode }
+func Codec[T any](encode func(T) ([]byte, error), decode func([]byte) (T, error)) Preference[T] {
+	return Preference[T]{}.Codec(encode, decode)
+}
+
+// Codec returns a copy with the supplied encoder and decoder.
+func (p Preference[T]) Codec(encode func(T) ([]byte, error), decode func([]byte) (T, error)) Preference[T] {
+	if (encode == nil) != (decode == nil) {
+		panic("db: codec requires both encode and decode")
+	}
+	p.encode, p.decode = encode, decode
+	return p
 }
 
 // Migrate advances one schema at a time from the stored version to target.
 // New records default to schema 1. Use nil for step to reject older versions.
-func Migrate[T any](target int, step func(from int, payload []byte) ([]byte, error)) Option[T] {
+func Migrate(target int, step func(from int, payload []byte) ([]byte, error)) Option {
 	if target < 1 {
 		panic("db: schema must be positive")
 	}
-	return func(o *options[T]) { o.schema = target; o.migrate = step }
+	return func(o *persistConfig) { o.schema = target; o.migrate = step }
 }
 
 // Debounce delays writes until the last change settles, up to four intervals.
-func Debounce[T any](delay time.Duration) Option[T] { return func(o *options[T]) { o.delay = delay } }
+func Debounce(delay time.Duration) Option { return func(o *persistConfig) { o.delay = delay } }
 
-func configure[T any](opts []Option[T]) options[T] {
-	o := options[T]{
-		format: format{schema: 1},
-		encode: func(v T) ([]byte, error) { return json.Marshal(v) },
-		decode: func(p []byte) (T, error) {
+func (p Preference[T]) withDefaults() Preference[T] {
+	if p.encode == nil {
+		p.encode = func(v T) ([]byte, error) { return json.Marshal(v) }
+		p.decode = func(data []byte) (T, error) {
 			var v T
-			err := json.Unmarshal(p, &v)
+			err := json.Unmarshal(data, &v)
 			return v, err
-		},
+		}
 	}
-	for _, apply := range opts {
-		apply(&o)
-	}
-	o.validate = func(p []byte) error { _, err := o.decode(p); return err }
-	if o.equal == nil {
-		o.equal = func(a, b T) bool {
-			x, err := o.encode(a)
+	if p.equal == nil {
+		encode := p.encode
+		p.equal = func(a, b T) bool {
+			x, err := encode(a)
 			if err != nil {
 				return false
 			}
-			y, err := o.encode(b)
+			y, err := encode(b)
 			return err == nil && bytes.Equal(x, y)
 		}
 	}
-	return o
+	return p
 }

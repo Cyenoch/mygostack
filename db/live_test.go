@@ -17,18 +17,35 @@ func checkUI(t *testing.T, w *ui.Tester) {
 	}
 }
 
-func TestLiveRechecksBeforePosting(t *testing.T) {
+func TestUseLiveChecksOptionsBeforeReadingKey(t *testing.T) {
+	var foreign *ui.Context
+	other := ui.NewTester(func() { foreign = ui.Current() }, 100, 100)
+	defer other.Close()
+	w := ui.NewTester(func() {
+		use := func(opts ...db.LiveOptions) {
+			db.UseLive(new(db.Hub), func() int { panic("read key") }, db.Table[int]{}.Row,
+				func(context.Context, int) (int, error) { return 0, nil }, opts...)
+		}
+		requirePanic(t, func() { use(db.LiveOptions{}, db.LiveOptions{}) }, "at most one LiveOptions")
+		requirePanic(t, func() { use(db.LiveOptions{UIContext: foreign}) }, "UIContext")
+	}, 100, 100)
+	w.Close()
+	checkUI(t, w)
+	checkUI(t, other)
+}
+
+func TestUseLiveRechecksBeforePosting(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := db.NewCollection(func(v item) int { return v.ID })
 		key, active := ui.NewSignal(1), ui.NewSignal(true)
 		var live *db.Live[item]
 		reads := 0
 		w := ui.NewTester(func() {
-			live = db.UseLive(ui.Current(), c.Hub(), key.Get, c.Table().Row, func(ctx context.Context, k int) (item, error) {
+			live = db.UseLive(c.Hub(), key.Get, c.Table().Row, func(ctx context.Context, k int) (item, error) {
 				reads++
 				v, _ := c.Get(k)
 				return v, nil
-			}, active)
+			}, db.LiveOptions{Active: active})
 		}, 100, 100)
 		step := func() { synctest.Wait(); w.Frame() }
 		synctest.Wait()
@@ -72,7 +89,7 @@ func TestLiveRechecksBeforePosting(t *testing.T) {
 	})
 }
 
-func TestLiveSwitchBackDropsFirstGeneration(t *testing.T) {
+func TestUseLiveSwitchBackDropsFirstGeneration(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		key := ui.NewSignal(1)
 		hub := new(db.Hub)
@@ -81,14 +98,14 @@ func TestLiveSwitchBackDropsFirstGeneration(t *testing.T) {
 		release := make(chan struct{})
 		calls := 0
 		w := ui.NewTester(func() {
-			live = db.UseLive(ui.Current(), hub, key.Get, table.Row, func(ctx context.Context, k int) (int, error) {
+			live = db.UseLive(hub, key.Get, table.Row, func(ctx context.Context, k int) (int, error) {
 				calls++
 				if calls == 1 {
 					<-release
 					return 1, nil
 				}
 				return 10 * k, nil
-			})
+			}, db.LiveOptions{UIContext: ui.Current()})
 		}, 100, 100)
 		synctest.Wait()
 		key.Set(2)
@@ -109,7 +126,7 @@ func TestLiveSwitchBackDropsFirstGeneration(t *testing.T) {
 	})
 }
 
-func TestLiveRefreshRetriesCommittedRead(t *testing.T) {
+func TestUseLiveRefreshRetriesCommittedRead(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		key := ui.NewSignal(1)
 		c := db.NewCollection(func(int) int { return 1 })
@@ -118,7 +135,7 @@ func TestLiveRefreshRetriesCommittedRead(t *testing.T) {
 		var live *db.Live[int]
 		var readErr error
 		w := ui.NewTester(func() {
-			live = db.UseLive(ui.Current(), c.Hub(), key.Get, c.Table().Row, func(_ context.Context, k int) (int, error) {
+			live = db.UseLive(c.Hub(), key.Get, c.Table().Row, func(_ context.Context, k int) (int, error) {
 				v, _ := c.Get(k)
 				return v, readErr
 			})

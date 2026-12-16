@@ -81,11 +81,6 @@ func New%[1]s(pool *%[2]s.DB,q *Queries,hub *%[3]s.Hub) *%[1]s {
 
 `, name, r.sql, r.db)
 	for _, f := range methods {
-		if strings.HasPrefix(f.tags["db"], "read,") {
-			if err := o.declare(m, "bool"); err != nil {
-				return err
-			}
-		}
 		decl, _, _ := types.LookupFieldOrMethod(st, false, o.pkg, f.name)
 		if err := r.method(f, decl.Type()); err != nil {
 			return fmt.Errorf("%s: %s: %w", f.pos, f.name, err)
@@ -206,9 +201,8 @@ func (r *repository) dependency(scope []string, args *types.Tuple, read bool) (d
 }
 
 func (r *repository) read(name string, params []string, result string, dep dependency) {
-	ui := r.use("github.com/egoist/mygo/ui")
 	key, typ, source := "", "struct{}", "func() struct{} {return struct{}{}}"
-	recv, win, active := r.available("r"), r.available("win"), r.available("active")
+	recv, opts := r.available("r"), r.available("opts")
 	run := recv + ".queries." + name
 	if len(params) == 1 {
 		typ = params[0]
@@ -218,8 +212,8 @@ func (r *repository) read(name string, params []string, result string, dep depen
 		ctx := r.available("ctx")
 		run = fmt.Sprintf("func(%s %s.Context,_ struct{})(%s,error){return %s(%s)}", ctx, r.use("context"), result, run, ctx)
 	}
-	r.printf("func (%s *%s) Use%s(%s *%s.Context,%s %s ...%s.Reader[bool]) *%s.Live[%s] {\n", recv, r.name, name, win, ui, key, active, ui, r.db, result)
-	r.printf("return %s.UseLive(%s,%s.hub,%s,func(%s %s) %s.Dependency {return %s}, %s,%s...)\n}\n\n", r.db, win, recv, source, dep.arg, typ, r.db, dep.expr, run, active)
+	r.printf("func (%s *%s) Use%s(%s %s ...%s.LiveOptions) *%s.Live[%s] {\n", recv, r.name, name, key, opts, r.db, r.db, result)
+	r.printf("return %s.UseLive(%s.hub,%s,func(%s %s) %s.Dependency {return %s}, %s,%s...)\n}\n\n", r.db, recv, source, dep.arg, typ, r.db, dep.expr, run, opts)
 }
 
 func (r *repository) write(name string, params []string, resultType string, dep dependency) {

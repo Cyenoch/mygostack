@@ -61,21 +61,25 @@ type pending struct {
 	due     bool
 }
 
-type listener struct{ post func(*record) }
+type statusListener struct{ post func(Status, uint64) }
 
 type entry struct {
-	store     *Store
-	key       string
-	format    format
-	mu        sync.Mutex
-	status    Status
-	current   *record // Identity guards queued UI posts. Nil means the initial read is pending.
-	raw       []byte
-	next      *pending
-	reload    bool
-	done      chan struct{}
-	listeners map[*listener]struct{}
-	stop      func()
+	store      *Store
+	key        string
+	format     format
+	mu         sync.Mutex
+	status     Status
+	current    *record // Identity guards queued UI posts. Nil means the initial read is pending.
+	raw        []byte
+	next       *pending
+	reload     bool
+	done       chan struct{}
+	delivering chan struct{}
+	listeners  map[*listener]struct{}
+	observers  map[*statusListener]struct{}
+	version    uint64
+	posts      []func()
+	stop       func()
 }
 
 // Status returns Loading for keys that have never been bound.
@@ -116,6 +120,37 @@ func (e *entry) transition(state State, err error) {
 		err = fmt.Errorf("db: key %q: %w", e.key, err)
 	}
 	e.status = Status{transition(e.status.State, state), e.status.Revision, err}
+	e.publishStatus()
+}
+
+// A completed read can update the cache after the last watch has stopped.
+// Only a bound key can report that cache as current to live observers.
+func (e *entry) observedStatus() Status {
+	status := e.status
+	if status.State == Ready && len(e.listeners) == 0 {
+		status.State = Loading
+	}
+	return status
+}
+
+func (e *entry) publishStatus() {
+	if len(e.observers) != 0 {
+		e.version++
+		status, version := e.observedStatus(), e.version
+		for l := range e.observers {
+			e.posts = append(e.posts, func() { l.post(status, version) })
+		}
+	}
+}
+
+// Capture recipients under the entry lock, then post in value-before-status order.
+func (e *entry) unlockAndPost() {
+	posts := e.posts
+	e.posts = nil
+	e.mu.Unlock()
+	for _, post := range posts {
+		post()
+	}
 }
 
 // All worker decisions and snapshot changes run under the entry lock. The
@@ -129,7 +164,26 @@ func (e *entry) start() {
 }
 func (e *entry) drain(ctx context.Context) {
 	e.mu.Lock()
-	defer func() { close(e.done); e.done = nil; e.mu.Unlock() }()
+	// A new edit can start the next worker as the previous worker posts.
+	// Keep the value and status posts ordered across that handoff.
+	if previous := e.delivering; previous != nil {
+		e.mu.Unlock()
+		<-previous
+		e.mu.Lock()
+	}
+	defer func() {
+		if len(e.posts) > 0 {
+			e.delivering, e.done = e.done, nil
+			e.unlockAndPost()
+			e.mu.Lock()
+			close(e.delivering)
+			e.delivering = nil
+		} else {
+			close(e.done)
+			e.done = nil
+		}
+		e.mu.Unlock()
+	}()
 	for {
 		switch {
 		case e.reload:
@@ -154,7 +208,7 @@ func (e *entry) drain(ctx context.Context) {
 	}
 }
 func (e *entry) load(ctx context.Context) bool {
-	e.mu.Unlock()
+	e.unlockAndPost()
 	data, err := e.store.backend.Load(ctx, e.key)
 	e.mu.Lock()
 	if err != nil {
@@ -204,7 +258,7 @@ func (e *entry) accept(raw []byte, r record) {
 	e.status.Revision = r.Revision
 	if e.next == nil {
 		for l := range e.listeners {
-			l.post(e.current)
+			e.posts = append(e.posts, func() { l.post(&r) })
 		}
 	}
 }
@@ -215,7 +269,7 @@ func (e *entry) save(p *pending) bool {
 	}
 	e.transition(Saving, nil)
 	r := record{Schema: e.format.schema, Revision: e.status.Revision + 1, Writer: e.store.writer, Payload: p.payload}
-	e.mu.Unlock()
+	e.unlockAndPost()
 	data, err := r.encode()
 	if err == nil {
 		err = e.format.validate(r.Payload)
@@ -254,13 +308,21 @@ func (e *entry) save(p *pending) bool {
 
 func (e *entry) changed() {
 	e.mu.Lock()
-	defer e.mu.Unlock()
+	defer e.unlockAndPost()
+	e.invalidate()
+}
+
+// Revoke queued Ready snapshots before the worker can begin revalidation.
+func (e *entry) invalidate() {
+	if e.status.State == Ready {
+		e.transition(Loading, nil)
+	}
 	e.reload = true
 	e.start()
 }
 func (e *entry) queue(p *pending, immediate bool) {
 	e.mu.Lock()
-	defer e.mu.Unlock()
+	defer e.unlockAndPost()
 	if e.status.State == Blocked {
 		return
 	}
@@ -305,6 +367,9 @@ func (s *Store) Flush(ctx context.Context) error {
 			e.start()
 		}
 		done := e.done
+		if done == nil {
+			done = e.delivering
+		}
 		e.mu.Unlock()
 		if done != nil {
 			select {
@@ -372,7 +437,7 @@ func (s *Store) Reset(ctx context.Context, key string) error {
 	e.current = nil
 	e.status.Revision = 0
 	e.transition(Loading, nil)
-	e.mu.Unlock()
+	e.unlockAndPost()
 	e.drain(ctx)
 	return s.Status(key).Err
 }
