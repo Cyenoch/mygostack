@@ -29,7 +29,7 @@
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/preview-dark.png" />
       <source media="(prefers-color-scheme: light)" srcset="./docs/assets/preview-light.png" />
-      <img alt="MyGo Stack interactive documentation and 11 live playgrounds in Light and Dark themes" src="./docs/assets/preview-light.png" width="100%" />
+      <img alt="MyGo Stack interactive documentation and 12 live playgrounds in Light and Dark themes" src="./docs/assets/preview-light.png" width="100%" />
     </picture>
   </a>
 </p>
@@ -39,16 +39,16 @@
 ## Install
 
 ```sh
-go get github.com/Cyenoch/mygostack@v0.4.0
+go get github.com/Cyenoch/mygostack@v0.5.0
 ```
 
 Requires Go `1.27.3+` and [`github.com/egoist/mygo`](https://github.com/egoist/mygo) (`v1.0.0-beta.13+`).
 
 ## Architecture & Ecosystem
 
-- **Zero Reflection** — Zero `reflect` or `regexp` imports across all 11 packages; pointer lenses and Go generics keep code static and AOT/WASM-friendly.
-- **Zero Cross-Package Imports** — All 11 top-level packages depend only on `egoist/mygo` and the Go standard library; adopt a single package or the full stack.
-- **Zero-Alloc Hot Paths** — `0 B/op` steady-state execution across `fuzzy`, `selection`, `fsm`, `form`, `action`, `pace`, and `db` lookups/publishes.
+- **Zero Reflection** — Zero `reflect` or `regexp` imports across all 12 packages; pointer lenses and Go generics keep code static and AOT/WASM-friendly.
+- **Zero Cross-Package Imports** — All 12 top-level packages depend only on `egoist/mygo` and the Go standard library; adopt a single package or the full stack.
+- **Zero-Alloc Hot Paths** — `0 B/op` steady-state execution across `ai`, `fuzzy`, `selection`, `fsm`, `form`, `action`, `pace`, and `db` lookups/publishes.
 - **Works Anywhere** — Build headless logic directly on native `MyGo` or pair seamlessly with [`MyGo UI`](https://cyenoch.github.io/mygoui/) for desktop and `js/wasm`.
 
 | Layer | Project | Role |
@@ -60,7 +60,7 @@ Requires Go `1.27.3+` and [`github.com/egoist/mygo`](https://github.com/egoist/m
 
 ## Packages
 
-| Layer | Package | Import Path | Capabilities (`v0.4.0`) |
+| Layer | Package | Import Path | Capabilities (`v0.5.0`) |
 | :--- | :--- | :--- | :--- |
 | **Core Triad** | **[`router`](https://cyenoch.github.io/mygostack/#/packages/router)** | `github.com/Cyenoch/mygostack/router` | Pointer-projected `Path[P]` / `Search[S]`, `StrCSV` & `PreserveOrder`, `NavPhase` guards, `KeepAlive` hooks, `Link` preload |
 | **Core Triad** | **[`query`](https://cyenoch.github.io/mygostack/#/packages/query)** | `github.com/Cyenoch/mygostack/query` | Shared async cache, singleflight dedupe, `Tag` invalidation, 3-slot `View`, `UseMutation` with `SetDataRollback` |
@@ -73,7 +73,8 @@ Requires Go `1.27.3+` and [`github.com/egoist/mygo`](https://github.com/egoist/m
 | **Headless DX** | **[`fsm`](https://cyenoch.github.io/mygostack/#/packages/fsm)** | `github.com/Cyenoch/mygostack/fsm` | Typed enum FSM, state-scoped `context.Context`, `Machine.Run` workers, `After` timers, `Gen` guards, `Mermaid` |
 | **Headless DX** | **[`history`](https://cyenoch.github.io/mygostack/#/packages/history)** | `github.com/Cyenoch/mygostack/history` | Snapshot `Stack[S]` & `Commands` undo/redo, monotonic `DirtySignal`, merge windows, rollback transactions |
 | **Headless DX** | **[`pace`](https://cyenoch.github.io/mygostack/#/packages/pace)** | `github.com/Cyenoch/mygostack/pace` | `Debouncer`, `Throttler` (`TriggerNow`), `RateLimiter`, `AsyncQueuer`, `Batcher`, deterministic `ContextClock` |
-| **Codegen** | **[`cmd/mygostackgen`](https://cyenoch.github.io/mygostack/#/codegen)** | `github.com/Cyenoch/mygostack/cmd/mygostackgen` | Optional `go generate` for forms, routes, search codecs, tables, FSMs, actions & `sqlc` repos (zero runtime/WASM cost) |
+| **Headless DX** | **[`ai`](https://cyenoch.github.io/mygostack/#/packages/ai)** | `github.com/Cyenoch/mygostack/ai` | 7-state `ChatPhase` FSM, `iter.Seq2`, zero-dep `io.Reader` `ReadSSE`/`ReadNDJSON`, Two-Lane 120fps `CommittedRefs` + `ActiveSlots`, `DefineTool[In, Out]` + human approval, `UseStructured[T]` |
+| **Codegen** | **[`cmd/mygostackgen`](https://cyenoch.github.io/mygostack/#/codegen)** | `github.com/Cyenoch/mygostack/cmd/mygostackgen` | Optional `go generate` for forms, routes, search codecs, tables, FSMs, actions, `//mygostack:tool` & `sqlc` repos (zero runtime/WASM cost) |
 
 <p align="center">
   <a href="https://cyenoch.github.io/mygostack/#/packages/table">
@@ -622,7 +623,79 @@ func editorControls(initial string, searchAPI func(context.Context, string) ([]s
 </details>
 
 <details>
-<summary><strong><code>cmd/mygostackgen</code></strong> — Optional zero-runtime-cost codegen for forms, routes, search, tables, FSMs, actions &amp; <code>sqlc</code></summary>
+<summary><strong><code>ai</code></strong> — 7-state <code>ChatPhase</code> FSM, zero-dep <code>ReadSSE</code>/<code>ReadNDJSON</code>, Two-Lane 120fps streaming, <code>DefineTool</code> approvals, <code>UseStructured</code> &amp; <code>//mygostack:tool</code></summary>
+
+```go
+package example
+
+import (
+	"context"
+	"io"
+	"iter"
+
+	"github.com/Cyenoch/mygostack/ai"
+	"github.com/egoist/mygo/ui"
+)
+
+//go:generate go tool mygostackgen
+
+// QueryLogs searches recent service logs by cluster.
+//mygostack:tool name=query_logs
+type QueryLogs struct {
+	Cluster string `json:"cluster" tool:"enum=prod-us|prod-eu|canary"`
+	Limit   int    `json:"limit,omitempty" tool:"desc=Maximum rows"`
+}
+
+type IncidentReport struct {
+	Summary string `json:"summary"`
+}
+
+func chatPanel(openStream func(context.Context, ai.Request) io.Reader, runQuery func(context.Context, QueryLogs) (string, error)) {
+	logsTool := ai.DefineTool(ai.ToolSpec[QueryLogs, string]{
+		Approval: ai.RequireApproval, // schema & name auto-discovered from //mygostack:tool
+		Execute:  runQuery,
+	})
+
+	chat := ai.UseChat(ai.TransportFunc(func(ctx context.Context, req ai.Request) iter.Seq2[ai.Event, error] {
+		return ai.DecodeSSEEvents(ai.ReadSSE(ctx, openStream(ctx, req)))
+	}), ai.SessionOptions{
+		Model: "hydrogen-4",
+		Tools: []ai.Tool{logsTool},
+	})
+	report := ai.UseStructured[IncidentReport](chat)
+
+	// Committed lane: 0 updates while tokens stream
+	ui.For(chat.CommittedRefs().Get, ai.MessageRef.Key, func(ref ai.MessageRef) {
+		if msg, ok := chat.Message(ref.ID); ok {
+			ui.Text(msg.Text())
+		}
+	})
+	// Active lane: frame-coalesced 120fps leaf updates
+	ui.Show(chat.HasActive, func() {
+		ui.For(chat.ActiveSlots().Get, ai.PartSlot.Key, func(slot ai.PartSlot) {
+			switch slot.Kind {
+			case ai.PartText:
+				ui.Text(chat.SlotText(slot.Index).Get)
+			case ai.PartToolCall:
+				tool := chat.SlotTool(slot.Index)
+				ui.Text(func() string { return tool.Get().ToolName })
+			}
+		})
+	})
+	ui.For(chat.PendingApprovals().Get, func(a ai.ApprovalRequest) string { return a.CallID }, func(a ai.ApprovalRequest) {
+		ui.Button("Approve " + a.ToolName).OnClick(func() { _ = chat.ApproveTool(a.CallID) })
+		ui.Button("Deny").OnClick(func() { _ = chat.DenyTool(a.CallID, "Rejected") })
+	})
+	ui.Show(func() bool { return report.Get().Phase == ai.StructuredReady }, func() {
+		ui.Text(func() string { return report.Get().Value.Summary })
+	})
+}
+```
+
+</details>
+
+<details>
+<summary><strong><code>cmd/mygostackgen</code></strong> — Optional zero-runtime-cost codegen for forms, routes, search, tables, FSMs, actions, AI tools &amp; <code>sqlc</code></summary>
 
 Register the generator as a Go tool once per module:
 
@@ -630,7 +703,7 @@ Register the generator as a Go tool once per module:
 go get -tool github.com/Cyenoch/mygostack/cmd/mygostackgen
 ```
 
-Add `//go:generate go tool mygostackgen` in your package and annotate types (`//mygostack:form`, `//mygostack:route`, `//mygostack:search`, `//mygostack:table`, `//mygostack:fsm`, `//mygostack:actions`, `//mygostack:db`):
+Add `//go:generate go tool mygostackgen` in your package and annotate types (`//mygostack:form`, `//mygostack:route`, `//mygostack:search`, `//mygostack:table`, `//mygostack:fsm`, `//mygostack:actions`, `//mygostack:tool`, `//mygostack:db`):
 
 ```go
 package store
@@ -665,7 +738,7 @@ type Store struct {
 
 ## Verified Performance
 
-Measured on `darwin/arm64` (**Apple M5 Pro**, Go `1.27.5`) across the `v0.3.0` benchmark suite:
+Measured on `darwin/arm64` (**Apple M5 Pro**, Go `1.27.5`) across the `v0.3.0` core and `v0.5.0` `ai` benchmark suites:
 
 | Package | Benchmark | Time / op | Bytes / op | Allocs / op |
 | :--- | :--- | ---: | ---: | ---: |
@@ -685,6 +758,9 @@ Measured on `darwin/arm64` (**Apple M5 Pro**, Go `1.27.5`) across the `v0.3.0` b
 | `db` | `BenchmarkCollection/Get10k` | 5.638 ns/op | 0 B/op | **0 allocs/op** |
 | `db` | `BenchmarkPublishRow` | 122.5 ns/op | 0 B/op | **0 allocs/op** |
 | `router` | `BenchmarkSearchDecode` | 52.85 ns/op | 96 B/op | 2 allocs/op |
+| `ai` | `BenchmarkIngestDeltaWarm` | 5.240 ns/op | 0 B/op | **0 allocs/op** |
+| `ai` | `BenchmarkStatusAndSlotHotRead` | 1.550 ns/op | 0 B/op | **0 allocs/op** |
+| `ai` | `BenchmarkStream1kTokensHeadless` | 16,051 ns/op | 4,928 B/op | 12 allocs/op |
 
 <details>
 <summary>Verification &amp; WASM hygiene commands</summary>
@@ -692,18 +768,18 @@ Measured on `darwin/arm64` (**Apple M5 Pro**, Go `1.27.5`) across the `v0.3.0` b
 ```sh
 go test -count=1 -race ./...
 go vet ./...
-GOOS=js GOARCH=wasm CGO_ENABLED=0 go build ./router ./query ./form ./db ./db/persist ./pace ./table ./action ./history ./fsm ./selection ./fuzzy
-GOOS=js GOARCH=wasm CGO_ENABLED=0 go list -deps ./router ./query ./form ./db ./db/persist ./pace ./table ./action ./history ./fsm ./selection ./fuzzy
-go test -run='^$' -bench=. -benchmem ./router ./query ./form ./db ./pace ./table ./action ./history ./fsm ./selection ./fuzzy
+GOOS=js GOARCH=wasm CGO_ENABLED=0 go build ./router ./query ./form ./db ./db/persist ./pace ./table ./action ./history ./fsm ./selection ./fuzzy ./ai
+GOOS=js GOARCH=wasm CGO_ENABLED=0 go list -deps ./router ./query ./form ./db ./db/persist ./pace ./table ./action ./history ./fsm ./selection ./fuzzy ./ai
+go test -run='^$' -bench=. -benchmem ./router ./query ./form ./db ./pace ./table ./action ./history ./fsm ./selection ./fuzzy ./ai
 ```
 
-`GOOS=js GOARCH=wasm CGO_ENABLED=0 go list -deps` across all 11 packages plus `db/persist` contains zero `modernc`, `ncruces`, `sqlc`, `database/sql`, `cmd/mygostackgen`, `go/ast`, or `regexp`.
+`GOOS=js GOARCH=wasm CGO_ENABLED=0 go list -deps` across all 12 packages plus `db/persist` contains zero `modernc`, `ncruces`, `sqlc`, `database/sql`, `cmd/mygostackgen`, `go/ast`, `net/http`, or `regexp`.
 
 </details>
 
 ## Interactive Site & Examples
 
-Run the standalone documentation site and all 11 live playgrounds locally:
+Run the standalone documentation site and all 12 live playgrounds locally:
 
 ```sh
 cd site && go run ./cmd/site
