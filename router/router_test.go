@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -2560,5 +2562,293 @@ func BenchmarkTypedLinkSelector(b *testing.B) {
 	for b.Loop() {
 		i = (i + 1) % 100
 		sig.Set(fmt.Sprintf("/item/%d", i))
+	}
+}
+
+func TestSearchCodecNormalizationCSVAndWriterOptions(t *testing.T) {
+	type iconSearch struct {
+		Query string
+		Cats  string
+		Tags  []string
+		Min   int
+		Max   int
+	}
+	isSlug := func(s string) bool {
+		if s == "" {
+			return false
+		}
+		for _, r := range s {
+			if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-') {
+				return false
+			}
+		}
+		return true
+	}
+	limit10 := func(s string) string {
+		s = strings.TrimSpace(s)
+		if len(s) > 10 {
+			return s[:10]
+		}
+		return s
+	}
+
+	codec := router.Search[iconSearch]().
+		StrNorm("q", func(s *iconSearch) *string { return &s.Query }, "", limit10).
+		StrCSV("cat", func(s *iconSearch) *string { return &s.Cats }, router.CSVOptions{
+			Trim:   true,
+			Sort:   true,
+			Dedupe: true,
+			Filter: isSlug,
+		}).
+		StringsCSV("tag", func(s *iconSearch) *[]string { return &s.Tags }, router.CSVOptions{
+			Trim:   true,
+			Dedupe: true,
+		}).
+		Int("min", func(s *iconSearch) *int { return &s.Min }, 0).
+		Int("max", func(s *iconSearch) *int { return &s.Max }, 0).
+		Transform(func(s iconSearch) iconSearch {
+			if s.Min > 0 && s.Max > 0 && s.Min > s.Max {
+				s.Min, s.Max = s.Max, s.Min
+			}
+			return s
+		}).
+		WithWriterOptions(router.QueryWriterOptions{
+			PreserveOrder: true,
+			SafeChars:     ",",
+		})
+	if err := codec.Err(); err != nil {
+		t.Fatalf("unexpected codec error: %v", err)
+	}
+
+	// Empty and malformed inputs normalize cleanly.
+	got := codec.Decode(router.NewQueryReader(router.ParseLocationQuery("/icons?q=+++&cat=,,,!bad,,&tag=,,")))
+	if got.Query != "" || got.Cats != "" || len(got.Tags) != 0 {
+		t.Fatalf("expected empty normalized state, got %+v", got)
+	}
+
+	// CSV dedupe, sort, filter, trim, cross-field Transform, and multi-value merge.
+	q := url.Values{
+		"q":   {"  hello world extra  "},
+		"cat": {" ui , arrows , !bad , arrows , dev-tools "},
+		"tag": {"beta, alpha", "beta, gamma"},
+		"min": {"20"},
+		"max": {"5"},
+	}
+	got = codec.Decode(router.NewQueryReader(q))
+	if got.Query != "hello worl" || got.Cats != "arrows,dev-tools,ui" ||
+		!slices.Equal(got.Tags, []string{"beta", "alpha", "gamma"}) ||
+		got.Min != 5 || got.Max != 20 {
+		t.Fatalf("unexpected decoded state: %+v", got)
+	}
+
+	// Controllable serialization preserves declaration order ("q" before "cat") and literal commas.
+	encoded := codec.EncodeQuery(iconSearch{
+		Query: "  arrow right  ",
+		Cats:  "ui,arrows,arrows,!bad",
+		Tags:  []string{"beta", "alpha", "beta"},
+		Min:   30,
+		Max:   10,
+	})
+	wantEncoded := "q=arrow+righ&cat=arrows,ui&tag=beta,alpha&min=10&max=30"
+	if encoded != wantEncoded {
+		t.Fatalf("EncodeQuery = %q, want %q", encoded, wantEncoded)
+	}
+
+	// Round-trip EncodeQuery -> ParseQuery -> Decode preserves canonical state.
+	parsed, err := url.ParseQuery(encoded)
+	if err != nil {
+		t.Fatalf("ParseQuery failed: %v", err)
+	}
+	roundTrip := codec.Decode(router.NewQueryReader(parsed))
+	wantState := iconSearch{
+		Query: "arrow righ",
+		Cats:  "arrows,ui",
+		Tags:  []string{"beta", "alpha"},
+		Min:   10,
+		Max:   30,
+	}
+	if !codec.Equal(roundTrip, wantState) {
+		t.Fatalf("round-trip = %+v, want %+v", roundTrip, wantState)
+	}
+
+	// Default NewQueryWriter remains alphabetical and percent-encodes commas as %2C.
+	defW := router.NewQueryWriter()
+	codec.Encode(wantState, defW)
+	if defEnc := defW.Encode(); defEnc != "cat=arrows%2Cui&max=30&min=10&q=arrow+righ&tag=beta%2Calpha" {
+		t.Fatalf("default QueryWriter.Encode = %q", defEnc)
+	}
+}
+
+func TestQueryWriterSafeCharsAndInjectionSafety(t *testing.T) {
+	// Attempt to whitelist dangerous characters alongside ','; only ',' may remain unescaped.
+	w := router.NewQueryWriter(router.QueryWriterOptions{
+		PreserveOrder: true,
+		SafeChars:     ",&=#?%+;<>\n\"'`\\ ",
+	})
+	w.String("q", "a,b&c=d#e?f%g+h;i<j>k\"l'm`n\\o p\nq")
+	w.String("cat", "arrows,ui")
+	// Overwrite existing key: must keep its original declaration position ("q" before "cat").
+	w.String("q", "a,b&c=d#e?f%g+h;i<j>k\"l'm`n\\o p\nq")
+
+	got := w.Encode()
+	want := "q=a,b%26c%3Dd%23e%3Ff%25g%2Bh%3Bi%3Cj%3Ek%22l%27m%60n%5Co+p%0Aq&cat=arrows,ui"
+	if got != want {
+		t.Fatalf("safe-char escape = %q, want %q", got, want)
+	}
+	vals, err := url.ParseQuery(got)
+	if err != nil {
+		t.Fatalf("ParseQuery(%q): %v", got, err)
+	}
+	if vals.Get("q") != "a,b&c=d#e?f%g+h;i<j>k\"l'm`n\\o p\nq" || vals.Get("cat") != "arrows,ui" {
+		t.Fatalf("round-trip mismatch: %v", vals)
+	}
+
+	// Raw() fallback when keys are added/removed directly on url.Values.
+	w2 := router.NewQueryWriter(router.QueryWriterOptions{PreserveOrder: true, SafeChars: ","})
+	w2.String("first", "1,2")
+	w2.String("removed", "x")
+	w2.Raw().Del("removed")
+	w2.Raw().Set("added", "3,4")
+	if got2 := w2.Encode(); got2 != "first=1,2&added=3,4" {
+		t.Fatalf("Raw fallback order = %q", got2)
+	}
+
+	// Regression: Del + re-set with an unrecorded Raw().Set must neither duplicate keys nor drop Raw() keys.
+	w3 := router.NewQueryWriter(router.QueryWriterOptions{PreserveOrder: true})
+	w3.String("a", "1")
+	w3.String("b", "2")
+	w3.Raw().Del("a")
+	w3.Raw().Set("z", "9")
+	w3.String("a", "3")
+	if got3 := w3.Encode(); got3 != "a=3&b=2&z=9" {
+		t.Fatalf("Del + re-set order = %q, want %q", got3, "a=3&b=2&z=9")
+	}
+
+	// Regression: Raw().Set followed by QueryWriter.String on same key must not duplicate.
+	w4 := router.NewQueryWriter(router.QueryWriterOptions{PreserveOrder: true})
+	w4.Raw().Set("a", "1")
+	w4.String("a", "2")
+	if got4 := w4.Encode(); got4 != "a=2" {
+		t.Fatalf("Raw().Set + String = %q, want %q", got4, "a=2")
+	}
+}
+
+func TestComparableSearchCodecTransformOrder(t *testing.T) {
+	type qst struct{ Q string }
+	trim := func(s qst) qst {
+		s.Q = strings.TrimSpace(s.Q)
+		return s
+	}
+	cut4 := func(s qst) qst {
+		if len(s.Q) > 4 {
+			s.Q = s.Q[:4]
+		}
+		return s
+	}
+	base := router.ComparableSearchCodec(
+		func(q router.QueryReader) qst { return qst{Q: q.String("q", "")} },
+		func(s qst, w *router.QueryWriter) { w.StringOmit("q", s.Q, "") },
+	).Transform(trim)
+	c := base.Transform(cut4)
+
+	decoded := c.Decode(router.NewQueryReader(url.Values{"q": {"  hello  "}}))
+	if decoded != (qst{Q: "hell"}) {
+		t.Fatalf("Decode = %+v, want {Q:hell}", decoded)
+	}
+	if enc := c.EncodeQuery(qst{Q: "  hello  "}); enc != "q=hell" {
+		t.Fatalf("EncodeQuery = %q, want %q", enc, "q=hell")
+	}
+	// Extending base must not mutate base's transforms.
+	if encBase := base.EncodeQuery(qst{Q: "  hello  "}); encBase != "q=hello" {
+		t.Fatalf("base EncodeQuery = %q, want %q", encBase, "q=hello")
+	}
+}
+
+func TestSearchCodecBuilderValidationAndImmutability(t *testing.T) {
+	type state struct {
+		Q    string
+		Cats string
+		Tags []string
+	}
+	base := router.Search[state]().Str("q", func(s *state) *string { return &s.Q }, "")
+	if base.Err() != nil {
+		t.Fatal(base.Err())
+	}
+	if err := base.StrNorm("n", func(s *state) *string { return &s.Cats }, "", nil).Err(); err == nil {
+		t.Fatal("expected error for nil normalizer")
+	}
+	if err := base.Transform(nil).Err(); err == nil {
+		t.Fatal("expected error for nil transform")
+	}
+	if err := base.StrCSV("c", func(s *state) *string { return &s.Cats }, router.CSVOptions{}, router.CSVOptions{}).Err(); err == nil {
+		t.Fatal("expected error for multiple CSVOptions on StrCSV")
+	}
+	if err := base.StringsCSV("t", func(s *state) *[]string { return &s.Tags }, router.CSVOptions{}, router.CSVOptions{}).Err(); err == nil {
+		t.Fatal("expected error for multiple CSVOptions on StringsCSV")
+	}
+	if base.Err() != nil {
+		t.Fatalf("extending base mutated original error: %v", base.Err())
+	}
+
+	// Regression: StrCSV/StringsCSV after an earlier error must preserve the first error without panicking.
+	badCSV := router.Search[state]().
+		Str("", func(s *state) *string { return &s.Q }, "").
+		StrCSV("cat", func(s *state) *string { return &s.Cats }, router.CSVOptions{}, router.CSVOptions{})
+	if badCSV.Err() == nil || !strings.Contains(badCSV.Err().Error(), `invalid or duplicate search field ""`) {
+		t.Fatalf("expected original error to be preserved on StrCSV, got %v", badCSV.Err())
+	}
+	badStringsCSV := router.Search[state]().
+		Str("", func(s *state) *string { return &s.Q }, "").
+		StringsCSV("tag", func(s *state) *[]string { return &s.Tags }, router.CSVOptions{}, router.CSVOptions{})
+	if badStringsCSV.Err() == nil || !strings.Contains(badStringsCSV.Err().Error(), `invalid or duplicate search field ""`) {
+		t.Fatalf("expected original error to be preserved on StringsCSV, got %v", badStringsCSV.Err())
+	}
+
+	// Route integration: ToSearch and UpdateSearch honor WithWriterOptions.
+	codec := router.Search[state]().
+		StrNorm("q", func(s *state) *string { return &s.Q }, "", strings.TrimSpace).
+		StrCSV("cat", func(s *state) *string { return &s.Cats }, router.CSVOptions{Sort: true, Dedupe: true}).
+		WithWriterOptions(router.QueryWriterOptions{PreserveOrder: true, SafeChars: ","})
+	page := router.RouteWithSearch("icons", router.Path[router.NoParams]().Lit("icons"), codec)
+	if loc := page.ToSearch(state{Q: "  bell  ", Cats: "ui,alerts,ui"}).Location(); loc != "/icons?q=bell&cat=alerts,ui" {
+		t.Fatalf("ToSearch location = %q", loc)
+	}
+
+	var rc *router.Context[router.NoParams, state]
+	tree, err := router.NewTree(router.Node(page, func(ctx *router.Context[router.NoParams, state]) {
+		rc = ctx
+		ui.Text("icons")
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nav := router.NewNavigator(tree, router.WithInitialLocation("/icons?extra=1"))
+	tt := ui.NewTester(func() { nav.View() }, 300, 200)
+	defer assertTesterClean(t, tt)
+	rc.UpdateSearch(func(s *state) {
+		s.Q = "  home "
+		s.Cats = "b,a,b"
+	})
+	if nav.Location() != "/icons?q=home&cat=a,b&extra=1" {
+		t.Fatalf("UpdateSearch location = %q", nav.Location())
+	}
+}
+
+func BenchmarkSearchEncodeCSVOrder(b *testing.B) {
+	type iconSearch struct {
+		Query string
+		Cats  string
+	}
+	codec := router.Search[iconSearch]().
+		StrNorm("q", func(s *iconSearch) *string { return &s.Query }, "", strings.TrimSpace).
+		StrCSV("cat", func(s *iconSearch) *string { return &s.Cats }, router.CSVOptions{Sort: true, Dedupe: true}).
+		WithWriterOptions(router.QueryWriterOptions{PreserveOrder: true, SafeChars: ","})
+	s := iconSearch{Query: "arrow right", Cats: "ui,arrows,dev,arrows"}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if out := codec.EncodeQuery(s); out == "" {
+			b.Fatal("empty encode")
+		}
 	}
 }

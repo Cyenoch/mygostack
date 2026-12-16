@@ -470,7 +470,7 @@ func (d *RouteDef[P, S]) To(p P, opts ...TargetOption[S]) Target {
 	}
 
 	if d.search.Encode != nil {
-		w := NewQueryWriter()
+		w := NewQueryWriter(d.search.writerOpts)
 		d.search.Encode(searchVal, w)
 		if encoded := w.Encode(); encoded != "" {
 			loc += "?" + encoded

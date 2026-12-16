@@ -245,13 +245,24 @@ func (c *Context[P, S]) UpdateSearch(fn func(*S), opts ...NavOption) {
 		}
 	}
 	fn(&cur)
-	w := NewQueryWriter()
+	w := NewQueryWriter(c.codec.writerOpts)
 	c.codec.Encode(cur, w)
-	for k, v := range w.values {
-		q[k] = v
+	var enc string
+	if c.codec.writerOpts == (QueryWriterOptions{}) {
+		for k, v := range w.values {
+			q[k] = v
+		}
+		enc = q.Encode()
+	} else {
+		for k, v := range q {
+			if _, exists := w.values[k]; !exists {
+				w.values[k] = v
+			}
+		}
+		enc = w.Encode()
 	}
 	loc := pathOfLocation(oldLoc)
-	if enc := q.Encode(); enc != "" {
+	if enc != "" {
 		loc += "?" + enc
 	}
 	c.Nav.navigateRaw(loc, navPush, nil, opts...)
