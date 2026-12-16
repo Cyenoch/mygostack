@@ -61,8 +61,8 @@ jobs:
           go test -race -count=1 ./...
           (cd examples/db-sqlite && go vet ./... && go test -race -count=1 ./...)
           (cd site && go vet ./... && go test -race -count=1 ./...)
-          GOOS=js GOARCH=wasm CGO_ENABLED=0 go build ./router ./query ./form ./db ./db/persist ./pace ./table ./action ./history ./fsm ./selection ./fuzzy
-          if GOOS=js GOARCH=wasm CGO_ENABLED=0 go list -deps ./router ./query ./form ./db ./db/persist ./pace ./table ./action ./history ./fsm ./selection ./fuzzy | sort -u | grep -E '^(regexp|net/http|database/sql|testing|flag|os/exec|runtime/trace)$'; then
+          GOOS=js GOARCH=wasm CGO_ENABLED=0 go build ./router ./query ./form ./db ./db/persist ./pace ./table ./action ./history ./fsm ./selection ./fuzzy ./ai
+          if GOOS=js GOARCH=wasm CGO_ENABLED=0 go list -deps ./router ./query ./form ./db ./db/persist ./pace ./table ./action ./history ./fsm ./selection ./fuzzy ./ai | sort -u | grep -E '^(regexp|net/http|database/sql|testing|flag|os/exec|runtime/trace)$'; then
             echo "Prohibited dependency found in WASM graph"
             exit 1
           fi
