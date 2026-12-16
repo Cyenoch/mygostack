@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>MyGo Stack — Headless Application Primitives for Go &amp; MyGo</title>
+    <meta name="description" content="MyGo Stack v{{version}}: headless, zero-reflection application primitives for Go 1.27.3+ and MyGo. 11 zero-cross-import packages covering routing, async queries, forms, local DB, FSMs, actions, fuzzy search, tables, selection, history, and flow control." />
+    <link rel="canonical" href="https://cyenoch.github.io/mygostack/" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="MyGo Stack" />
+    <meta property="og:title" content="MyGo Stack — Headless Application Primitives for Go &amp; MyGo" />
+    <meta property="og:description" content="Zero-reflection, zero-cross-import primitives for Go &amp; MyGo: router, query, form, db, pace, table, action, history, fsm, selection, fuzzy, and optional mygostackgen codegen." />
+    <meta property="og:url" content="https://cyenoch.github.io/mygostack/" />
+    <meta name="twitter:card" content="summary" />
+    <meta name="twitter:title" content="MyGo Stack — Headless Application Primitives for Go &amp; MyGo" />
+    <meta name="twitter:description" content="11 zero-reflection, UI-library-agnostic Go &amp; MyGo primitives with live interactive playgrounds." />
+    <noscript><style>#loader { display: none !important; }</style></noscript>
+    <style>
+      :root { color-scheme: light dark; --bg: #fff; --ink: #18181b; --muted: #52525b; --line: #e4e4e7; --accent: #4f46e5; }
+      @media (prefers-color-scheme: dark) {
+        :root { --bg: #09090b; --ink: #f4f4f5; --muted: #a1a1aa; --line: #27272a; --accent: #818cf8; }
+      }
+      body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.5 system-ui, -apple-system, sans-serif; }
+      #loader { position: fixed; inset: 0; z-index: 1; display: grid; place-items: center;
+        background: var(--bg); color: var(--ink); transition: opacity 160ms; }
+      #loader header { position: absolute; inset: 0 0 auto; padding: 14px 24px; border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 8px; }
+      #loader small { margin-left: 4px; color: var(--muted); }
+      #loader section { width: min(340px, 84vw); text-align: center; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+      progress { width: 100%; height: 6px; border: 0; border-radius: 3px; overflow: hidden; background: var(--line); accent-color: var(--accent); }
+      progress::-webkit-progress-bar { background: var(--line); }
+      progress::-webkit-progress-value { background: var(--accent); }
+      progress::-moz-progress-bar { background: var(--accent); }
+      #loader button { min-height: 40px; padding: 0 18px; margin-top: 10px; font: inherit; cursor: pointer; }
+      .noscript-doc { max-width: 860px; margin: 0 auto; padding: 32px 20px 64px; }
+      .noscript-doc pre { padding: 12px 16px; border: 1px solid var(--line); border-radius: 8px; overflow-x: auto; }
+      .noscript-doc a { color: var(--accent); }
+      @media (prefers-reduced-motion: reduce) { #loader { transition: none; } }
+    </style>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 24'%3E%3Crect x='2' y='4' width='24' height='4.5' rx='2.25' fill='%234f46e5'/%3E%3Crect x='2' y='10' width='24' height='4.5' rx='2.25' fill='%230ea5e9'/%3E%3Crect x='2' y='16' width='24' height='4.5' rx='2.25' fill='%2310b981'/%3E%3C/svg%3E" />
+    <script>
+      const WASM_RAW_BYTES = {{bytes}};
+      const wasmPromise = fetch("./{{wasm}}").then(trackDownload);
+      const parsed = new Promise(resolve => document.addEventListener('DOMContentLoaded', resolve));
+      Promise.all([wasmPromise, parsed]).then(start).catch(error => parsed.then(() => fail(error)));
+
+      function trackDownload(response) {
+        if (!response.ok) throw new Error('WASM HTTP ' + response.status);
+        if (!response.body?.getReader || typeof ReadableStream === 'undefined') return response;
+        const reader = response.body.getReader();
+        let bytes = 0, frame = 0;
+        function update() {
+          frame = 0;
+          const bar = document.querySelector('progress');
+          if (!bar || bar.hidden || bar.value === 100) return;
+          bar.value = Math.min(100, Math.floor(bytes * 100 / WASM_RAW_BYTES));
+          document.querySelector('#status').textContent = 'Loading MyGo Stack… ' + bar.value + '%';
+        }
+        return new Response(new ReadableStream({
+          async pull(controller) {
+            const {done, value} = await reader.read();
+            if (done) return controller.close();
+            bytes += value.byteLength;
+            if (!frame) frame = requestAnimationFrame(update);
+            controller.enqueue(value);
+          },
+          cancel(reason) { return reader.cancel(reason); }
+        }), {headers: {'Content-Type': 'application/wasm'}});
+      }
+      async function start() {
+        if (typeof Go === 'undefined') throw new Error('Could not load wasm_exec.js.');
+        const go = new Go();
+        const { instance } = await WebAssembly.instantiateStreaming(wasmPromise, go.importObject);
+        if (bar.value < 100) {
+          bar.value = 100;
+          label.textContent = 'Loading MyGo Stack… 100%';
+          await new Promise(requestAnimationFrame);
+        }
+        label.textContent = 'Starting…';
+        go.run(instance).then(() => fail(new Error('Application exited.')), fail);
+        function ready() {
+          if (bar.hidden) return;
+          if (!document.querySelector('.mygo-window canvas')?.clientWidth) return requestAnimationFrame(ready);
+          loader.style.opacity = 0;
+          loader.style.pointerEvents = 'none';
+          setTimeout(() => { if (!bar.hidden) loader.remove(); }, 160);
+        }
+        requestAnimationFrame(ready);
+      }
+    </script>
+  </head>
+  <body>
+    <main id="loader">
+      <header>
+        <svg width="22" height="19" viewBox="0 0 28 24" aria-hidden="true"><rect x="2" y="4" width="24" height="4.5" rx="2.25" fill="#4f46e5"/><rect x="2" y="10" width="24" height="4.5" rx="2.25" fill="#0ea5e9"/><rect x="2" y="16" width="24" height="4.5" rx="2.25" fill="#10b981"/></svg>
+        <strong>MyGo Stack</strong><small>v{{version}}</small>
+      </header>
+      <section>
+        <p id="status" role="status">Loading MyGo Stack… 0%</p>
+        <progress max="100" value="0" aria-label="Download MyGo Stack"></progress>
+        <button hidden onclick="location.reload()">Retry</button>
+      </section>
+    </main>
+    <noscript>
+      <article class="noscript-doc">
+        <h1>MyGo Stack v{{version}}</h1>
+        <p>Headless, zero-reflection application primitives for <a href="https://github.com/egoist/mygo">MyGo</a> and Go 1.27.3+. Zero cross-imports across all 11 packages; works natively with <code>egoist/mygo</code> or paired with <a href="https://github.com/Cyenoch/mygoui">MyGo UI</a>.</p>
+        <h2>Install</h2>
+        <pre><code>go get github.com/Cyenoch/mygostack@v{{version}}</code></pre>
+        <h2>11 Packages</h2>
+        <ul>
+          <li><strong>router</strong> (<code>github.com/Cyenoch/mygostack/router</code>) — Type-safe declarative routing, search codecs, keep-alive hooks, and navigation guards.</li>
+          <li><strong>query</strong> (<code>github.com/Cyenoch/mygostack/query</code>) — Shared async cache, singleflight deduplication, SWR views, tag invalidation, and optimistic mutations.</li>
+          <li><strong>form</strong> (<code>github.com/Cyenoch/mygostack/form</code>) — Windowless typed form state machine, 9 validators, reactive scopes, and server FieldErrors mapping.</li>
+          <li><strong>db</strong> (<code>github.com/Cyenoch/mygostack/db</code>, <code>db/persist</code>, <code>db/sqltx</code>) — Reactive local Collection, Hub/UseLive queries, and cross-platform Persist bindings.</li>
+          <li><strong>pace</strong> (<code>github.com/Cyenoch/mygostack/pace</code>) — Deterministic Debouncer, Throttler, RateLimiter, AsyncQueuer, and Batcher.</li>
+          <li><strong>table</strong> (<code>github.com/Cyenoch/mygostack/table</code>) — Memoized filtering, sorting, grouping/tree, faceting, pagination, and ui.Table layout.</li>
+          <li><strong>action</strong> (<code>github.com/Cyenoch/mygostack/action</code>) — Unified command registry, scope stack, dynamic chord trie, conflict detection, and IME-safe overlays.</li>
+          <li><strong>history</strong> (<code>github.com/Cyenoch/mygostack/history</code>) — Snapshot and command undo/redo with monotonic savepoints and merge windows.</li>
+          <li><strong>fsm</strong> (<code>github.com/Cyenoch/mygostack/fsm</code>) — Typed enum state machine with state-scoped context cancellation, Run workers, After timers, and Gen guards.</li>
+          <li><strong>selection</strong> (<code>github.com/Cyenoch/mygostack/selection</code>) — Multi-selection, range anchor, 1D/2D keyboard navigation, and list reconciliation.</li>
+          <li><strong>fuzzy</strong> (<code>github.com/Cyenoch/mygostack/fuzzy</code>) — Zero-alloc UTF-8 subsequence matcher with HighlightSpansInto and TextRange helpers.</li>
+        </ul>
+        <h2>Optional Codegen</h2>
+        <p><code>cmd/mygostackgen</code> generates typed forms, routes, search codecs, tables, FSM enum helpers, action bindings, and sqlc live repositories with zero runtime intrusion.</p>
+        <h2>Ecosystem</h2>
+        <ul>
+          <li><a href="https://github.com/egoist/mygo">MyGo</a> — Native desktop, mobile &amp; WASM reactive UI runtime</li>
+          <li><a href="https://github.com/Cyenoch/mygostack">MyGo Stack</a> — Headless application logic primitives</li>
+          <li><a href="https://github.com/Cyenoch/mygoui">MyGo UI</a> — Styled component kit &amp; tokens</li>
+          <li><a href="https://github.com/Cyenoch/mygoicons">MyGo Icons</a> — Typed Lucide SVG icon catalog</li>
+        </ul>
+      </article>
+    </noscript>
+    <script src="wasm_exec.js"></script>
+    <script>
+      const loader = document.querySelector('#loader');
+      const label = loader.querySelector('#status');
+      const bar = loader.querySelector('progress');
+      function fail(error) {
+        if (!loader.isConnected) document.body.append(loader);
+        loader.style.removeProperty('opacity');
+        loader.style.removeProperty('pointer-events');
+        const message = error?.message || String(error);
+        label.textContent = 'MyGo Stack failed. ' + message;
+        bar.hidden = true;
+        loader.querySelector('button').hidden = false;
+      }
+      if (typeof document !== 'undefined') {
+        const ns = document.querySelector('noscript');
+        if (ns) ns.remove();
+      }
+    </script>
+  </body>
+</html>
