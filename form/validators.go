@@ -25,6 +25,12 @@ func All[T any](validators ...SyncValidator[T]) SyncValidator[T] {
 	}
 }
 
+// Trimmed runs validators in order on a trimmed copy of the field value.
+func Trimmed(validators ...SyncValidator[string]) SyncValidator[string] {
+	validate := All(validators...)
+	return func(v string) string { return validate(strings.TrimSpace(v)) }
+}
+
 // Required rejects empty and whitespace-only strings.
 func Required(msg string) SyncValidator[string] {
 	return func(v string) string {

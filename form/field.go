@@ -502,6 +502,7 @@ func (f *Field[T]) scheduleAsync(val T, immediate bool, win *binding) {
 		}
 		win.pending[f] = f.form
 		f.validationHost = win
+		win.changed.Notify()
 	}
 
 	runFetch := func() {
@@ -592,6 +593,8 @@ func (f *Field[T]) scheduleAsync(val T, immediate bool, win *binding) {
 
 func (f *Field[T]) applyAsyncOutcome(msg string, err error) {
 	switch {
+	case !f.isActive():
+		f.setStatus(FieldStatus{})
 	case err != nil:
 		f.revalidating = true
 		f.setStatus(FieldStatus{Phase: FieldInvalid, Source: ErrorTransport, Msg: err.Error()})
@@ -609,8 +612,10 @@ func (f *Field[T]) applyAsyncOutcome(msg string, err error) {
 func (f *Field[T]) cancelPending() {
 	f.gen++
 	if f.validationHost != nil {
-		delete(f.validationHost.pending, f)
+		host := f.validationHost
 		f.validationHost = nil
+		delete(host.pending, f)
+		host.changed.Notify()
 	}
 	if f.cancelTimer != nil {
 		f.cancelTimer()

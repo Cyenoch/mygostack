@@ -159,6 +159,141 @@ func TestScopeStopsValidation(t *testing.T) {
 	})
 }
 
+func TestActiveWhenCancelsAsyncAndReactivates(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := form.New()
+		on := ui.NewSignal(true)
+		s := f.Scope("address")
+		s.ActiveWhen(on.Get)
+		field := form.NewArrayField(s.Scope("city"), []int{1}, newRegRow).PeekItems()[0].V
+		started := make(chan context.Context, 2)
+		release := make(chan struct{})
+		field.WithAsyncValidate(func(ctx context.Context, _ int) (string, error) {
+			started <- ctx
+			<-release
+			if ctx.Err() != nil {
+				return "stale", nil
+			}
+			return "", nil
+		}, time.Second)
+		// The offscreen row borrows a sibling's binding.
+		host := form.NewField(f, 1)
+		tt := ui.NewTester(func() { form.BindField(host) }, 300, 200)
+		defer tt.Close()
+		defer assertTesterClean(t, tt)
+		f.Submit(nil)
+		first := <-started
+		on.Set(false)
+		if first.Err() == nil || field.Phase() != form.FieldIdle || f.PeekPhase() != form.FormSubmitted {
+			close(release)
+			t.Fatal(first.Err(), field.Phase(), f.PeekPhase())
+		}
+		on.Set(true)
+		field.Blur()
+		on.Set(false)
+		if field.Phase() != form.FieldIdle || tt.Timers() != 0 {
+			close(release)
+			t.Fatal("inactive debounce still pending")
+		}
+		on.Set(true)
+		f.Submit(nil)
+		second := <-started
+		close(release)
+		synctest.Wait()
+		tt.Frame()
+		if second == first || field.Phase() != form.FieldValid || f.PeekPhase() != form.FormSubmitted {
+			t.Fatal(field.PeekStatus(), f.PeekPhase())
+		}
+	})
+}
+
+func TestActiveWhenConsecutiveScopeDeactivations(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := form.New()
+		step := ui.NewSignal(0)
+		enabled := ui.NewSignal(true)
+		first, second := f.Scope("first"), f.Scope("second")
+		first.ActiveWhen(func() bool { return step.Get() == 0 })
+		second.ActiveWhen(enabled.Get)
+		started := make(chan context.Context, 2)
+		check := func(ctx context.Context, _ int) (string, error) {
+			started <- ctx
+			<-ctx.Done()
+			return "", ctx.Err()
+		}
+		a := form.NewField(first, 1).WithAsyncValidate(check, 0)
+		b := form.NewField(second, 2).WithAsyncValidate(check, 0)
+		host := form.NewField(f, 0)
+		tt := ui.NewTester(func() {
+			form.BindField(host)
+			ui.Show(func() bool { return step.Get() == 1 }, func() {
+				ui.Watch(step.Get, func(v, _ int) { enabled.Set(v != 1) })
+			})
+		}, 300, 200)
+		defer tt.Close()
+		defer assertTesterClean(t, tt)
+		f.Submit(nil)
+		one, two := <-started, <-started
+		step.Set(1)
+		if one.Err() == nil || two.Err() == nil || a.Phase() != form.FieldIdle || b.Phase() != form.FieldIdle || f.PeekPhase() != form.FormSubmitted {
+			t.Fatal(one.Err(), two.Err(), a.Phase(), b.Phase(), f.PeekPhase())
+		}
+	})
+}
+
+func TestActiveWhenCancelsAllPeersBeforeSubmit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var a, b *form.Field[int]
+		f := form.New(form.FormOptions{OnSubmitted: func() {
+			if a.Phase() != form.FieldIdle || b.Phase() != form.FieldIdle {
+				t.Errorf("pending checks at completion: %v, %v", a.Phase(), b.Phase())
+			}
+		}})
+		on := ui.NewSignal(true)
+		s := f.Scope("address")
+		s.ActiveWhen(on.Get)
+		check := func(ctx context.Context, _ int) (string, error) {
+			<-ctx.Done()
+			return "", ctx.Err()
+		}
+		a = form.NewField(s, 1).WithAsyncValidate(check, 0)
+		b = form.NewField(s, 2).WithAsyncValidate(check, 0)
+		host := form.NewField(f, 0)
+		tt := ui.NewTester(func() { form.BindField(host) }, 300, 200)
+		defer tt.Close()
+		f.Submit(nil)
+		on.Set(false)
+		if f.PeekPhase() != form.FormSubmitted {
+			t.Fatal(f.PeekPhase())
+		}
+	})
+}
+
+func TestActiveWhenHidesBoundFieldDuringSubmit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := form.New()
+		on := ui.NewSignal(true)
+		s := f.Scope("address")
+		field := form.NewField(s, "").WithAsyncValidate(func(ctx context.Context, _ string) (string, error) {
+			<-ctx.Done()
+			return "", ctx.Err()
+		}, 0)
+		tt := ui.NewTester(func() {
+			s.ActiveWhen(on.Get)
+			ui.Show(on.Get, func() { form.BindField(field) })
+		}, 300, 200)
+		defer tt.Close()
+		defer assertTesterClean(t, tt)
+		f.Submit(nil)
+		on.Set(false)
+		synctest.Wait()
+		tt.Frame()
+		if field.Phase() != form.FieldIdle || f.PeekPhase() != form.FormSubmitted {
+			t.Fatal(field.PeekStatus(), f.PeekPhase())
+		}
+	})
+}
+
 func TestMountValidation(t *testing.T) {
 	var f *form.Form
 	var x *form.Field[int]

@@ -21,6 +21,18 @@ func TestStringRules(t *testing.T) {
 	}
 }
 
+func TestTrimmedValidatesWithoutEditing(t *testing.T) {
+	const raw = "\u3000alex@example.org\t"
+	email := form.NewField(form.New(), raw).WithValidate(form.Trimmed(form.Required("missing"), form.Email("invalid")))
+	if email.Validate().Phase != form.FieldValid || email.Peek() != raw || email.PeekDirty() {
+		t.Fatal(email.PeekStatus(), email.Peek())
+	}
+	email.Set(" \t")
+	if got := email.Validate().Msg; got != "missing" {
+		t.Fatal(got)
+	}
+}
+
 func TestAddressRules(t *testing.T) {
 	for _, tc := range []struct {
 		check          form.SyncValidator[string]

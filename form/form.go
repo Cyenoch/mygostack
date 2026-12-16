@@ -8,6 +8,9 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+// ErrInvalid reports that local validation prevented submission.
+var ErrInvalid = errors.New("form: validation failed")
+
 // FormOptions configures form-wide validation and submission behavior.
 type FormOptions struct {
 	InitialMode    ValidateMode
@@ -21,6 +24,12 @@ type FormOptions struct {
 	Clock TimerClock
 	// OnInvalid is invoked before FocusFirstError when validation fails on Submit.
 	OnInvalid func(first FieldInfo)
+	// OnSubmitted runs after successful submission (including validation only)
+	// and any automatic rebase, on the UI thread or inline when headless.
+	OnSubmitted func()
+	// OnSubmitError runs on the same thread with ErrInvalid or the original
+	// submission error. Reentry and canceled attempts invoke neither hook.
+	OnSubmitError func(error)
 }
 
 // ErrorSink receives cross-field validation errors keyed by typed FieldHandle.
@@ -59,6 +68,7 @@ type Form struct {
 // The attempt identity guards every asynchronous completion, including host teardown.
 type submission struct {
 	host    *binding
+	waiter  *waiter
 	fn      func(context.Context) error
 	prepare func() func(context.Context) error
 	snaps   []any
@@ -169,11 +179,7 @@ func (f *Form) AddValidator(fn func(errs *ErrorSink)) {
 
 // Scope creates a named sub-form namespace (e.g. "shipping").
 func (f *Form) Scope(name string) *Scope {
-	return &Scope{
-		parent:    f,
-		name:      name,
-		activeSig: ui.NewSignal(true),
-	}
+	return newScope(f, name)
 }
 
 // Reset resets all registered fields to their baselines and returns the form to FormIdle.
@@ -241,9 +247,26 @@ func (f *Form) FocusFirstError() bool {
 
 // CancelSubmit cancels any in-progress validation wait or submission context and returns to FormIdle.
 func (f *Form) CancelSubmit() {
-	if f.current != nil {
+	if a := f.current; a != nil {
+		stopChecks := a.waiter != nil && f.PeekPhase() == FormValidating
 		f.release()
 		f.phase.Set(FormIdle)
+		if stopChecks && f.current == nil {
+			f.visitLeaves(func(n leaf) bool {
+				n.stopPending()
+				return f.current == nil
+			})
+		}
+		a.notify(context.Canceled)
+	}
+}
+
+func (a *submission) notify(err error) {
+	if a.waiter != nil {
+		if cause := a.waiter.ctx.Err(); cause != nil {
+			err = cause
+		}
+		a.waiter.done <- err
 	}
 }
 
@@ -301,12 +324,18 @@ func (f *Form) SubmitWith(prepare func() func(context.Context) error) bool {
 
 func (f *Form) start(a *submission) bool {
 	f.checkHost()
+	if prev := f.current; prev != nil && prev.waiter != nil && prev.waiter.ctx.Err() != nil {
+		f.CancelSubmit()
+	}
 	p := f.PeekPhase()
 	if p == FormValidating || p == FormSubmitting {
+		a.notify(ErrSubmitting)
 		return false
 	}
 	f.syncSignalEdits()
-	a.host = f.findBoundWindow()
+	if a.host == nil {
+		a.host = f.findBoundWindow()
+	}
 	if a.fn != nil {
 		f.snapshot(a)
 	}
@@ -341,6 +370,10 @@ func (f *Form) settle(initial bool) bool {
 	f.checkHost()
 	a := f.current
 	if a == nil {
+		return false
+	}
+	if a.waiter != nil && a.waiter.ctx.Err() != nil {
+		f.CancelSubmit()
 		return false
 	}
 	f.settling = true
@@ -407,11 +440,15 @@ func (f *Form) settle(initial bool) bool {
 			return true
 		})
 	}
-	if invalid || idle {
+	if invalid {
+		f.release()
+		f.phase.Set(FormIdle)
+		f.FocusFirstError()
+		f.complete(a, ErrInvalid)
+		return false
+	}
+	if idle {
 		f.CancelSubmit()
-		if invalid {
-			f.FocusFirstError()
-		}
 		return false
 	}
 	if a.fn == nil {
@@ -477,7 +514,11 @@ func (f *Form) beginSubmit(a *submission) bool {
 		f.finishSubmit(a, nil)
 		return true
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	parent := context.Background()
+	if a.waiter != nil {
+		parent = a.waiter.ctx
+	}
+	ctx, cancel := context.WithCancel(parent)
 	a.cancel = cancel
 	f.phase.Set(FormSubmitting)
 	if f.current != a {
@@ -486,8 +527,7 @@ func (f *Form) beginSubmit(a *submission) bool {
 	if a.host == nil {
 		defer func() {
 			if f.current == a {
-				f.release()
-				f.failSubmit("form: submit panicked")
+				f.finishSubmit(a, errors.New("form: submit panicked"))
 			}
 		}()
 		err := a.fn(ctx)
@@ -529,21 +569,25 @@ func (f *Form) checkHost() {
 }
 
 func (f *Form) hostClosed() {
-	if f.phase.Peek() == FormValidating {
+	if f.phase.Peek() == FormValidating || f.current.waiter != nil {
 		f.CancelSubmit()
 		return
 	}
-	f.release()
-	f.failSubmit("form: host window closed, submission outcome unknown")
+	f.finishSubmit(f.current, errors.New("form: host window closed, submission outcome unknown"))
 }
 
 func (f *Form) finishSubmit(a *submission, err error) {
+	if a.waiter != nil && a.waiter.ctx.Err() != nil {
+		f.CancelSubmit()
+		return
+	}
 	f.release()
 	if err == nil {
 		if f.opts.AutoRebase {
 			f.rebaseToSnapshots(a.snaps)
 		}
 		f.phase.Set(FormSubmitted)
+		f.complete(a, nil)
 		return
 	}
 	var fe FieldErrors
@@ -552,6 +596,18 @@ func (f *Form) finishSubmit(a *submission, err error) {
 		f.FocusFirstError()
 	} else {
 		f.failSubmit(err.Error())
+	}
+	f.complete(a, err)
+}
+
+func (f *Form) complete(a *submission, err error) {
+	defer a.notify(err)
+	if err != nil {
+		if f.opts.OnSubmitError != nil {
+			f.opts.OnSubmitError(err)
+		}
+	} else if f.opts.OnSubmitted != nil {
+		f.opts.OnSubmitted()
 	}
 }
 
@@ -570,17 +626,20 @@ type Scope struct {
 }
 
 // Scope creates a nested child Scope under this Scope.
-func (s *Scope) Scope(name string) *Scope {
+func (s *Scope) Scope(name string) *Scope { return newScope(s, name) }
+
+func newScope(parent Registrar, name string) *Scope {
 	return &Scope{
-		parent:    s,
+		parent:    parent,
 		name:      name,
-		activeSig: ui.NewSignal(true),
+		activeSig: ui.NewSignal(true).OwnedWrite(),
 	}
 }
 
 // ActiveWhen dynamically controls whether fields in this Scope participate in validation,
-// Dirty, Submit, and FocusFirstError. The predicate runs only when read.
-// For immediate cancellation, use an owner-scoped Watch calling SetActive instead.
+// Dirty, Submit, and FocusFirstError. Read signals reactively in fn so a bound
+// validation host cancels pending checks as soon as the scope becomes inactive.
+// Plain Go values are sampled only when read. Use SetActive for imperative changes.
 func (s *Scope) ActiveWhen(fn func() bool) {
 	root := s.rootForm()
 	root.freezeNames()
@@ -588,6 +647,7 @@ func (s *Scope) ActiveWhen(fn func() bool) {
 		root.dynamicPaths = true
 	}
 	s.activeFn = fn
+	s.activeSig.Notify()
 }
 
 // SetActive imperatively enables or disables this Scope when no ActiveWhen predicate is set.
@@ -629,7 +689,7 @@ func (s *Scope) isScopeActive() bool {
 		return false
 	}
 	if s.activeFn != nil {
-		return s.activeFn()
+		return ui.Untrack(s.activeFn)
 	}
 	return s.activeSig.Peek()
 }
@@ -638,10 +698,11 @@ func (s *Scope) isScopeActiveReactive() bool {
 	if !s.parent.isScopeActiveReactive() {
 		return false
 	}
+	on := s.activeSig.Get()
 	if s.activeFn != nil {
 		return s.activeFn()
 	}
-	return s.activeSig.Get()
+	return on
 }
 
 func (s *Scope) registerNode(n fieldNode) { s.parent.registerNode(n) }

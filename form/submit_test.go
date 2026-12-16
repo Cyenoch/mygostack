@@ -34,6 +34,192 @@ func asyncWindow(f *form.Form) *ui.Tester {
 	return ui.NewTester(func() { form.BindField(x) }, 300, 200)
 }
 
+func TestSubmitCompletionHooks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var saved int
+		var failures []error
+		var win *ui.Context
+		f := form.New(form.FormOptions{
+			AutoRebase: true,
+			OnSubmitted: func() {
+				if ui.Current() != win {
+					t.Error("success outside owning window")
+				}
+				saved++
+			},
+			OnSubmitError: func(err error) { failures = append(failures, err) },
+		})
+		x := form.NewField(f, "").WithName("name").WithValidate(form.Required("required"))
+		tt := ui.NewTester(func() { win = ui.Current(); form.BindField(x) }, 300, 200)
+		defer tt.Close()
+		if f.Submit(nil) || len(failures) != 1 || !errors.Is(failures[0], form.ErrInvalid) {
+			t.Fatal("missing validation failure", failures)
+		}
+		x.Set("new")
+		server := fmt.Errorf("conflict: %w", validationErr{map[string]string{"name": "taken"}})
+		f.Submit(func(context.Context) error { return server })
+		synctest.Wait()
+		tt.Frame()
+		if len(failures) != 2 || failures[1] != server || x.Error() != "taken" {
+			t.Fatal("lost server error", failures, x.PeekStatus())
+		}
+		f.Submit(func(context.Context) error { return nil })
+		synctest.Wait()
+		tt.Frame()
+		if saved != 1 || len(failures) != 2 || f.PeekDirty() || f.PeekPhase() != form.FormSubmitted {
+			t.Fatal(saved, failures, f.PeekPhase())
+		}
+	})
+}
+
+func TestUseSubmitWaitsForValidationAndCompletion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := form.New()
+		var submit func(context.Context) error
+		server := errors.New("offline")
+		name := form.NewField(f, "").WithAsyncValidate(func(ctx context.Context, s string) (string, error) {
+			return form.Required("required")(s), nil
+		}, 0)
+		tt := ui.NewTester(func() {
+			submit = f.UseSubmit(func() func(context.Context) error {
+				value := name.Peek()
+				return func(ctx context.Context) error {
+					if value == "taken" {
+						return server
+					}
+					return nil
+				}
+			})
+		}, 300, 200)
+		defer tt.Close()
+		for _, tc := range []struct {
+			value string
+			want  error
+		}{{"", form.ErrInvalid}, {"taken", server}, {"ok", nil}} {
+			name.Set(tc.value)
+			result := make(chan error, 1)
+			go func() { result <- submit(t.Context()) }()
+			for range 3 {
+				synctest.Wait()
+				tt.Frame()
+			}
+			if got := <-result; got != tc.want {
+				t.Fatalf("%q: got %v, want %v", tc.value, got, tc.want)
+			}
+		}
+	})
+}
+
+func TestUseSubmitCancellationAndReentry(t *testing.T) {
+	for _, when := range []string{"before post", "during submit", "caller canceled", "form canceled"} {
+		t.Run(when, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := form.New(form.FormOptions{OnSubmitted: func() { t.Error("stale success") }})
+				var submit func(context.Context) error
+				started := make(chan context.Context, 1)
+				tt := ui.NewTester(func() {
+					submit = f.UseSubmit(func() func(context.Context) error {
+						return func(ctx context.Context) error { started <- ctx; <-ctx.Done(); return nil }
+					})
+				}, 300, 200)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				result := make(chan error, 1)
+				go func() { result <- submit(ctx) }()
+				synctest.Wait()
+				if when == "before post" {
+					tt.Close()
+				} else {
+					tt.Frame()
+					request := <-started
+					busy := make(chan error, 1)
+					go func() { busy <- submit(ctx) }()
+					synctest.Wait()
+					tt.Frame()
+					if err := <-busy; err != form.ErrSubmitting {
+						t.Fatal(err)
+					}
+					switch when {
+					case "caller canceled":
+						cancel()
+						synctest.Wait()
+						tt.Frame()
+					case "form canceled":
+						f.CancelSubmit()
+					}
+					tt.Close()
+					if request.Err() == nil {
+						t.Fatal("request still running")
+					}
+				}
+				if err := <-result; err != context.Canceled || f.IsSubmitting() {
+					t.Fatal(err, f.PeekPhase())
+				}
+			})
+		})
+	}
+}
+
+func TestUseSubmitHostClosedBeforeUnmountCleanup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := form.New(form.FormOptions{OnSubmitError: func(err error) { t.Errorf("unmount reported failure: %v", err) }})
+		var submit func(context.Context) error
+		started := make(chan struct{})
+		tt := ui.NewTester(func() {
+			win := ui.Current()
+			submit = f.UseSubmit(func() func(context.Context) error {
+				return func(ctx context.Context) error {
+					close(started)
+					<-ctx.Done()
+					return ctx.Err()
+				}
+			})
+			ui.OnCleanup(func() { f.HostClosed(win) })
+		}, 300, 200)
+		result := make(chan error, 1)
+		go func() { result <- submit(t.Context()) }()
+		synctest.Wait()
+		tt.Frame()
+		<-started
+		tt.Close()
+		if err := <-result; err != context.Canceled || f.PeekPhase() != form.FormIdle {
+			t.Fatal(err, f.PeekPhase())
+		}
+	})
+}
+
+func TestUseSubmitCancellationDuringValidation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := form.New()
+		started := make(chan context.Context, 1)
+		x := form.NewField(f, "").WithAsyncValidate(func(ctx context.Context, _ string) (string, error) {
+			started <- ctx
+			<-ctx.Done()
+			return "", ctx.Err()
+		}, 0)
+		var submit func(context.Context) error
+		tt := ui.NewTester(func() {
+			form.BindField(x)
+			submit = f.UseSubmit(nil)
+		}, 300, 200)
+		defer tt.Close()
+		ctx, cancel := context.WithCancel(t.Context())
+		result := make(chan error, 1)
+		go func() { result <- submit(ctx) }()
+		synctest.Wait()
+		tt.Frame()
+		check := <-started
+		cancel()
+		if err := <-result; err != context.Canceled {
+			t.Fatal(err)
+		}
+		tt.Frame()
+		if check.Err() == nil || x.Phase() != form.FieldIdle || f.IsSubmitting() {
+			t.Fatal(check.Err(), x.PeekStatus(), f.PeekPhase())
+		}
+	})
+}
+
 func TestPrebuiltCallbackCanceledOnValueEdit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := form.New(form.FormOptions{AutoRebase: true})
@@ -65,21 +251,24 @@ func TestSubmitWithSnapshotsValidatedValues(t *testing.T) {
 		tt := asyncWindow(f)
 		defer tt.Close()
 		sent := make(chan string, 1)
+		finish := make(chan struct{})
 		f.SubmitWith(func() func(context.Context) error {
 			body := x.Peek()
-			return func(context.Context) error { sent <- body; return nil }
+			return func(context.Context) error { sent <- body; <-finish; return nil }
 		})
 		x.Set("validated")
 		synctest.Wait()
 		tt.Frame()
-		if got := <-sent; got != "validated" {
+		got := <-sent
+		x.Set("unsaved")
+		close(finish)
+		if got != "validated" {
 			t.Fatalf("sent %q", got)
 		}
-		x.Set("unsaved")
 		synctest.Wait()
 		tt.Frame()
 		if !x.PeekDirty() || f.PeekPhase() != form.FormSubmitted {
-			t.Fatal("later edit became clean")
+			t.Fatalf("phase after edit=%v dirty=%v", f.PeekPhase(), x.PeekDirty())
 		}
 		x.Reset()
 		if x.Peek() != "validated" {

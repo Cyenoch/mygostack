@@ -163,6 +163,7 @@ type fieldNode interface {
 type leaf interface {
 	FullName() string
 	isActive() bool
+	isActiveReactive() bool
 	PeekStatus() FieldStatus
 	syncSignalEdit() bool
 	validateInternal(validationTrigger, *binding)
