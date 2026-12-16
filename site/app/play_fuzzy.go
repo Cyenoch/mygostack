@@ -376,13 +376,13 @@ func renderFuzzyPlayground(state *SiteState) {
 					})
 
 					ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Wrap(true), s.Gap(12), s.Align(s.Center)).Children(func() {
-						kit.Switch(multiTerm, "WithMultiTerm", kit.CheckOptions{})
-						kit.Switch(crossField, "WithCrossFieldTerms", kit.CheckOptions{})
-						kit.Switch(caseSensitive, "WithCaseSensitive", kit.CheckOptions{})
+						kit.Switch(multiTerm, "Multi-Term", kit.CheckOptions{})
+						kit.Switch(crossField, "Cross-Field Terms", kit.CheckOptions{})
+						kit.Switch(caseSensitive, "Case Sensitive", kit.CheckOptions{})
 					})
 
 					ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Align(s.Center), s.Wrap(true), s.Gap(8)).Children(func() {
-						ui.Text("WithMinScore:").BaseStyle(s.FontSize(kit.TypeScale.XS), s.FontWeight(kit.TypeScale.LabelWeight)).
+						ui.Text("Min Score:").BaseStyle(s.FontSize(kit.TypeScale.XS), s.FontWeight(kit.TypeScale.LabelWeight)).
 							Style(s.TextColor(func() s.Color { return tokens().TextMuted }))
 						choices := make([]kit.Choice, len(minScoreLabels))
 						for i, l := range minScoreLabels {

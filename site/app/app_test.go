@@ -267,7 +267,7 @@ func TestFormInspectorScopeCancelAndUseSubmit(t *testing.T) {
 	time.Sleep(45 * time.Millisecond)
 	tt.Frame()
 
-	if err := tt.Click("Enable Billing Scope (Scope.ActiveWhen)"); err != nil {
+	if err := tt.Click("Enable Billing Scope"); err != nil {
 		t.Fatal(err)
 	}
 	waitUntil(t, tt, 2*time.Second, func() bool {
@@ -289,12 +289,12 @@ func TestFormInspectorScopeCancelAndUseSubmit(t *testing.T) {
 		return tt.HasText("async handle available")
 	})
 
-	// Submit via ConfirmMorph -> Confirm Submit -> Saved!
-	if err := tt.Click("Save Profile"); err != nil {
+	// Submit via ConfirmMorph -> Confirm Save -> Saved!
+	if err := tt.Click("Save Changes"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	if err := tt.Click("Confirm Submit"); err != nil {
+	if err := tt.Click("Confirm Save"); err != nil {
 		t.Fatal(err)
 	}
 	waitUntil(t, tt, 2*time.Second, func() bool {
@@ -534,7 +534,7 @@ func TestSelectionInspectorZeroBasedBindFocus(t *testing.T) {
 		t.Fatal("expected Focused() to report Key 0")
 	}
 
-	if err := tt.Click("ClearFocus()"); err != nil {
+	if err := tt.Click("Clear Focus"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
@@ -576,7 +576,7 @@ func TestDBInspectorBatchTxAndUseLive(t *testing.T) {
 		return tt.HasExactText("5") && tt.HasText("Tx committed 2 upserts")
 	})
 
-	if err := tt.Click("db.Persist Preference: Auto-Archive Done"); err != nil {
+	if err := tt.Click("Auto-Archive Done Tasks"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Advance(60 * time.Millisecond)
@@ -601,8 +601,8 @@ func TestRouterInspectorSearchCodecAndGuard(t *testing.T) {
 		t.Fatalf("expected canonical query ?q=mygo+stack&cat=core,dx, texts=%v", tt.Texts())
 	}
 
-	// Toggle PreserveOrder off -> alphabetical keys (?cat=core,dx&q=mygo+stack)
-	if err := tt.Click("PreserveOrder"); err != nil {
+	// Toggle Preserve Param Order off -> alphabetical keys (?cat=core,dx&q=mygo+stack)
+	if err := tt.Click("Preserve Param Order"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
@@ -741,7 +741,7 @@ func TestPaceInspectorDebouncerAndThrottler(t *testing.T) {
 	}
 
 	// TriggerNow executes synchronously even during cooldown
-	if err := tt.Click("TriggerNow (Throttler)"); err != nil {
+	if err := tt.Click("Trigger Now"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()

@@ -102,7 +102,7 @@ func renderPacePlayground(state *SiteState) {
 							emitEvent(fmt.Sprintf("burst-%d", rawCount.Peek()+1))
 						})
 
-						kit.Button("TriggerNow (Throttler)", kit.ButtonOptions{
+						kit.Button("Trigger Now", kit.ButtonOptions{
 							Variant: kit.Secondary,
 							Size:    kit.Small,
 						}).OnClick(func() {

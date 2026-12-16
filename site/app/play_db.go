@@ -188,7 +188,7 @@ func renderDBPlayground(state *SiteState) {
 
 				// Isolated db.Persist preference toggle
 				ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Width(s.Fill), s.Wrap(true), s.Gap(10)).Children(func() {
-					kit.Switch(autoArchivePref, "db.Persist Preference: Auto-Archive Done", kit.CheckOptions{})
+					kit.Switch(autoArchivePref, "Auto-Archive Done Tasks", kit.CheckOptions{})
 					kit.BadgeWith(func() string {
 						st := prefStatus.Get()
 						return fmt.Sprintf("Store: %s (rev %d)", dbStateLabel(st.State), st.Revision)
@@ -201,7 +201,7 @@ func renderDBPlayground(state *SiteState) {
 					choices[i] = kit.Choice{Label: c}
 				}
 				kit.SegmentedControl(filterIdx, kit.Choices{
-					Label: "UseLive status filter",
+					Label: "Status filter",
 					Items: choices,
 				})
 

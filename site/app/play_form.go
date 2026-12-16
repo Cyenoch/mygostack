@@ -194,8 +194,8 @@ func renderFormPlayground(state *SiteState) {
 						})
 
 						ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Width(s.Fill), s.Wrap(true), s.Gap(10)).Children(func() {
-							kit.Switch(needsBilling, "Enable Billing Scope (Scope.ActiveWhen)", kit.CheckOptions{})
-							kit.Switch(simulate422, "Simulate Server 422 FieldErrors", kit.CheckOptions{})
+							kit.Switch(needsBilling, "Enable Billing Scope", kit.CheckOptions{})
+							kit.Switch(simulate422, "Simulate Server 422 Error", kit.CheckOptions{})
 						})
 
 						kit.BoundField("VAT ID", vatField, "Active only when Billing scope is ON (240ms async check)", func(sig *ui.Signal[string]) {
@@ -206,10 +206,10 @@ func renderFormPlayground(state *SiteState) {
 						}).Hidden(func() bool { return !needsBilling.Get() })
 
 						ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Align(s.Center), s.Wrap(true), s.Gap(8)).Children(func() {
-							kit.ConfirmMorph("Save Profile", submit, kit.ConfirmMorphOptions{
-								Prompt:       "Run form.UseSubmit?",
-								ConfirmLabel: "Confirm Submit",
-								PendingLabel: "Submitting...",
+							kit.ConfirmMorph("Save Changes", submit, kit.ConfirmMorphOptions{
+								Prompt:       "Save changes?",
+								ConfirmLabel: "Confirm Save",
+								PendingLabel: "Saving...",
 								DoneLabel:    "Saved",
 								ErrorLabel:   "Check Errors",
 							})

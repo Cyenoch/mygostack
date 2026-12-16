@@ -91,7 +91,7 @@ func renderSelectionPlayground(state *SiteState) {
 						// Policy toggles
 						ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Align(s.Center), s.Wrap(true), s.Gap(12)).Children(func() {
 							kit.Switch(multiMode, "Multiple Mode", kit.CheckOptions{})
-							kit.Switch(repairNearest, "RepairNearest (off = RepairClear)", kit.CheckOptions{})
+							kit.Switch(repairNearest, "Repair Focus to Nearest", kit.CheckOptions{})
 						})
 
 						// Action toolbar
@@ -122,7 +122,7 @@ func renderSelectionPlayground(state *SiteState) {
 									logs.Add("SelectAll() (skips disabled Key 4)")
 								})
 
-							kit.Button("Replace(1,3,5)", kit.ButtonOptions{Variant: kit.Secondary, Size: kit.Small}).
+							kit.Button("Select Keys 1, 3, 5", kit.ButtonOptions{Variant: kit.Secondary, Size: kit.Small}).
 								OnClick(func() {
 									sel.Replace(1, 3, 5)
 									logs.Add("Replace(1, 3, 5) preserving focus")
@@ -134,7 +134,7 @@ func renderSelectionPlayground(state *SiteState) {
 									logs.Add("Clear() selection")
 								})
 
-							kit.Button("ClearFocus()", kit.ButtonOptions{Variant: kit.Ghost, Size: kit.Small}).
+							kit.Button("Clear Focus", kit.ButtonOptions{Variant: kit.Ghost, Size: kit.Small}).
 								OnClick(func() {
 									sel.ClearFocus()
 									logs.Add("ClearFocus() -> Focused()=(0, false)")
@@ -166,7 +166,7 @@ func renderSelectionPlayground(state *SiteState) {
 									logs.Add(fmt.Sprintf("Removed Key %d -> SyncItems(%s)", fk, repairLabel))
 								})
 
-							kit.Button("Reset(items)", kit.ButtonOptions{Variant: kit.Ghost, Size: kit.Small}).
+							kit.Button("Reset Items", kit.ButtonOptions{Variant: kit.Ghost, Size: kit.Small}).
 								OnClick(func() {
 									base := defaultSelItems()
 									itemsSig.Set(base)

@@ -153,7 +153,7 @@ func renderRouterPlayground(state *SiteState) {
 				// SearchCodec Controls
 				ui.Column().BaseStyle(s.Width(s.Fill), s.Gap(10)).Children(func() {
 					kit.TextInput(queryText, kit.InputOptions{
-						Label:       "Query q (StrNorm)",
+						Label:       "Search query",
 						Placeholder: "Search query...",
 					})
 
@@ -189,8 +189,8 @@ func renderRouterPlayground(state *SiteState) {
 					})
 
 					ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Align(s.Center), s.Wrap(true), s.Gap(12)).Children(func() {
-						kit.Switch(preserveOrder, "PreserveOrder", kit.CheckOptions{})
-						kit.Switch(safeComma, `SafeChars: ","`, kit.CheckOptions{})
+						kit.Switch(preserveOrder, "Preserve Param Order", kit.CheckOptions{})
+						kit.Switch(safeComma, "Keep Commas Unescaped", kit.CheckOptions{})
 					})
 
 					// Raw query decode tester (including malformed %ZZ)
