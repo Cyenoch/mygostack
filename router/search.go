@@ -30,6 +30,9 @@ type searchField[S any] struct {
 // Search starts a bidirectional schema. Projections must point to fields on a zero S.
 func Search[S any]() SearchCodec[S] { return SearchCodec[S]{}.schema(nil) }
 
+// Err returns any validation error recorded while building the search schema.
+func (c SearchCodec[S]) Err() error { return c.err }
+
 func (c SearchCodec[S]) schema(fields []searchField[S]) SearchCodec[S] {
 	c.fields = fields
 	c.Decode = func(q QueryReader) (s S) {

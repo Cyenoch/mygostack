@@ -680,6 +680,16 @@ func TestTreeInputAndCanonicalMatch(t *testing.T) {
 	}
 }
 
+func TestSearchCodecErr(t *testing.T) {
+	duplicate := noteSearchCodec.Str("q", func(s *noteSearch) *string { return &s.Query }, "")
+	if err := duplicate.Err(); err == nil {
+		t.Fatal("duplicate key accepted before route construction")
+	}
+	if err := noteSearchCodec.Err(); err != nil {
+		t.Fatalf("extending a schema invalidated the original: %v", err)
+	}
+}
+
 func TestSearchOwnership(t *testing.T) {
 	type settings struct {
 		Lang    string
