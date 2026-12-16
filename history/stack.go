@@ -122,11 +122,15 @@ func (s *Stack[S]) State() S {
 }
 
 // Peek returns the current state without creating a reactive subscription.
+// WithClone makes Peek return a defensive copy, just like State.
 func (s *Stack[S]) Peek() S {
 	return s.cloneVal(s.state.Peek())
 }
 
 // StateSignal returns a read-only reactive reader for the current state.
+// Its Get and Peek methods return the stored snapshot directly, even with
+// WithClone. Treat slices, pointers and other shared data as immutable or
+// clone them before editing.
 func (s *Stack[S]) StateSignal() ui.Reader[S] {
 	return reader[S]{s.state}
 }
