@@ -437,4 +437,3 @@ func TestGatePoolReleaseLabelFIFOByLabel(t *testing.T) {
 		t.Fatalf("unexpected ReleaseLabel outcome: panic=%v deadlock=%v order=%v", sutPanic, deadlock, order)
 	}
 }
-
