@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/command"
@@ -23,6 +24,10 @@ func TestRegistryReadsOutsideComponent(t *testing.T) {
 		r.Prompt().Peek()
 		r.Binding("save").Peek()
 		r.CommandItems().Peek()
+		r.HintVisible("save").Peek()
+		r.HeldModifiers().Peek()
+		r.HeldKeys().Peek()
+		r.IsKeyHeld(ui.KeySpace).Peek()
 	})
 	if allocs != 0 {
 		t.Fatalf("polling allocated %v objects per iteration", allocs)
@@ -255,4 +260,112 @@ func BenchmarkCategory(b *testing.B) {
 			b.Fatalf("got %q", got)
 		}
 	})
+}
+
+func TestHoldToRevealHintsAndModes(t *testing.T) {
+	r := NewRegistry() // default HintMatching, HintDelay 250ms
+	if r.HintMode().Peek() != HintMatching {
+		t.Fatalf("default HintMode = %v, want HintMatching", r.HintMode().Peek())
+	}
+	enabled := ui.NewSignal(true)
+	run := func(ExecContext) {}
+	r.RegisterAll(
+		Spec{ID: "save", Label: "Save", Shortcuts: []Chord{MustChord("Mod+Shift+S")}, Enabled: enabled.Get, Run: run},
+		Spec{ID: "find", Label: "Find", Shortcuts: []Chord{MustChord("Mod+F")}, Run: run},
+		Spec{ID: "altOnly", Label: "Alt", Shortcuts: []Chord{Single(ui.Alt, ui.KeyA)}, Run: run},
+		Spec{ID: "inbox", Label: "Inbox", Shortcuts: []Chord{MustChord("g i")}, Run: run},
+		Spec{ID: "edit", Label: "Edit", Scopes: []Scope{"editor"}, Shortcuts: []Chord{MustChord("Mod+E")}, Run: run},
+		Spec{ID: "noKey", Label: "NoKey", Run: run},
+	)
+
+	var saveBtn ui.Reader[ButtonState]
+	w := tester(t, func() {
+		Mount(r)
+		saveBtn = r.Binding("save")
+	})
+
+	// Initially no hints visible when no modifiers are held.
+	if r.HintVisible("save").Peek() || saveBtn.Peek().ShowHint || r.HintVisible("inbox").Peek() || r.HintVisible("noKey").Peek() {
+		t.Fatal("hints should start hidden in HintMatching")
+	}
+
+	// Hold Mod (subset of Mod+Shift+S and Mod+F), check delay before and at 250ms.
+	w.HoldModifiers(ui.Cmd)
+	w.Advance(200 * time.Millisecond)
+	if r.HintVisible("save").Peek() || r.HintVisible("find").Peek() {
+		t.Fatal("hint revealed before 250ms HintDelay")
+	}
+	w.Advance(50 * time.Millisecond)
+	if !r.HintVisible("save").Peek() || !saveBtn.Peek().ShowHint || !r.HintVisible("find").Peek() {
+		t.Fatal("expected Mod+Shift+S and Mod+F hints after 250ms")
+	}
+	if r.HintVisible("altOnly").Peek() || r.HintVisible("inbox").Peek() || r.HintVisible("edit").Peek() || r.HintVisible("noKey").Peek() {
+		t.Fatal("unexpected hint for non-matching, out-of-scope, or keyless action")
+	}
+
+	// Adding an unrelated modifier hides save/find; disabled hides save.
+	w.HoldModifiers(ui.Cmd | ui.Alt)
+	if r.HintVisible("save").Peek() || r.HintVisible("find").Peek() {
+		t.Fatal("unrelated modifier should hide hints")
+	}
+	w.HoldModifiers(ui.Cmd | ui.Shift)
+	if !r.HintVisible("save").Peek() || r.HintVisible("find").Peek() {
+		t.Fatal("expected only save (Mod+Shift+S) for Mod+Shift")
+	}
+	enabled.Set(false)
+	if r.HintVisible("save").Peek() || saveBtn.Peek().ShowHint {
+		t.Fatal("disabled action should not show hint in HintMatching")
+	}
+	enabled.Set(true)
+
+	// Releasing modifiers before delay cancels timer cleanly (zero stuck hints).
+	w.HoldModifiers(0)
+	w.HoldModifiers(ui.Cmd)
+	w.Advance(100 * time.Millisecond)
+	w.HoldModifiers(0)
+	w.Advance(300 * time.Millisecond)
+	if r.HintVisible("save").Peek() || r.HintVisible("find").Peek() {
+		t.Fatal("cancelled modifier timer leaked hint visibility")
+	}
+
+	// Multi-step chord prefix reveals matching actions immediately without modifier delay.
+	w.Key(0, ui.KeyG)
+	if !r.HintVisible("inbox").Peek() || r.HintVisible("save").Peek() {
+		t.Fatalf("chord prefix hint mismatch: inbox=%v save=%v", r.HintVisible("inbox").Peek(), r.HintVisible("save").Peek())
+	}
+	w.Key(0, ui.KeyEscape)
+	if r.HintVisible("inbox").Peek() {
+		t.Fatal("cancelled chord did not hide hint")
+	}
+
+	// HintActive vs HintAll vs HintOff.
+	r.SetHintMode(HintActive)
+	if !r.HintVisible("find").Peek() || r.HintVisible("edit").Peek() || r.HintVisible("noKey").Peek() {
+		t.Fatal("HintActive mismatch")
+	}
+	enabled.Set(false)
+	if r.HintVisible("save").Peek() {
+		t.Fatal("disabled action showed hint in HintActive")
+	}
+	r.SetHintMode(HintAll)
+	if !r.HintVisible("save").Peek() || !r.HintVisible("edit").Peek() || r.HintVisible("noKey").Peek() {
+		t.Fatal("HintAll mismatch")
+	}
+	r.SetHintMode(HintOff)
+	if r.HintVisible("save").Peek() || r.HintVisible("find").Peek() || r.HintVisible("edit").Peek() {
+		t.Fatal("HintOff should hide all hints")
+	}
+
+	// Negative HintDelay shows immediately without waiting.
+	r2 := NewRegistry(RegistryOptions{HintDelay: -1})
+	r2.Register(Spec{ID: "save", Shortcuts: []Chord{MustChord("Mod+S")}, Run: run})
+	w2 := tester(t, func() { Mount(r2) })
+	w2.HoldModifiers(ui.Cmd)
+	if !r2.HintVisible("save").Peek() {
+		t.Fatal("negative HintDelay should reveal immediately")
+	}
+	w2.SetWindowActive(false)
+	if r2.HintVisible("save").Peek() {
+		t.Fatal("window blur should clear hint")
+	}
 }

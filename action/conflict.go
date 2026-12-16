@@ -25,15 +25,23 @@ type Conflict struct {
 	Kind              ConflictKind
 }
 
-func cloneChords(id ID, chords []Chord) []Chord {
+func validateAndCloneChords(id ID, chords []Chord) ([]Chord, error) {
 	out := make([]Chord, 0, len(chords))
 	for _, chord := range chords {
 		if len(chord) == 0 || slices.ContainsFunc(chord, ui.KeyShortcut.IsZero) {
-			panic(fmt.Sprintf("action: invalid chord for %q", id))
+			return nil, fmt.Errorf("action: invalid chord for %q", id)
 		}
 		if !slices.ContainsFunc(out, func(old Chord) bool { return slices.Equal(old, chord) }) {
 			out = append(out, slices.Clone(chord))
 		}
+	}
+	return out, nil
+}
+
+func cloneChords(id ID, chords []Chord) []Chord {
+	out, err := validateAndCloneChords(id, chords)
+	if err != nil {
+		panic(err.Error())
 	}
 	return out
 }
@@ -58,7 +66,7 @@ func (r *Registry) Conflicts() []Conflict {
 func conflicts(actions []*Spec, s *Spec, chord Chord) iter.Seq[Conflict] {
 	return func(yield func(Conflict) bool) {
 		for _, other := range actions {
-			if other == s {
+			if other == s || other.Trigger != s.Trigger {
 				continue
 			}
 			for _, old := range other.Shortcuts {

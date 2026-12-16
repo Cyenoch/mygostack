@@ -108,6 +108,7 @@ func (r *Registry) FillMenuGroups(m *ui.Menu, groups ...[]ID) {
 type ButtonState struct {
 	Label, Tooltip, ShortcutText                  string
 	Visible, Enabled, Checked, HasChecked, Danger bool
+	ShowHint                                      bool
 }
 
 type buttonReader struct {
@@ -136,7 +137,83 @@ func (reader buttonReader) Get() ButtonState {
 	if b.ShortcutText != "" {
 		b.Tooltip += " (" + b.ShortcutText + ")"
 	}
+	b.ShowHint = reader.r.hintVisible(s)
 	return b
+}
+
+// HintMode returns a reactive reader of the registry's shortcut hint mode.
+func (r *Registry) HintMode() ui.Reader[HintMode] {
+	if r == nil {
+		return hintModeReader{}
+	}
+	return r.hintMode
+}
+
+// SetHintMode changes the shortcut hint reveal policy.
+func (r *Registry) SetHintMode(mode HintMode) {
+	if r == nil {
+		return
+	}
+	r.hintMode.Set(mode)
+}
+
+type hintModeReader struct{}
+
+func (hintModeReader) Get() HintMode  { return HintOff }
+func (hintModeReader) Peek() HintMode { return HintOff }
+
+type hintReader struct {
+	r  *Registry
+	id ID
+}
+
+// HintVisible returns a reactive reader reporting whether id's shortcut hint
+// should currently be shown according to [Registry.HintMode].
+func (r *Registry) HintVisible(id ID) ui.Reader[bool] {
+	return hintReader{r, id}
+}
+
+func (h hintReader) Peek() bool { return ui.Untrack(h.Get) }
+
+func (h hintReader) Get() bool {
+	if h.r == nil || h.id == "" {
+		return false
+	}
+	h.r.revision.Get()
+	return h.r.hintVisible(h.r.byID[h.id])
+}
+
+func (r *Registry) hintVisible(s *Spec) bool {
+	mode := r.hintMode.Get()
+	if s == nil || len(s.Shortcuts) == 0 {
+		return false
+	}
+	switch mode {
+	case HintOff:
+		return false
+	case HintAll:
+		return true
+	case HintActive:
+		return r.available(s)
+	case HintMatching:
+		if !r.available(s) {
+			return false
+		}
+		if r.hintModsReady.Get() {
+			if held := r.heldMods.Get(); held != 0 {
+				if p := s.primary(); len(p) > 0 && held&^p[0].Mods == 0 {
+					return true
+				}
+			}
+		}
+		if n := r.prefix.Get(); n != nil {
+			_, ok := n.specs[s]
+			return ok
+		}
+		return false
+	default:
+		return false
+	}
 }
 
 // CheatSheetEntry lists the platform-formatted shortcuts for one action.

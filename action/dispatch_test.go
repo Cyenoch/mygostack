@@ -716,3 +716,312 @@ func BenchmarkUseOverlayInputToggle(b *testing.B) {
 		b.Fatalf("toggles=%d want=%d", toggles, b.N)
 	}
 }
+
+func TestHeldKeysModifiersAndWindowBlurReset(t *testing.T) {
+	r := NewRegistry()
+	var spaceWakeups, aWakeups int
+	w := tester(t, func() {
+		Mount(r)
+		ui.Button("FocusTarget")
+		ui.Watch(r.IsKeyHeld(ui.KeySpace).Get, func(on, _ bool) {
+			spaceWakeups++
+		})
+		ui.Watch(r.IsKeyHeld(ui.KeyA).Get, func(on, _ bool) {
+			aWakeups++
+		})
+	})
+
+	// Initial watch run: 1 wakeup each, false.
+	if spaceWakeups != 1 || aWakeups != 1 {
+		t.Fatalf("initial wakeups space=%d a=%d", spaceWakeups, aWakeups)
+	}
+
+	// Hold Space (unfocused window): only Space watcher wakes, A does not.
+	w.KeyPress(0, ui.KeySpace)
+	if !r.IsKeyHeld(ui.KeySpace).Peek() || r.IsKeyHeld(ui.KeyA).Peek() {
+		t.Fatalf("unexpected held state space=%v a=%v", r.IsKeyHeld(ui.KeySpace).Peek(), r.IsKeyHeld(ui.KeyA).Peek())
+	}
+	if spaceWakeups != 2 || aWakeups != 1 {
+		t.Fatalf("holding Space woke A: space=%d a=%d", spaceWakeups, aWakeups)
+	}
+
+	// HeldKeys() returns a safe snapshot; mutating it must not mutate internal state.
+	snap := r.HeldKeys().Peek()
+	if !slices.Equal(snap, []ui.Key{ui.KeySpace}) {
+		t.Fatalf("HeldKeys = %v", snap)
+	}
+	snap[0] = ui.KeyZ
+	if !slices.Equal(r.HeldKeys().Peek(), []ui.Key{ui.KeySpace}) {
+		t.Fatal("mutating HeldKeys() snapshot mutated internal state")
+	}
+
+	// Focus an element and press Shift+A; both Space and A are held, HeldModifiers tracks Shift.
+	if err := w.Focus("FocusTarget"); err != nil {
+		t.Fatal(err)
+	}
+	w.HoldModifiers(ui.Shift)
+	if r.HeldModifiers().Peek() != ui.Shift {
+		t.Fatalf("HeldModifiers = %v, want Shift", r.HeldModifiers().Peek())
+	}
+	w.KeyPress(ui.Shift, ui.KeyA)
+	if !r.IsKeyHeld(ui.KeyA).Peek() || aWakeups != 2 {
+		t.Fatalf("A not held or wrong wakeups=%d", aWakeups)
+	}
+	if !slices.Equal(r.HeldKeys().Peek(), []ui.Key{ui.KeySpace, ui.KeyA}) {
+		t.Fatalf("HeldKeys = %v", r.HeldKeys().Peek())
+	}
+
+	// WindowActive becomes false (Alt+Tab / Cmd+Tab): clears ALL held keys & modifiers immediately.
+	w.SetWindowActive(false)
+	if r.HeldKeys().Peek() != nil || r.HeldModifiers().Peek() != 0 ||
+		r.IsKeyHeld(ui.KeySpace).Peek() || r.IsKeyHeld(ui.KeyA).Peek() {
+		t.Fatalf("stuck keys after SetWindowActive(false): keys=%v mods=%v", r.HeldKeys().Peek(), r.HeldModifiers().Peek())
+	}
+
+	// Reactivate and release previously held keys: stays clean (zero stuck keys).
+	w.SetWindowActive(true)
+	w.KeyRelease(0, ui.KeySpace)
+	w.KeyRelease(0, ui.KeyA)
+	w.HoldModifiers(0)
+	if r.HeldKeys().Peek() != nil || r.HeldModifiers().Peek() != 0 {
+		t.Fatalf("keys stuck after reactivation: keys=%v mods=%v", r.HeldKeys().Peek(), r.HeldModifiers().Peek())
+	}
+}
+
+func TestHeldKeysClearedOnMountCleanup(t *testing.T) {
+	r := NewRegistry()
+	mounted := ui.NewSignal(true)
+	w := tester(t, func() {
+		ui.Show(mounted, func() { Mount(r) })
+	})
+	w.HoldModifiers(ui.Cmd)
+	w.KeyPress(ui.Cmd, ui.KeyK)
+	if !r.IsKeyHeld(ui.KeyK).Peek() || r.HeldModifiers().Peek() != ui.Cmd {
+		t.Fatal("expected K and Cmd held before unmount")
+	}
+	mounted.Set(false)
+	w.Frame()
+	if r.HeldKeys().Peek() != nil || r.HeldModifiers().Peek() != 0 || r.IsKeyHeld(ui.KeyK).Peek() {
+		t.Fatalf("Mount cleanup leaked held state: keys=%v mods=%v", r.HeldKeys().Peek(), r.HeldModifiers().Peek())
+	}
+}
+
+func TestTriggerKeyUpAndRequireReset(t *testing.T) {
+	r := NewRegistry()
+	var events []string
+	enabled := ui.NewSignal(true)
+	r.RegisterAll(
+		Spec{
+			ID:           "panStart",
+			Trigger:      TriggerKeyDown,
+			RequireReset: true,
+			Shortcuts:    []Chord{Single(0, ui.KeySpace)},
+			Run:          func(ExecContext) { events = append(events, "panStart") },
+		},
+		Spec{
+			ID:        "panEnd",
+			Trigger:   TriggerKeyUp,
+			Shortcuts: []Chord{Single(0, ui.KeySpace)},
+			Enabled:   enabled.Get,
+			Run:       func(ExecContext) { events = append(events, "panEnd") },
+		},
+		Spec{
+			ID:        "multiUpIgnored",
+			Trigger:   TriggerKeyUp,
+			Shortcuts: []Chord{MustChord("g i")},
+			Run:       func(ExecContext) { events = append(events, "multiUp") },
+		},
+		Spec{
+			ID:           "repeatSave",
+			RequireReset: true,
+			Shortcuts:    []Chord{MustChord("Mod+S")},
+			Run:          func(ExecContext) { events = append(events, "save") },
+		},
+	)
+	if got := r.Conflicts(); len(got) != 0 {
+		t.Fatalf("KeyDown and KeyUp on same key should not conflict: %+v", got)
+	}
+
+	w := tester(t, func() {
+		Mount(r)
+		ui.TextInput(ui.NewSignal("")).Label("Editor")
+	})
+
+	// Hold Space: panStart fires once even with key repeats and duplicate keydown.
+	w.KeyPress(0, ui.KeySpace)
+	w.KeyRepeat(0, ui.KeySpace)
+	w.KeyPress(0, ui.KeySpace)
+	if !slices.Equal(events, []string{"panStart"}) {
+		t.Fatalf("RequireReset failed on Space hold: %v", events)
+	}
+
+	// Release Space: panEnd fires on KeyUp, and Space can now fire panStart again.
+	w.KeyRelease(0, ui.KeySpace)
+	if !slices.Equal(events, []string{"panStart", "panEnd"}) {
+		t.Fatalf("TriggerKeyUp did not fire: %v", events)
+	}
+	w.KeyPress(0, ui.KeySpace)
+	if !slices.Equal(events, []string{"panStart", "panEnd", "panStart"}) {
+		t.Fatalf("RequireReset did not unlock after release: %v", events)
+	}
+
+	// Window blur unlocks RequireReset and suppresses TriggerKeyUp while inactive.
+	w.SetWindowActive(false)
+	w.KeyRelease(0, ui.KeySpace)
+	w.SetWindowActive(true)
+	if !slices.Equal(events, []string{"panStart", "panEnd", "panStart"}) {
+		t.Fatalf("KeyUp fired while window inactive: %v", events)
+	}
+
+	// RepeatSave RequireReset unlocked by SetWindowActive(false) -> SetWindowActive(true).
+	w.KeyPress(ui.Cmd, ui.KeyS)
+	w.KeyRepeat(ui.Cmd, ui.KeyS)
+	w.SetWindowActive(false)
+	w.SetWindowActive(true)
+	w.KeyPress(ui.Cmd, ui.KeyS)
+	w.KeyRelease(ui.Cmd, ui.KeyS)
+	if !slices.Equal(events, []string{"panStart", "panEnd", "panStart", "save", "save"}) {
+		t.Fatalf("RequireReset blur recovery mismatch: %v", events)
+	}
+
+	// Multi-step TriggerKeyUp does not fire on KeyUp.
+	w.Key(0, ui.KeyG)
+	w.Key(0, ui.KeyI)
+	if slices.Contains(events, "multiUp") {
+		t.Fatalf("multi-step chord fired TriggerKeyUp: %v", events)
+	}
+
+	// TriggerKeyUp respects Enabled, PauseShortcuts, and FocusTakesText.
+	events = nil
+	enabled.Set(false)
+	w.Key(0, ui.KeySpace)
+	enabled.Set(true)
+	r.PauseShortcuts(true)
+	w.Key(0, ui.KeySpace)
+	r.PauseShortcuts(false)
+	if err := w.Focus("Editor"); err != nil {
+		t.Fatal(err)
+	}
+	w.Key(0, ui.KeySpace)
+	if !slices.Equal(events, []string{"panStart"}) {
+		t.Fatalf("gated KeyUp fired unexpectedly: %v", events)
+	}
+}
+
+func TestTriggerKeyUpDoesNotFireOnSurfaceBlur(t *testing.T) {
+	r := NewRegistry()
+	var events []string
+	r.RegisterAll(
+		Spec{ID: "panStart", Trigger: TriggerKeyDown, Shortcuts: []Chord{Single(0, ui.KeySpace)}, Run: func(ExecContext) { events = append(events, "panStart") }},
+		Spec{ID: "panEnd", Trigger: TriggerKeyUp, Shortcuts: []Chord{Single(0, ui.KeySpace)}, Run: func(ExecContext) { events = append(events, "panEnd") }},
+		Spec{ID: "cmdUp", Trigger: TriggerKeyUp, Shortcuts: []Chord{Single(ui.Cmd, ui.KeyK)}, Run: func(ExecContext) { events = append(events, "cmdUp") }},
+	)
+	focused := ui.NewSignal(true)
+	w := tester(t, func() {
+		Mount(r)
+		ui.Show(focused, func() {
+			ui.Button("Canvas").AutoFocus()
+		})
+	})
+
+	// Single key held in focused element: SetFocused(false) (SurfaceBlur) must NOT fire TriggerKeyUp.
+	w.KeyPress(0, ui.KeySpace)
+	w.SetFocused(false)
+	if !slices.Equal(events, []string{"panStart"}) {
+		t.Fatalf("SurfaceBlur with focused element fired KeyUp: %v", events)
+	}
+	w.SetFocused(true)
+	w.KeyRelease(0, ui.KeySpace)
+
+	// Unfocused window with bulk keys held: SetFocused(false) must NOT fire TriggerKeyUp.
+	focused.Set(false)
+	w.Frame()
+	events = nil
+	w.KeyPress(0, ui.KeySpace)
+	w.KeyPress(0, ui.KeyA)
+	w.SetFocused(false)
+	if !slices.Equal(events, []string{"panStart"}) {
+		t.Fatalf("SurfaceBlur bulk clear fired KeyUp: %v", events)
+	}
+	w.SetFocused(true)
+	w.KeyRelease(0, ui.KeySpace)
+	w.KeyRelease(0, ui.KeyA)
+
+	// Unfocused window with modified key held: SetFocused(false) clears mods and must NOT fire TriggerKeyUp.
+	events = nil
+	w.KeyPress(ui.Cmd, ui.KeyK)
+	w.SetFocused(false)
+	if len(events) != 0 {
+		t.Fatalf("SurfaceBlur with modified key fired KeyUp: %v", events)
+	}
+}
+
+func TestRequireResetAllowsMacOSEditCommands(t *testing.T) {
+	if ui.Cmd != ui.Super {
+		t.Skip("Edit menu forwarding uses macOS keys")
+	}
+	r := NewRegistry()
+	var runs int
+	r.Register(Spec{
+		ID:           "copy",
+		RequireReset: true,
+		Shortcuts:    []Chord{MustChord("Mod+C")},
+		Run:          func(ExecContext) { runs++ },
+	})
+	w := tester(t, func() { Mount(r) })
+	w.Command("copy")
+	w.Command("copy")
+	if runs != 2 {
+		t.Fatalf("SurfaceCommand locked out by RequireReset: runs=%d, want 2", runs)
+	}
+	// Keyboard press still enforces RequireReset until release.
+	w.KeyPress(ui.Cmd, ui.KeyC)
+	w.KeyRepeat(ui.Cmd, ui.KeyC)
+	if runs != 3 {
+		t.Fatalf("keyboard RequireReset failed: runs=%d, want 3", runs)
+	}
+	w.KeyRelease(ui.Cmd, ui.KeyC)
+	w.Key(ui.Cmd, ui.KeyC)
+	if runs != 4 {
+		t.Fatalf("keyboard release did not reset: runs=%d, want 4", runs)
+	}
+}
+
+func TestTriggerKeyUpFiresWhenFocusMovesOutOfRoot(t *testing.T) {
+	r := NewRegistry()
+	open := ui.NewSignal(false)
+	var events []string
+	r.RegisterAll(
+		Spec{
+			ID:        "panStart",
+			Trigger:   TriggerKeyDown,
+			Shortcuts: []Chord{Single(0, ui.KeySpace)},
+			Run: func(ExecContext) {
+				events = append(events, "panStart")
+				open.Set(true)
+			},
+		},
+		Spec{
+			ID:        "panEnd",
+			Trigger:   TriggerKeyUp,
+			Shortcuts: []Chord{Single(0, ui.KeySpace)},
+			Run:       func(ExecContext) { events = append(events, "panEnd") },
+		},
+	)
+	w := tester(t, func() {
+		Mount(r)
+		ui.Button("RootBtn").AutoFocus()
+		ui.Dialog(open, func(ui.Element) {
+			ui.Button("DialogBtn").AutoFocus()
+		})
+	})
+
+	w.KeyPress(0, ui.KeySpace)
+	if !open.Peek() {
+		t.Fatal("expected Dialog to open on KeyPress(Space)")
+	}
+	w.KeyRelease(0, ui.KeySpace)
+	if !slices.Equal(events, []string{"panStart", "panEnd"}) {
+		t.Fatalf("TriggerKeyUp dropped after focus left root: %v", events)
+	}
+}
