@@ -1,6 +1,6 @@
 # MyGo Stack
 
-Headless, zero-reflection application primitives for [MyGo](https://github.com/egoist/mygo) (`v1.0.0-beta.13+`) and Go `1.27+`.
+Headless, zero-reflection application primitives for [MyGo](https://github.com/egoist/mygo) (`v1.0.0-beta.13+`) and Go `1.27.3+`.
 
 `MyGo Stack` (`github.com/Cyenoch/mygostack`) depends directly on `github.com/egoist/mygo` alone—with zero styling opinions, zero direct `reflect` or `regexp` imports, and **zero cross-imports** among all 11 top-level packages.
 
@@ -130,7 +130,7 @@ Because `ui.Router` does not yet expose an upstream `BeforeNavigate` hook, `Rout
 
 Fine-grained shared async cache, ref-counted singleflight coordinator, and UI-thread mutations:
 
-- **Typed Families & 4-Level Invalidation**: `Define[K comparable, V any]` + `NewTag[T]` inverted index supporting `Invalidate`, `InvalidateFamily`, `InvalidateWhere`, and `InvalidateTag`.
+- **Typed Families, Seeding & 4-Level Invalidation**: `Define[K comparable, V any]` + `NewTag[T]` inverted index supporting `SeedIfAbsent` (cold-cache seeding without clobbering existing data or in-flight fetches), `Invalidate`, `InvalidateFamily`, `InvalidateWhere`, and `InvalidateTag`.
 - **Zero-Angle-Bracket Subscription Options & Placeholders**: Fixed-key `UseKey`, reactive `Use`, and gated `UseConditional` accept `Option` values (`KeepPreviousData()`, `WithRefetchInterval`, `WithRefetchOnFocus`, `WithRefetchOnReconnect`, `WithPauseOnMetered`). Configure a family-level fallback via `QueryDef.WithPlaceholder(fn)`, or override per subscription with `query.WithPlaceholder(fn).UseKey(...)` (including `nil`).
 - **`View` 3-Slot `ui.DynamicOn`**: Maps the 6-state `Phase` (`PhaseLoading`, `PhasePlaceholder`, `PhaseReady`, `PhaseRefreshing`, `PhaseError`, `PhaseStaleError`) into `Loading`, `Error`, and `Content: func(data ui.Reader[V]) ui.Element` without unmounting live content during SWR refreshes.
 - **`UseMutation` Lifecycle & Atomic Rollback**: Owner-scoped mutations with `OnMutate` (using `client.SetDataRollback(def, key, val)` for an idempotent, generation-safe rollback closure), `OnSuccess`, `OnError`, and `OnSettled` executing on the UI thread, `Mutate` / `MutateAsync`, and reactive `Phase`, `Pending`, `IsPending`, `Data`, `Err`, and `Reset`.
@@ -224,29 +224,34 @@ f.SubmitWith(func() func(context.Context) error {
 Reactive local collections, live queries, SQL transaction invalidation, and cross-platform preferences—with strict **zero-SQLite / zero-WASM-pollution isolation**:
 
 - **Zero SQLite/WASM Pollution Architecture**: Neither `db` nor `db/persist` imports `database/sql`, `modernc.org/sqlite`, `ncruces/go-sqlite3`, or `sqlc`. `db/sqltx` is an isolated `database/sql` bridge (`sqltx.Tx`), and [`examples/db-sqlite`](examples/db-sqlite) lives in its own standalone `go.mod` module so root `go.mod` and `GOOS=js GOARCH=wasm` builds stay completely clean.
-- **Reactive `Collection[K, T]` & `UseLive`**: Insertion-ordered immutable snapshots with atomic optimistic `Tx` (`Batch[K, T]`, returning `ErrConflict` on concurrent writes), `Hub` / `Table[K]` row- or table-level invalidation (`Table.Row(k)` / `Table.All()`), and `UseLive(win, hub, keyFn, depFn, runFn, active...)` with `Optimistic(apply)` rollback and route-activity pausing.
-- **Cross-Platform `Persist[T]`**: Returns a reactive `*ui.Signal[T]` backed by `persist.OpenFile` (atomic temp-file + fsync + file-watch on desktop/mobile), `persist.OpenWebStorage` (`localStorage` + `storage` events on `js/wasm`), or `persist.OpenMemory` / `persist.NewMemory`, with `Debounce`, `Equal`, `Codec`, and `Migrate`.
+- **Reactive `Collection[K, T]`, `UseLive` & `Hub` Key Safety**: Insertion-ordered immutable snapshots with atomic optimistic `Tx` (`Batch[K, T]`, returning `ErrConflict` on concurrent writes), `Hub` / `Table[K]` row- or table-level invalidation (`Table.Row(k)` / `Table.All()`) with zero-reflection per-table key type enforcement across `Subscribe`, `Publish`, `UseLive`, and `sqltx.Tx` pre-commit `BindKeys`, and `UseLive(hub, keyFn, depFn, runFn, db.LiveOptions{Active: ...})` with `Optimistic(apply)` rollback and route-activity pausing.
+- **Cross-Platform `Persist[T]` & `UseStatus`**: `Persist` returns a reactive `*ui.Signal[T]` backed by `persist.OpenFile` (atomic temp-file + fsync + file-watch on desktop/mobile), `persist.OpenWebStorage` (`localStorage` + `storage` events on `js/wasm`), or `persist.OpenMemory` / `persist.NewMemory`, configured with zero-angle-bracket `Debounce` / `Migrate` options or typed `db.Codec(enc, dec).Equal(eq).Persist(...)` chains; `UseStatus(store, key)` exposes a read-only `ui.Reader[Status]` without starting I/O.
 
 ```go
 // 1. In-memory reactive collection + UseLive query (also works with db/sqltx + SQLite):
 todos := db.NewCollection(func(t Todo) int64 { return t.ID })
 todos.Upsert(Todo{ID: 1, Title: "Write docs"})
 
-live := db.UseLive(ui.Current(), todos.Hub(), selectedID.Get, todos.Table().Row,
+live := db.UseLive(todos.Hub(), selectedID.Get, todos.Table().Row,
 	func(_ context.Context, id int64) (Todo, error) {
 		t, _ := todos.Get(id)
 		return t, nil
 	},
+	db.LiveOptions{Active: active},
 )
 ui.Text(func() string { return live.Get().Value.Title })
 
-// 2. Persistent preference signal (desktop/mobile OpenFile, js/wasm OpenWebStorage):
+// 2. Persistent preference signal + read-only status (desktop/mobile OpenFile, js/wasm OpenWebStorage):
 store := persist.OpenMemory() // or persist.OpenFile("") / persist.OpenWebStorage("myapp")
-theme := db.Persist(store, "theme", "light", db.Debounce[string](200*time.Millisecond))
+theme := db.Persist(store, "theme", "light", db.Debounce(200*time.Millisecond))
+prefs := db.Codec(encodePrefs, decodePrefs).Equal(equalPrefs).
+	Persist(store, "prefs", defaultPrefs, db.Migrate(2, migratePrefs))
+themeStatus := db.UseStatus(store, "theme")
+_ = themeStatus.Get().State
 ```
 
 ```go
-// 3. Optional SQL transaction invalidation bridge (db/sqltx):
+// 3. Optional SQL transaction invalidation bridge (db/sqltx validates key types via BindKeys before commit):
 err := sqltx.Tx(ctx, sqlDB, &hub, func(tx *sql.Tx, changes *db.Changes) error {
 	if _, err := tx.ExecContext(ctx, "UPDATE todos SET title=? WHERE id=?", title, id); err != nil {
 		return err
@@ -290,20 +295,34 @@ ui.Watch(debounced.Get, func(q, _ string) { searchQ.Enqueue(q) })
 
 Zero-reflection headless row pipeline for `ui.Table` and custom data grids:
 
-- **Memoized Pipeline**: `Ordered` / `By` typed fields, `Searchable` / `Display` / `GroupKey` columns, `Filtering` / `GlobalFilter`, `Sorting` / `ParseSortSpecs` / `FormatSortSpecs`, `Faceting` (`Facet`, `FacetedValues`, `MinMax`), `Grouping` / `GroupThenSort` / `Tree` / `Expanding`, `Avg`/`Count`/`Min`/`Max`/`Sum` aggregates, `Pagination` / `ManualPagination`, `ColumnLayout` (`SetPin`, `SetVisible`, `SetWidth`), and `RowSelection`.
-- **Native `ui.Table` Wiring**: Shares `grid.Rows`, `grid.Selected()`, `grid.Layout()`, and `grid.SortBy()` directly with `ui.Table` with zero extra filter/sort passes on resize or selection.
+- **Orthogonal Column Composition & Typed `ColumnRef`**: Compile each `Field` once with independent `ColumnOption` slots (`field.Column(table.Searchable(field), table.GroupKey(field, encode), agg).Header(...)` or `SearchText` for formatted values); pass any `ColumnRef` (`Field`, `Column`, or `table.ID("actions")`) to `Grouping`, `SetPin`, `SetVisible`, and `SetWidth`, and validate persisted column IDs with `LookupColumn`.
+- **Memoized Pipeline**: `Ordered` / `By` typed fields, `Display` columns, `Filtering` / `GlobalFilter`, `Sorting` / `ParseSortSpecs` / `FormatSortSpecs`, `Faceting` (`Facet`, `FacetedValues`, `MinMax`), `Grouping` / `GroupThenSort` / `Tree` / `Expanding`, `Avg`/`Count`/`Min`/`Max`/`Sum` aggregates (standalone `Value(row)` or column-bound for group sorting), `Pagination` / `ManualPagination`, `ColumnLayout`, and `RowSelection`.
+- **Native `ui.Table` Wiring & Flex Layout**: `grid.UIColumns()` returns a borrowed read-only mount snapshot without subscribing (no manual `ui.Untrack` needed); `grid.VisibleColumns()` tracks live widths/offsets reactively; `Width: 0` shares remaining space across unpinned columns (`SetWidth(col, 0)` requests flex; pinned flex columns fall back to declared/min/60 DIPs), and `RestoreLayout` preserves preferred order while resetting omitted widths.
 
 ```go
 team := table.Ordered("team", func(r Record) string { return r.Team })
+region := table.Ordered("region", func(r Record) string { return r.Region })
 cost := table.Ordered("cost", func(r Record) int64 { return r.Cents })
+count := table.Count(team)
+total := table.Sum(cost)
+
 grid := table.New(records.Get, Record.Key,
-	[]table.Column[Record]{table.Searchable(team), table.Sum(cost).Column()},
+	[]table.Column[Record]{
+		team.Column(table.Searchable(team), table.GroupKey(team, strings.ToUpper), count).
+			Header(ui.TableColumn{Title: "Team"}),
+		region.Column(table.GroupKey(region, func(v string) string { return v })),
+		cost.Column(table.SearchText(cost, formatCents), total),
+		table.Display[Record]("actions"),
+	},
 	table.Filtering(), table.GlobalFilter(), table.Sorting(), table.Faceting(),
+	table.Grouping(team, region), table.GroupThenSort(),
 	table.Pagination(50), table.ColumnLayout(), table.RowSelection(),
 )
+grid.SetWidth(cost, 140)
+grid.SetPin(table.ID("actions"), table.Right)
 teams := table.Facet(grid, team)
 
-ui.Table(grid.Rows, table.Row[Record].ID, ui.Untrack(grid.UIColumns), renderCell).
+ui.Table(grid.Rows, table.Row[Record].ID, grid.UIColumns(), renderCell).
 	Header(table.Row[Record].IsGroup).
 	SelectMany(grid.Selected()).
 	Columns(grid.Layout()).
@@ -316,16 +335,19 @@ ui.Table(grid.Rows, table.Row[Record].ID, ui.Untrack(grid.UIColumns), renderCell
 
 Unified command registry, dynamic chord dispatcher, scope stack, and multi-surface outputs:
 
-- **Single Definition, Multiple Surfaces**: Register `Spec` once to power `command.Palette` (`r.CommandItems()`, `r.PaletteChoose()`), native menus (`r.FillMenu`, `r.FillMenuGroups`), toolbar button states (`r.Binding(id)`), `CheatSheet`, dynamic shortcut rebinding (`SetShortcuts`, `ValidateShortcut`), multi-stroke chords (`MustChord("g i")`), and inline parameter prompts (`ParamSpec`, `Prompt`, `SubmitPrompt`).
-- **Component Scopes**: `UseScope(r, "editor")` and `UseScopeWhen(r, "selection", hasSelection)` bind scope lifetimes automatically to MyGo components.
-- **Explicit IME & Input Wiring (`mygo@v1.0.0-beta.13`)**: `action.Mount(r)` uses the window root's single `ObserveInput` slot for IME composition tracking and pointer chord cancellation. When the host owns `Root().ObserveInput`, set `RegistryOptions{WithoutRootObserver: true}` and forward `ev` via `r.HandleInputEvent(ev)`; inside `ui.Overlay`, bind each text field's composition state via `action.UseComposition(r, field.Composing)` so focus hops between editors never leak stale composition state.
+- **Single Definition, Multiple Surfaces**: Register `Spec` once to power `command.Palette` (pass borrowed read-only `r.CommandItems()` directly alongside `r.PaletteChoose()`—treat the `*ui.Memo[[]command.Item]` as read-only and never call `Memo.Set`), native menus (`r.FillMenu`, `r.FillMenuGroups`), toolbar button states (`r.Binding(id)`), `r.Category(id)`, `CheatSheet`, dynamic shortcut rebinding (`SetShortcuts`, `ValidateShortcut`), multi-stroke chords (`MustChord("g i")`) with unified `Clock.AfterFunc` timeouts, and inline parameter prompts (`ParamSpec`, `Prompt`, `SubmitPrompt`, `InvokeWithParam`—reusing a pure application `parseID` helper in both `Validate` and `Run` while re-resolving mutable domain data at execution).
+- **On-Demand & Push Conflict Inspection**: Inspect active collisions anytime via `for _, c := range r.Conflicts() { report(c) }` (alongside `OnConflict` callbacks). At runtime, `Registry` checks distinct actions sharing a scope using the current platform's shortcuts; `cmd/mygostackgen` additionally treats global (`""`) as overlapping every scope and checks both `Mod` mappings (Cmd on macOS and Ctrl elsewhere).
+- **Component Scopes & Explicit IME Input Wiring (`mygo@v1.0.0-beta.13`)**: `UseScope(r, "editor")` and `UseScopeWhen(r, "selection", hasSelection)` bind scope lifetimes automatically to MyGo components. `action.Mount(r)` uses the window root's single `ObserveInput` slot for IME composition tracking and pointer chord cancellation; when the host owns `Root().ObserveInput`, set `RegistryOptions{WithoutRootObserver: true}` and forward `ev` via `r.HandleInputEvent(ev)`, and inside `ui.Overlay` bind each text field via `action.UseComposition(r, field.Composing)`.
 
 ```go
 r := action.NewRegistry(action.RegistryOptions{WithoutRootObserver: true})
 r.RegisterAll(
-	action.Spec{ID: "save", Label: "Save", Shortcuts: []action.Chord{action.MustChord("Mod+S")}, Run: saveDoc},
-	action.Spec{ID: "goto.inbox", Label: "Go to Inbox", Shortcuts: []action.Chord{action.MustChord("g i")}, Run: openInbox},
+	action.Spec{ID: "save", Label: "Save", Category: "File", Shortcuts: []action.Chord{action.MustChord("Mod+S")}, Run: saveDoc},
+	action.Spec{ID: "goto.inbox", Label: "Go to Inbox", Category: "Navigate", Shortcuts: []action.Chord{action.MustChord("g i")}, Run: openInbox},
 )
+for _, c := range r.Conflicts() {
+	report(c)
+}
 
 // Root input forwarding + overlay IME binding in mygo@v1.0.0-beta.13:
 ui.Current().Root().ObserveInput(func(ev ui.InputEvent) {
@@ -348,11 +370,11 @@ ui.Overlay(func() {
 
 Headless undo/redo with monotonic savepoints, merge-window coalescing, and atomic transactions:
 
-- **Two Complementary Models**: `Stack[S]` for immutable value snapshots (`WithClone`, `WithEqual`, `Jump`, `Update`, rollback `Transaction`) and `Commands` for forward/inverse operations (`FuncCommand`, `Execute`, `Record`, zero-reflection `MergeableCommand`, composite `Transaction`).
-- **Exact Savepoints & Reactive Signals**: Monotonic revisions keep `IsDirty()` / `DirtySignal()` exact across undo/redo, branch truncation, and `WithLimit` eviction; `*ui.Context` satisfies `history.Clock` directly via `(*ui.Context).Now()` for deterministic `WithMergeWindow` tests.
+- **Two Complementary Models**: `Stack[S]` for immutable value snapshots (`NewStack` or `Snapshots[S]` via `history.WithClone(cloneDoc).WithEqual(equalDoc).NewStack(doc, ...)`, `Jump`, `Update`, rollback `Transaction`) and `Commands` for forward/inverse operations (`FuncCommand`, `Execute`, `Record`, zero-reflection `MergeableCommand`, composite `Transaction`).
+- **Exact Savepoints & Read-Only Signals**: Monotonic revisions keep `IsDirty()` / `DirtySignal()` exact across undo/redo, branch truncation, and `WithLimit` eviction; `CanUndoSignal()`, `CanRedoSignal()`, `DirtySignal()`, and `StateSignal()` return read-only `ui.Reader` interfaces (pass `h.DirtySignal().Get` or `h.IsDirty` to `ui.Show` / `ui.Text`); `*ui.Context` satisfies `history.Clock` directly via `(*ui.Context).Now()` for deterministic `WithMergeWindow` tests.
 
 ```go
-h := history.NewStack(initialDoc,
+h := history.WithClone(cloneDoc).WithEqual(equalDoc).NewStack(initialDoc,
 	history.WithLimit(100),
 	history.WithMergeWindow(500*time.Millisecond),
 	history.WithClock(ui.Current()),
@@ -360,12 +382,7 @@ h := history.NewStack(initialDoc,
 
 h.Push(editedDoc, history.WithLabel("Rename"), history.WithMergeKey("title"))
 ui.Button("Undo").Disabled(func() bool { return !h.CanUndo() }).OnClick(func() { h.Undo() })
-ui.Text(func() string {
-	if h.IsDirty() {
-		return "* Unsaved"
-	}
-	return "Saved"
-})
+ui.Show(h.DirtySignal().Get, func() { ui.Text("* Unsaved") })
 ```
 
 ---
@@ -374,27 +391,27 @@ ui.Text(func() string {
 
 Zero-reflection, type-safe enum finite state machine with state-scoped `context.Context` cancellation:
 
-- **Validated Immutable Definitions**: `New[S, E](initial).State(...).Build()` checks for undeclared targets and duplicate unguarded edges once at build time, exports `Mermaid` diagrams, and detects `UnreachableStates`.
-- **State-Scoped Contexts & Generation Guards**: Leaving a state or calling `Stop()` immediately cancels the state's `context.Context` and `After[S](d, ev)` timer (driven by `ui.Context.After` via `UseMachine`) before `OnExit` runs; `Transition.PostSend` and `SendIfGen` drop stale async completions; `State()` returns read-only `ui.Reader[S]`, `Is(s)` uses `ui.Selector`, and `Can(ev)` reactively tracks `Guard()` reads.
+- **Fluent State Builder & Pure-Enum Events**: `b := fsm.New[S, E](initial)` builds states with `b.State(s).OnEnter(...).After(d, ev).On(ev, target).Guard(...).Action(...)` and explicit terminal `b.State(done)` declarations, validating undeclared targets and duplicate unguarded edges at `Build()` time and exporting `Mermaid` / `UnreachableStates`. Use pure enum constants as events and hold typed payload data in a per-machine model captured by guards and actions (guards only read; stage synchronous input before `Send` and commit in `Action`).
+- **State-Scoped Contexts & Generation Guards**: Leaving a state or calling `Stop()` immediately cancels the state's `context.Context` and `After(d, ev)` timer (driven by `ui.Context.After` via `UseMachine`, or `MachineOptions{Clock: ...}`—pass 0 or 1 `MachineOptions`) before `OnExit` runs; `Transition.PostSend` and `SendIfGen` drop stale async completions; `State()` returns read-only `ui.Reader[S]`, `Is(s)` uses `ui.Selector`, and `Can(ev)` reactively tracks `Guard()` reads.
 
 ```go
-def := fsm.New[state, event](stIdle).
-	State(stIdle, fsm.On(evFetch, stLoading)).
-	State(stLoading,
-		fsm.OnEnter(func(ctx context.Context, tr fsm.Transition[state, event]) {
-			go func() {
-				if err := fetch(ctx); err == nil {
-					tr.PostSend(evDone)
-				}
-			}()
-		}),
-		fsm.After[state](5*time.Second, evTimeout),
-		fsm.On(evDone, stReady),
-		fsm.On(evTimeout, stTimedOut),
-	).
-	MustBuild()
+b := fsm.New[state, event](stIdle)
+b.State(stIdle).On(evFetch, stLoading)
+b.State(stLoading).
+	OnEnter(func(ctx context.Context, tr fsm.Transition[state, event]) {
+		go func() {
+			if err := fetch(ctx); err == nil {
+				tr.PostSend(evDone)
+			}
+		}()
+	}).
+	After(5*time.Second, evTimeout).
+	On(evDone, stReady).Guard(hasResult).Action(commitResult).
+	On(evTimeout, stTimedOut)
+b.State(stReady)
+b.State(stTimedOut)
 
-m := fsm.UseMachine(def)
+m := fsm.UseMachine(b.MustBuild())
 ui.Button("Load").Disabled(func() bool { return !m.Can(evFetch) }).OnClick(func() { _ = m.Send(evFetch) })
 ```
 
@@ -404,10 +421,12 @@ ui.Button("Load").Disabled(func() bool { return !m.Can(evFetch) }).OnClick(func(
 
 Headless multi-selection, range anchor, 1D/2D keyboard navigation, and list reconciliation:
 
-- **Zero-Copy MyGo Collection Bridge**: `Model[K]` directly exposes `*ui.Set[K]` (`Set()`) and `*ui.Signal[K]` (`FocusSignal()`), plugging straight into `ui.List`, `ui.GridView`, `ui.Table`, and `ui.Tree` via `.SelectMany(sel.Set()).Select(sel.FocusSignal())`.
-- **Zero-Value Key Safe & Input-Guarded**: Tracks `Focused() (K, bool)` so zero-value keys (`0` / `""`) never collide with "no focus", reconciles filtered/sorted lists via `Sync` / `SyncDisabled` / zero-alloc `SyncItems` (`PruneMissing`/`KeepMissing`, `RepairNearest`/`RepairClear`, `DisallowEmpty`), computes tri-state `CheckState`, and skips key navigation in `OnKey` whenever `ui.Context.FocusTakesText()` is true.
+- **Zero-Copy MyGo Collection Bridge**: `Model[K]` directly exposes `*ui.Set[K]` (`Set()`) and `*ui.Signal[K]` (`FocusSignal()`), plugging into `ui.List`, `ui.GridView`, `ui.Table`, and `ui.Tree` via `.SelectMany(sel.Set()).Select(sel.FocusSignal())` for nonzero row keys.
+- **Zero-Value Key & Native `Select` Contract**: `Focused()` distinguishes `(0, false)` (unfocused) from `(0, true)` (focused on `0`), and `FocusSignal().Set(0)` explicitly focuses `0`. Native `Select(sel.FocusSignal())` treats every present key—including zero—as a real row (and with `SelectMany`, as the keyboard/range origin). Reserve zero (e.g., 1-based IDs, non-empty strings, or `struct{ ID int; Valid bool }` with `Valid: true`) when binding native `Select`; for raw zero keys, use `sel.IsFocused(k)` for custom focus rendering and `sel.Set()` for membership instead of `Select`.
+- **Reconciliation & Input Guards**: Reconciles filtered/sorted lists via `Sync` / `SyncDisabled` / zero-alloc `SyncItems` (`PruneMissing`/`KeepMissing`, `RepairNearest`/`RepairClear`, `DisallowEmpty`), computes tri-state `CheckState`, and skips key navigation in `OnKey` whenever `ui.Context.FocusTakesText()` is true.
 
 ```go
+// Assumes 1-based nonzero Item.ID keys when binding native Select(sel.FocusSignal()).
 sel := selection.New[int](selection.Options{
 	Mode:        selection.Multiple,
 	FocusRepair: selection.RepairNearest,
@@ -427,7 +446,7 @@ ui.Column().OnKey(sel.OnKey(openItem)).Children(func() {
 
 Zero-allocation UTF-8 fuzzy subsequence matcher with coalesced byte ranges and MyGo rich-text helpers:
 
-- **Two-Phase Matcher**: Combines an ASCII fast path + `unicode.SimpleFold` Unicode/CJK path with bounded fzf-v2 style dynamic programming (`WithCaseSensitive`, `WithMaxResults`, `WithMultiTerm`, `WithWeights`); reuse `Compile` + `NewMatcher()` (`SearchInto` / `SearchFieldsInto`) for **0 allocs/op** in steady state.
+- **Two-Phase Matcher**: Combines an ASCII fast path + `unicode.SimpleFold` Unicode/CJK path with bounded fzf-v2 style dynamic programming (`WithCaseSensitive`, `WithMaxResults`, `WithMultiTerm`, `WithCrossFieldTerms(true)` for matching query terms across separate positive-weight fields in `SearchFieldsInto`, and `WithWeights`); reuse `Compile` + `NewMatcher()` (`SearchInto` / `SearchFieldsInto`) for **0 allocs/op** in steady state.
 - **Native MyGo Highlighting**: Convert coalesced UTF-8 byte `Range` slices directly into `[]ui.Span` (`Spans` / `SpansInto`) for `ui.Spans` or rune-indexed `[]ui.TextRange` (`TextRanges` / `TextRangesInto`) for `ui.TextInput.TextRanges`.
 
 ```go
@@ -446,6 +465,13 @@ ui.Spans(func() []ui.Span {
 	return spanBuf
 })
 ```
+
+---
+
+## Cross-Package Conventions
+
+- **Unified `Clock` Contract**: `pace.NewManualClock(start)` implements both `Now() time.Time` and `AfterFunc(d time.Duration, fn func()) (stop func() bool)`, satisfying `query.Clock`, `pace.Clock`, `fsm.Clock`, `history.Clock`, `action.Clock`, and `form.TimerClock` structurally with zero cross-imports (`*ui.Context` also satisfies `history.Clock` directly via `Now()`).
+- **Consistent `Options` Patterns**: Cohesive settings records use `...XOptions` accepting 0 or 1 value and panicking on extras (`query.NewClient`, `form.New`, `action.NewRegistry`, `fsm.Start`/`UseMachine`, `selection.New`, `db.UseLive`); composable operation modifiers or explicit zero-value options use functional `Option` values (`query.UseKey`, `history.NewStack`, `db.Persist`, `fuzzy.Compile`); typed callbacks and codecs stay on inferred fluent receivers (`history.WithClone(...).WithEqual(...).NewStack(...)`, `db.Codec(...).Equal(...).Persist(...)`, `query.WithPlaceholder(...).UseKey(...)`).
 
 ---
 
@@ -482,9 +508,9 @@ type Store struct {
 }
 ```
 
-Use `repo := NewStoreRepo(pool, New(pool), hub)` with one shared `*db.Hub` per database. Every user of a Hub must use the same Go key type for a given table, including callers in other packages. Generation enforces this within each package. Use separate packages for independent databases with conflicting key types.
+Use `repo := NewStoreRepo(pool, New(pool), hub)` with one shared `*db.Hub` per database. Every user of a `Hub` must use the same Go key type for a given table, including callers in other packages; generation enforces this within each package via `types.Identical`, and `Hub` / `sqltx.Tx` enforce it at runtime across packages before commit. Use separate packages for independent databases with conflicting key types.
 
-`repo.UseGetTodo(win, selectedID.Get, active)` and `repo.UseListTodos(win)` return typed live queries. Writes such as `repo.RenameTodo(ctx, arg)` call `WithTx` inside `sqltx.Tx` and publish only after commit. Row scope uses the single argument or its `key=Field`. Choose a whole table or `write,all` when the effects are wider. Reads support one dependency and at most one comparable argument. SQL semantics remain the author's responsibility. When the recorded sqlc source digest changes, review the scopes, remove the generated bindings and regenerate.
+`repo.UseGetTodo(selectedID.Get, db.LiveOptions{Active: active})` and `repo.UseListTodos()` return typed live queries. Writes such as `repo.RenameTodo(ctx, arg)` call `WithTx` inside `sqltx.Tx` and publish only after commit. Row scope uses the single argument or its `key=Field`. Choose a whole table or `write,all` when the effects are wider. Reads support one dependency and at most one comparable argument. SQL semantics remain the author's responsibility. When the recorded sqlc source digest changes, review the scopes, remove the generated bindings and regenerate.
 
 ## Examples
 
