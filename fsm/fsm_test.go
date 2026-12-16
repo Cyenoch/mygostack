@@ -96,8 +96,8 @@ func assertTesterClean(t *testing.T, tt *ui.Tester) {
 
 func TestBuilderValidationAndInspection(t *testing.T) {
 	t.Run("undeclared target fails Build and panics MustBuild", func(t *testing.T) {
-		b := fsm.New[testState, testEvent](stIdle).
-			State(stIdle, fsm.On(evStart, stLoading))
+		b := fsm.New[testState, testEvent](stIdle)
+		b.State(stIdle).On(evStart, stLoading)
 		if _, err := b.Build(); err == nil {
 			t.Fatal("expected error for undeclared target state")
 		}
@@ -110,56 +110,55 @@ func TestBuilderValidationAndInspection(t *testing.T) {
 	})
 
 	t.Run("duplicate unguarded edges rejected", func(t *testing.T) {
-		b := fsm.New[testState, testEvent](stIdle).
-			State(stIdle,
-				fsm.On(evStart, stLoading),
-				fsm.On(evStart, stReady),
-			).
-			State(stLoading).
-			State(stReady)
+		b := fsm.New[testState, testEvent](stIdle)
+		b.State(stIdle).
+			On(evStart, stLoading).
+			On(evStart, stReady)
+		b.State(stLoading)
+		b.State(stReady)
 		if _, err := b.Build(); err == nil {
 			t.Fatal("expected error for duplicate unguarded edges")
 		}
 	})
 
 	t.Run("unguarded edge followed by guarded edge rejected", func(t *testing.T) {
-		b := fsm.New[testState, testEvent](stIdle).
-			State(stIdle,
-				fsm.On(evStart, stLoading),
-				fsm.On(evStart, stReady).Guard(func() bool { return true }),
-			).
-			State(stLoading).
-			State(stReady)
+		b := fsm.New[testState, testEvent](stIdle)
+		b.State(stIdle).
+			On(evStart, stLoading).
+			On(evStart, stReady).Guard(func() bool { return true })
+		b.State(stLoading)
+		b.State(stReady)
 		if _, err := b.Build(); err == nil {
 			t.Fatal("expected error for shadowed guarded edge")
 		}
 	})
 
 	t.Run("duplicate or negative After rejected", func(t *testing.T) {
-		dup := fsm.New[testState, testEvent](stIdle).
-			State(stIdle,
-				fsm.After[testState](time.Second, evTimeout),
-				fsm.After[testState](2*time.Second, evReset),
-			)
+		dup := fsm.New[testState, testEvent](stIdle)
+		dup.State(stIdle).
+			After(time.Second, evTimeout).
+			After(2*time.Second, evReset)
 		if _, err := dup.Build(); err == nil {
 			t.Fatal("expected error for duplicate After")
 		}
 
-		neg := fsm.New[testState, testEvent](stIdle).
-			State(stIdle, fsm.After[testState](-time.Millisecond, evTimeout))
+		neg := fsm.New[testState, testEvent](stIdle)
+		neg.State(stIdle).After(-time.Millisecond, evTimeout)
 		if _, err := neg.Build(); err == nil {
 			t.Fatal("expected error for negative After duration")
 		}
 	})
 
 	t.Run("def is immutable if builder is mutated after Build", func(t *testing.T) {
-		b := fsm.New[testState, testEvent](stIdle).
-			State(stIdle, fsm.On(evStart, stLoading)).
-			State(stLoading)
+		b := fsm.New[testState, testEvent](stIdle)
+		start := b.State(stIdle).On(evStart, stLoading)
+		b.State(stLoading)
 		def := b.MustBuild()
 
 		// Mutate builder after Build.
-		b.State(stOrphan).State(stLoading, fsm.On(evReset, stIdle))
+		start.Guard(func() bool { return false })
+		b.State(stOrphan)
+		b.State(stLoading).On(evReset, stIdle)
 		if got := def.UnreachableStates(); len(got) != 0 {
 			t.Fatalf("expected no unreachable states in built Def, got %v", got)
 		}
@@ -173,20 +172,18 @@ func TestBuilderValidationAndInspection(t *testing.T) {
 	})
 
 	t.Run("UnreachableStates and Mermaid", func(t *testing.T) {
-		def := fsm.New[testState, testEvent](stIdle).
-			State(stIdle,
-				fsm.On(evStart, stLoading),
-				fsm.OnInternal[testState](evPing),
-			).
-			State(stLoading,
-				fsm.On(evSuccess, stReady),
-				fsm.On(evFail, stError),
-			).
-			State(stReady).
-			State(stError, fsm.On(evReset, stIdle)).
-			State(stOrphan).
-			State(stDone, fsm.On(evFinish, stOrphan)).
-			MustBuild()
+		b := fsm.New[testState, testEvent](stIdle)
+		b.State(stIdle).
+			On(evStart, stLoading).
+			OnInternal(evPing)
+		b.State(stLoading).
+			On(evSuccess, stReady).
+			On(evFail, stError)
+		b.State(stReady)
+		b.State(stError).On(evReset, stIdle)
+		b.State(stOrphan)
+		b.State(stDone).On(evFinish, stOrphan)
+		def := b.MustBuild()
 
 		got := def.UnreachableStates()
 		want := []testState{stOrphan, stDone}
@@ -210,15 +207,108 @@ func TestBuilderValidationAndInspection(t *testing.T) {
 		}
 
 		// Isolated unreachable state still rendered.
-		isolated := fsm.New[testState, testEvent](stIdle).
-			State(stIdle).
-			State(stOrphan).
-			MustBuild().
-			Mermaid(nil, nil)
+		iso := fsm.New[testState, testEvent](stIdle)
+		iso.State(stIdle)
+		iso.State(stOrphan)
+		isolated := iso.MustBuild().Mermaid(nil, nil)
 		if !strings.Contains(isolated, "stateDiagram-v2") {
 			t.Fatalf("unexpected Mermaid output: %s", isolated)
 		}
 	})
+}
+
+func TestFluentEdgeSurvivesGrowth(t *testing.T) {
+	type transition = fsm.Transition[testState, testEvent]
+	clk := fsm.NewManualClock(time.Time{})
+	var trace []string
+	enter := func(context.Context, transition) { trace = append(trace, "enter") }
+	timeout := func(transition) { trace = append(trace, "timeout") }
+	pingAction := func(transition) { trace = append(trace, "ping") }
+	enabled, ready := false, false
+	isReady := func() bool { return ready }
+	b := fsm.New[testState, testEvent](stLoading)
+	ping := b.State(stLoading).OnEnter(enter).After(time.Second, evTimeout).
+		On(evTimeout, stTimedOut).Guard(isReady).Action(timeout).
+		OnInternal(evPing).Guard(func() bool { return enabled }).Action(pingAction)
+	b.State(stTimedOut)
+	for i := range 128 {
+		ping.OnInternal(evFinish + testEvent(i))
+	}
+	ping.Guard(func() bool {
+		if !enabled {
+			t.Fatal("second guard ran after first rejected ping")
+		}
+		return ready
+	}).Action(func(transition) { trace = append(trace, "second") })
+	m := fsm.Start(b.MustBuild(), fsm.MachineOptions[testState, testEvent]{Clock: clk})
+	defer m.Stop()
+	if err := m.Send(evPing); !errors.Is(err, fsm.ErrGuardRejected) {
+		t.Fatalf("first guard should reject ping, got %v", err)
+	}
+	enabled = true
+	if err := m.Send(evPing); !errors.Is(err, fsm.ErrGuardRejected) {
+		t.Fatalf("second guard should reject ping, got %v", err)
+	}
+	ready = true
+	if err := m.Send(evPing); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(time.Second)
+	if m.Peek() != stTimedOut || !slices.Equal(trace, []string{"enter", "ping", "second", "timeout"}) {
+		t.Fatalf("state=%v trace=%v", m.Peek(), trace)
+	}
+}
+
+func TestRepeatedStateMergesHooksAndEdges(t *testing.T) {
+	type transition = fsm.Transition[testState, testEvent]
+	var trace []string
+	b := fsm.New[testState, testEvent](stIdle)
+	b.State(stIdle).OnEnter(func(context.Context, transition) { trace = append(trace, "first") }).
+		OnInternal(evPing).Action(func(transition) { trace = append(trace, "ping") })
+	b.State(stIdle).OnEnter(func(context.Context, transition) { trace = append(trace, "second") }).
+		OnExit(func(transition) { trace = append(trace, "exit") }).On(evStart, stLoading)
+	b.State(stLoading)
+	m := fsm.Start(b.MustBuild())
+	defer m.Stop()
+	if err := m.Send(evPing); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Send(evStart); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(trace, []string{"first", "second", "ping", "exit"}) {
+		t.Fatalf("merged state callbacks = %v", trace)
+	}
+}
+
+func TestExtraMachineOptionsRejectedBeforeStartup(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		start func(*fsm.Def[testState, testEvent], ...fsm.MachineOptions[testState, testEvent]) *fsm.Machine[testState, testEvent]
+	}{
+		{"Start", fsm.Start[testState, testEvent]},
+		{"UseMachine", fsm.UseMachine[testState, testEvent]},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clk := fsm.NewManualClock(time.Time{})
+			entered := false
+			b := fsm.New[testState, testEvent](stIdle)
+			b.State(stIdle).
+				After(time.Second, evTimeout).
+				OnEnter(func(context.Context, fsm.Transition[testState, testEvent]) { entered = true })
+			def := b.MustBuild()
+			opt := fsm.MachineOptions[testState, testEvent]{Clock: clk}
+			defer func() {
+				if got := recover(); got != "fsm: expected at most one MachineOptions" {
+					t.Errorf("unexpected panic: %v", got)
+				}
+				if entered || clk.Pending() != 0 {
+					t.Errorf("started with invalid options: entered=%v timers=%d", entered, clk.Pending())
+				}
+			}()
+			tc.start(def, opt, opt)
+		})
+	}
 }
 
 func TestAtomicLifecycleOrderAndGuards(t *testing.T) {
@@ -231,41 +321,39 @@ func TestAtomicLifecycleOrderAndGuards(t *testing.T) {
 	var ctxErrAtAction error
 
 	var m *fsm.Machine[testState, testEvent]
-	def := fsm.New[testState, testEvent](stIdle).
-		State(stIdle,
-			fsm.OnEnter(func(ctx context.Context, t fsm.Transition[testState, testEvent]) {
-				idleCtx = ctx
-				trace = append(trace, "enter:Idle")
-			}),
-			fsm.OnExit(func(t fsm.Transition[testState, testEvent]) {
-				idleCtxErrAtExit = idleCtx.Err()
-				stateAtExit = m.Peek()
-				trace = append(trace, "exit:Idle")
-			}),
-			fsm.On(evStart, stLoading).
-				Guard(func() bool {
-					trace = append(trace, "guard:guarded")
-					return allow
-				}).
-				Action(func(t fsm.Transition[testState, testEvent]) {
-					stateAtAction = m.Peek()
-					ctxErrAtAction = idleCtx.Err()
-					trace = append(trace, "action:Loading")
-				}),
-			fsm.On(evStart, stError).
-				Guard(func() bool {
-					trace = append(trace, "guard:fallback")
-					return false
-				}),
-		).
-		State(stLoading,
-			fsm.OnEnter(func(ctx context.Context, t fsm.Transition[testState, testEvent]) {
-				loadingCtx = ctx
-				trace = append(trace, "enter:Loading")
-			}),
-		).
-		State(stError).
-		MustBuild()
+	b := fsm.New[testState, testEvent](stIdle)
+	b.State(stIdle).
+		OnEnter(func(ctx context.Context, t fsm.Transition[testState, testEvent]) {
+			idleCtx = ctx
+			trace = append(trace, "enter:Idle")
+		}).
+		OnExit(func(t fsm.Transition[testState, testEvent]) {
+			idleCtxErrAtExit = idleCtx.Err()
+			stateAtExit = m.Peek()
+			trace = append(trace, "exit:Idle")
+		}).
+		On(evStart, stLoading).
+		Guard(func() bool {
+			trace = append(trace, "guard:guarded")
+			return allow
+		}).
+		Action(func(t fsm.Transition[testState, testEvent]) {
+			stateAtAction = m.Peek()
+			ctxErrAtAction = idleCtx.Err()
+			trace = append(trace, "action:Loading")
+		}).
+		On(evStart, stError).
+		Guard(func() bool {
+			trace = append(trace, "guard:fallback")
+			return false
+		})
+	b.State(stLoading).
+		OnEnter(func(ctx context.Context, t fsm.Transition[testState, testEvent]) {
+			loadingCtx = ctx
+			trace = append(trace, "enter:Loading")
+		})
+	b.State(stError)
+	def := b.MustBuild()
 
 	var transitions []fsm.Transition[testState, testEvent]
 	var rejected []fsm.TransitionError[testState, testEvent]
@@ -347,26 +435,25 @@ func TestOnInternalPreservesContextGenAndTimer(t *testing.T) {
 	var enterCount, exitCount, actionCount int
 	var activeCtx context.Context
 
-	def := fsm.New[testState, testEvent](stLoading).
-		State(stLoading,
-			fsm.OnEnter(func(ctx context.Context, _ fsm.Transition[testState, testEvent]) {
-				enterCount++
-				activeCtx = ctx
-			}),
-			fsm.OnExit(func(_ fsm.Transition[testState, testEvent]) {
-				exitCount++
-			}),
-			fsm.After[testState](100*time.Millisecond, evTimeout),
-			fsm.OnInternal[testState](evPing).Action(func(tr fsm.Transition[testState, testEvent]) {
-				actionCount++
-				if !tr.Internal || tr.From != stLoading || tr.To != stLoading || tr.Gen != 1 {
-					t.Fatalf("unexpected internal transition: %+v", tr)
-				}
-			}),
-			fsm.On(evTimeout, stTimedOut),
-		).
-		State(stTimedOut).
-		MustBuild()
+	b := fsm.New[testState, testEvent](stLoading)
+	b.State(stLoading).
+		OnEnter(func(ctx context.Context, _ fsm.Transition[testState, testEvent]) {
+			enterCount++
+			activeCtx = ctx
+		}).
+		OnExit(func(_ fsm.Transition[testState, testEvent]) {
+			exitCount++
+		}).
+		After(100*time.Millisecond, evTimeout).
+		OnInternal(evPing).Action(func(tr fsm.Transition[testState, testEvent]) {
+		actionCount++
+		if !tr.Internal || tr.From != stLoading || tr.To != stLoading || tr.Gen != 1 {
+			t.Fatalf("unexpected internal transition: %+v", tr)
+		}
+	}).
+		On(evTimeout, stTimedOut)
+	b.State(stTimedOut)
+	def := b.MustBuild()
 
 	m := fsm.Start(def, fsm.MachineOptions[testState, testEvent]{Clock: clk})
 	defer m.Stop()
@@ -394,25 +481,24 @@ func TestExternalSelfTransitionRestartsContextGenAndTimer(t *testing.T) {
 	var enters, exits int
 	var ctx1, ctx2 context.Context
 
-	def := fsm.New[testState, testEvent](stLoading).
-		State(stLoading,
-			fsm.OnEnter(func(ctx context.Context, tr fsm.Transition[testState, testEvent]) {
-				enters++
-				if tr.Gen == 1 {
-					ctx1 = ctx
-				} else {
-					ctx2 = ctx
-				}
-			}),
-			fsm.OnExit(func(_ fsm.Transition[testState, testEvent]) {
-				exits++
-			}),
-			fsm.After[testState](100*time.Millisecond, evTimeout),
-			fsm.On(evReset, stLoading),
-			fsm.On(evTimeout, stTimedOut),
-		).
-		State(stTimedOut).
-		MustBuild()
+	b := fsm.New[testState, testEvent](stLoading)
+	b.State(stLoading).
+		OnEnter(func(ctx context.Context, tr fsm.Transition[testState, testEvent]) {
+			enters++
+			if tr.Gen == 1 {
+				ctx1 = ctx
+			} else {
+				ctx2 = ctx
+			}
+		}).
+		OnExit(func(_ fsm.Transition[testState, testEvent]) {
+			exits++
+		}).
+		After(100*time.Millisecond, evTimeout).
+		On(evReset, stLoading).
+		On(evTimeout, stTimedOut)
+	b.State(stTimedOut)
+	def := b.MustBuild()
 
 	m := fsm.Start(def, fsm.MachineOptions[testState, testEvent]{Clock: clk})
 	defer m.Stop()
@@ -444,22 +530,21 @@ func TestLeavingStateCancelsGoroutineAndStopIsIdempotent(t *testing.T) {
 	workerStarted := make(chan struct{})
 	var exitCount int
 
-	def := fsm.New[testState, testEvent](stLoading).
-		State(stLoading,
-			fsm.OnEnter(func(ctx context.Context, _ fsm.Transition[testState, testEvent]) {
-				close(workerStarted)
-				go func() {
-					<-ctx.Done()
-					close(workerCanceled)
-				}()
-			}),
-			fsm.OnExit(func(_ fsm.Transition[testState, testEvent]) {
-				exitCount++
-			}),
-			fsm.On(evSuccess, stReady),
-		).
-		State(stReady).
-		MustBuild()
+	b := fsm.New[testState, testEvent](stLoading)
+	b.State(stLoading).
+		OnEnter(func(ctx context.Context, _ fsm.Transition[testState, testEvent]) {
+			close(workerStarted)
+			go func() {
+				<-ctx.Done()
+				close(workerCanceled)
+			}()
+		}).
+		OnExit(func(_ fsm.Transition[testState, testEvent]) {
+			exitCount++
+		}).
+		On(evSuccess, stReady)
+	b.State(stReady)
+	def := b.MustBuild()
 
 	m := fsm.Start(def)
 	<-workerStarted
@@ -485,16 +570,15 @@ func TestParentContextCancellation(t *testing.T) {
 	var stateCtx context.Context
 	exitedCh := make(chan struct{})
 
-	def := fsm.New[testState, testEvent](stIdle).
-		State(stIdle,
-			fsm.OnEnter(func(ctx context.Context, _ fsm.Transition[testState, testEvent]) {
-				stateCtx = ctx
-			}),
-			fsm.OnExit(func(_ fsm.Transition[testState, testEvent]) {
-				close(exitedCh)
-			}),
-		).
-		MustBuild()
+	b := fsm.New[testState, testEvent](stIdle)
+	b.State(stIdle).
+		OnEnter(func(ctx context.Context, _ fsm.Transition[testState, testEvent]) {
+			stateCtx = ctx
+		}).
+		OnExit(func(_ fsm.Transition[testState, testEvent]) {
+			close(exitedCh)
+		})
+	def := b.MustBuild()
 
 	m := fsm.Start(def, fsm.MachineOptions[testState, testEvent]{
 		ParentContext: parentCtx,
@@ -511,11 +595,12 @@ func TestParentContextCancellation(t *testing.T) {
 
 	// Already-canceled parent at Start.
 	enteredAfterCancel := false
-	def2 := fsm.New[testState, testEvent](stIdle).
-		State(stIdle, fsm.OnEnter(func(_ context.Context, _ fsm.Transition[testState, testEvent]) {
+	b2 := fsm.New[testState, testEvent](stIdle)
+	b2.State(stIdle).
+		OnEnter(func(_ context.Context, _ fsm.Transition[testState, testEvent]) {
 			enteredAfterCancel = true
-		})).
-		MustBuild()
+		})
+	def2 := b2.MustBuild()
 	m2 := fsm.Start(def2, fsm.MachineOptions[testState, testEvent]{ParentContext: parentCtx})
 	if enteredAfterCancel {
 		t.Fatal("OnEnter should not run when ParentContext is already canceled")
@@ -530,15 +615,14 @@ func TestReentrancyGuardAndMicroQueue(t *testing.T) {
 		var m *fsm.Machine[testState, testEvent]
 		var guardErr error
 
-		def := fsm.New[testState, testEvent](stIdle).
-			State(stIdle,
-				fsm.On(evStart, stLoading).Guard(func() bool {
-					guardErr = m.Send(evReset)
-					return true
-				}),
-			).
-			State(stLoading).
-			MustBuild()
+		b := fsm.New[testState, testEvent](stIdle)
+		b.State(stIdle).
+			On(evStart, stLoading).Guard(func() bool {
+			guardErr = m.Send(evReset)
+			return true
+		})
+		b.State(stLoading)
+		def := b.MustBuild()
 
 		m = fsm.Start(def)
 		if !m.Can(evStart) {
@@ -560,38 +644,34 @@ func TestReentrancyGuardAndMicroQueue(t *testing.T) {
 		var order []string
 		var m *fsm.Machine[testState, testEvent]
 
-		def := fsm.New[testState, testEvent](stIdle).
-			State(stIdle,
-				fsm.On(evStart, stLoading).Action(func(_ fsm.Transition[testState, testEvent]) {
-					order = append(order, "action:start")
-					if err := m.Send(evSuccess); err != nil {
-						t.Fatalf("Action Send failed: %v", err)
-					}
-					order = append(order, "action:afterSend")
-				}),
-			).
-			State(stLoading,
-				fsm.OnEnter(func(_ context.Context, _ fsm.Transition[testState, testEvent]) {
-					order = append(order, "enter:Loading:beforeSend")
-					if err := m.Send(evFinish); err != nil {
-						t.Fatalf("OnEnter Send failed: %v", err)
-					}
-					order = append(order, "enter:Loading:afterSend")
-				}),
-				fsm.On(evSuccess, stReady),
-			).
-			State(stReady,
-				fsm.OnEnter(func(_ context.Context, _ fsm.Transition[testState, testEvent]) {
-					order = append(order, "enter:Ready")
-				}),
-				fsm.On(evFinish, stDone),
-			).
-			State(stDone,
-				fsm.OnEnter(func(_ context.Context, _ fsm.Transition[testState, testEvent]) {
-					order = append(order, "enter:Done")
-				}),
-			).
-			MustBuild()
+		b := fsm.New[testState, testEvent](stIdle)
+		b.State(stIdle).
+			On(evStart, stLoading).Action(func(_ fsm.Transition[testState, testEvent]) {
+			order = append(order, "action:start")
+			if err := m.Send(evSuccess); err != nil {
+				t.Fatalf("Action Send failed: %v", err)
+			}
+			order = append(order, "action:afterSend")
+		})
+		b.State(stLoading).
+			OnEnter(func(_ context.Context, _ fsm.Transition[testState, testEvent]) {
+				order = append(order, "enter:Loading:beforeSend")
+				if err := m.Send(evFinish); err != nil {
+					t.Fatalf("OnEnter Send failed: %v", err)
+				}
+				order = append(order, "enter:Loading:afterSend")
+			}).
+			On(evSuccess, stReady)
+		b.State(stReady).
+			OnEnter(func(_ context.Context, _ fsm.Transition[testState, testEvent]) {
+				order = append(order, "enter:Ready")
+			}).
+			On(evFinish, stDone)
+		b.State(stDone).
+			OnEnter(func(_ context.Context, _ fsm.Transition[testState, testEvent]) {
+				order = append(order, "enter:Done")
+			})
+		def := b.MustBuild()
 
 		m = fsm.Start(def)
 		if err := m.Send(evStart); err != nil {
@@ -616,22 +696,20 @@ func TestReentrancyGuardAndMicroQueue(t *testing.T) {
 
 	t.Run("infinite OnEnter loop returns ErrMaxQueuedSteps", func(t *testing.T) {
 		var m *fsm.Machine[testState, testEvent]
-		def := fsm.New[testState, testEvent](stIdle).
-			State(stIdle,
-				fsm.On(evStart, stLoading),
-				fsm.OnEnter(func(_ context.Context, _ fsm.Transition[testState, testEvent]) {
-					if m != nil {
-						_ = m.Send(evStart)
-					}
-				}),
-			).
-			State(stLoading,
-				fsm.On(evReset, stIdle),
-				fsm.OnEnter(func(_ context.Context, _ fsm.Transition[testState, testEvent]) {
-					_ = m.Send(evReset)
-				}),
-			).
-			MustBuild()
+		b := fsm.New[testState, testEvent](stIdle)
+		b.State(stIdle).
+			On(evStart, stLoading).
+			OnEnter(func(_ context.Context, _ fsm.Transition[testState, testEvent]) {
+				if m != nil {
+					_ = m.Send(evStart)
+				}
+			})
+		b.State(stLoading).
+			On(evReset, stIdle).
+			OnEnter(func(_ context.Context, _ fsm.Transition[testState, testEvent]) {
+				_ = m.Send(evReset)
+			})
+		def := b.MustBuild()
 
 		m = fsm.Start(def, fsm.MachineOptions[testState, testEvent]{MaxQueuedSteps: 10})
 		err := m.Send(evStart)
@@ -647,19 +725,18 @@ func TestPostSendStaleGenerationAndAfterInTester(t *testing.T) {
 		var staleT fsm.Transition[testState, testEvent]
 		var rejected int
 
-		def := fsm.New[testState, testEvent](stIdle).
-			State(stIdle, fsm.On(evStart, stLoading)).
-			State(stLoading,
-				fsm.OnEnter(func(_ context.Context, tr fsm.Transition[testState, testEvent]) {
-					if tr.Gen == 2 {
-						staleT = tr
-					}
-				}),
-				fsm.On(evReset, stIdle),
-				fsm.On(evSuccess, stReady),
-			).
-			State(stReady).
-			MustBuild()
+		b := fsm.New[testState, testEvent](stIdle)
+		b.State(stIdle).On(evStart, stLoading)
+		b.State(stLoading).
+			OnEnter(func(_ context.Context, tr fsm.Transition[testState, testEvent]) {
+				if tr.Gen == 2 {
+					staleT = tr
+				}
+			}).
+			On(evReset, stIdle).
+			On(evSuccess, stReady)
+		b.State(stReady)
+		def := b.MustBuild()
 
 		tt := ui.NewTester(func() {
 			m = fsm.UseMachine(def, fsm.MachineOptions[testState, testEvent]{
@@ -719,16 +796,15 @@ func TestPostSendStaleGenerationAndAfterInTester(t *testing.T) {
 
 	t.Run("After driven by ui.Tester.Advance and canceled on exit", func(t *testing.T) {
 		var m *fsm.Machine[testState, testEvent]
-		def := fsm.New[testState, testEvent](stIdle).
-			State(stIdle, fsm.On(evStart, stLoading)).
-			State(stLoading,
-				fsm.After[testState](500*time.Millisecond, evTimeout),
-				fsm.On(evTimeout, stTimedOut),
-				fsm.On(evSuccess, stReady),
-			).
-			State(stTimedOut).
-			State(stReady).
-			MustBuild()
+		b := fsm.New[testState, testEvent](stIdle)
+		b.State(stIdle).On(evStart, stLoading)
+		b.State(stLoading).
+			After(500*time.Millisecond, evTimeout).
+			On(evTimeout, stTimedOut).
+			On(evSuccess, stReady)
+		b.State(stTimedOut)
+		b.State(stReady)
+		def := b.MustBuild()
 
 		tt := ui.NewTester(func() {
 			m = fsm.UseMachine(def)
@@ -779,23 +855,22 @@ func TestReactiveDriversAndUseMachineCleanup(t *testing.T) {
 	var ctxAfterUnmount context.Context
 	var idleDraws, loadingDraws int
 
-	def := fsm.New[testState, testEvent](stIdle).
-		State(stIdle,
-			fsm.OnEnter(func(ctx context.Context, _ fsm.Transition[testState, testEvent]) {
-				ctxAfterUnmount = ctx
-			}),
-			fsm.OnExit(func(_ fsm.Transition[testState, testEvent]) {
-				exitCount++
-			}),
-			fsm.After[testState](time.Second, evTimeout),
-			fsm.On(evTimeout, stTimedOut),
-			fsm.On(evStart, stLoading).Guard(func() bool {
-				return guardSig.Get()
-			}),
-		).
-		State(stLoading, fsm.On(evTimeout, stTimedOut)).
-		State(stTimedOut).
-		MustBuild()
+	b := fsm.New[testState, testEvent](stIdle)
+	b.State(stIdle).
+		OnEnter(func(ctx context.Context, _ fsm.Transition[testState, testEvent]) {
+			ctxAfterUnmount = ctx
+		}).
+		OnExit(func(_ fsm.Transition[testState, testEvent]) {
+			exitCount++
+		}).
+		After(time.Second, evTimeout).
+		On(evTimeout, stTimedOut).
+		On(evStart, stLoading).Guard(func() bool {
+		return guardSig.Get()
+	})
+	b.State(stLoading).On(evTimeout, stTimedOut)
+	b.State(stTimedOut)
+	def := b.MustBuild()
 
 	tt := ui.NewTester(func() {
 		mounted = ui.NewSignal(true)
@@ -886,14 +961,13 @@ func TestReactiveDriversAndUseMachineCleanup(t *testing.T) {
 }
 
 func TestSharedDefConcurrentInstances(t *testing.T) {
-	def := fsm.New[testState, testEvent](stIdle).
-		State(stIdle, fsm.On(evStart, stLoading)).
-		State(stLoading,
-			fsm.OnInternal[testState](evPing),
-			fsm.On(evSuccess, stReady),
-		).
-		State(stReady).
-		MustBuild()
+	b := fsm.New[testState, testEvent](stIdle)
+	b.State(stIdle).On(evStart, stLoading)
+	b.State(stLoading).
+		OnInternal(evPing).
+		On(evSuccess, stReady)
+	b.State(stReady)
+	def := b.MustBuild()
 
 	// Multiple machines sharing the same immutable Def remain isolated.
 	m1 := fsm.Start(def)
@@ -946,15 +1020,14 @@ func TestSharedDefConcurrentInstances(t *testing.T) {
 
 func TestRegressionRealClockAndConcurrentSendIfGen(t *testing.T) {
 	t.Run("realClock After races safely with Send and Stop", func(t *testing.T) {
-		def := fsm.New[testState, testEvent](stLoading).
-			State(stLoading,
-				fsm.After[testState](time.Millisecond, evTimeout),
-				fsm.On(evTimeout, stTimedOut),
-				fsm.On(evSuccess, stReady),
-			).
-			State(stTimedOut).
-			State(stReady).
-			MustBuild()
+		b := fsm.New[testState, testEvent](stLoading)
+		b.State(stLoading).
+			After(time.Millisecond, evTimeout).
+			On(evTimeout, stTimedOut).
+			On(evSuccess, stReady)
+		b.State(stTimedOut)
+		b.State(stReady)
+		def := b.MustBuild()
 
 		for i := range 20 {
 			m := fsm.Start(def)
@@ -968,10 +1041,10 @@ func TestRegressionRealClockAndConcurrentSendIfGen(t *testing.T) {
 	})
 
 	t.Run("concurrent SendIfGen on active generation serializes without race", func(t *testing.T) {
-		def := fsm.New[testState, testEvent](stIdle).
-			State(stIdle, fsm.On(evStart, stLoading)).
-			State(stLoading).
-			MustBuild()
+		b := fsm.New[testState, testEvent](stIdle)
+		b.State(stIdle).On(evStart, stLoading)
+		b.State(stLoading)
+		def := b.MustBuild()
 
 		for range 20 {
 			m := fsm.Start(def)
@@ -999,13 +1072,12 @@ func TestRegressionRealClockAndConcurrentSendIfGen(t *testing.T) {
 
 	t.Run("synchronous immediate After clock does not overwrite successor timer", func(t *testing.T) {
 		syncClk := immediateClock{}
-		def := fsm.New[testState, testEvent](stIdle).
-			State(stIdle,
-				fsm.After[testState](0, evStart),
-				fsm.On(evStart, stLoading),
-			).
-			State(stLoading).
-			MustBuild()
+		b := fsm.New[testState, testEvent](stIdle)
+		b.State(stIdle).
+			After(0, evStart).
+			On(evStart, stLoading)
+		b.State(stLoading)
+		def := b.MustBuild()
 
 		m := fsm.Start(def, fsm.MachineOptions[testState, testEvent]{Clock: syncClk})
 		defer m.Stop()
@@ -1015,15 +1087,14 @@ func TestRegressionRealClockAndConcurrentSendIfGen(t *testing.T) {
 	})
 
 	t.Run("concurrent ParentContext cancel with Start and Send", func(t *testing.T) {
-		def := fsm.New[testState, testEvent](stIdle).
-			State(stIdle,
-				fsm.After[testState](10*time.Millisecond, evTimeout),
-				fsm.On(evTimeout, stTimedOut),
-				fsm.On(evStart, stLoading),
-			).
-			State(stLoading).
-			State(stTimedOut).
-			MustBuild()
+		b := fsm.New[testState, testEvent](stIdle)
+		b.State(stIdle).
+			After(10*time.Millisecond, evTimeout).
+			On(evTimeout, stTimedOut).
+			On(evStart, stLoading)
+		b.State(stLoading)
+		b.State(stTimedOut)
+		def := b.MustBuild()
 
 		for range 20 {
 			parentCtx, cancel := context.WithCancel(t.Context())
@@ -1049,15 +1120,14 @@ func TestRegressionParentCancelImmediateConsistency(t *testing.T) {
 	parentCtx, cancel := context.WithCancel(t.Context())
 	var exitCount atomic.Int32
 
-	def := fsm.New[testState, testEvent](stIdle).
-		State(stIdle,
-			fsm.On(evStart, stLoading),
-			fsm.OnExit(func(_ fsm.Transition[testState, testEvent]) {
-				exitCount.Add(1)
-			}),
-		).
-		State(stLoading).
-		MustBuild()
+	b := fsm.New[testState, testEvent](stIdle)
+	b.State(stIdle).
+		On(evStart, stLoading).
+		OnExit(func(_ fsm.Transition[testState, testEvent]) {
+			exitCount.Add(1)
+		})
+	b.State(stLoading)
+	def := b.MustBuild()
 
 	m := fsm.Start(def, fsm.MachineOptions[testState, testEvent]{ParentContext: parentCtx})
 	cancel()
@@ -1079,22 +1149,22 @@ func TestRegressionStopDuringStateSetAndActionAndOnEnter(t *testing.T) {
 		var m *fsm.Machine[testState, testEvent]
 		var actionRan, enterRan, exitRan bool
 
-		def := fsm.New[testState, testEvent](stIdle).
-			State(stIdle, fsm.On(evStart, stLoading).Action(func(_ fsm.Transition[testState, testEvent]) {
-				actionRan = true
-			})).
-			State(stLoading,
-				fsm.After[testState](time.Second, evTimeout),
-				fsm.On(evTimeout, stTimedOut),
-				fsm.OnEnter(func(_ context.Context, _ fsm.Transition[testState, testEvent]) {
-					enterRan = true
-				}),
-				fsm.OnExit(func(_ fsm.Transition[testState, testEvent]) {
-					exitRan = true
-				}),
-			).
-			State(stTimedOut).
-			MustBuild()
+		b := fsm.New[testState, testEvent](stIdle)
+		b.State(stIdle).
+			On(evStart, stLoading).Action(func(_ fsm.Transition[testState, testEvent]) {
+			actionRan = true
+		})
+		b.State(stLoading).
+			After(time.Second, evTimeout).
+			On(evTimeout, stTimedOut).
+			OnEnter(func(_ context.Context, _ fsm.Transition[testState, testEvent]) {
+				enterRan = true
+			}).
+			OnExit(func(_ fsm.Transition[testState, testEvent]) {
+				exitRan = true
+			})
+		b.State(stTimedOut)
+		def := b.MustBuild()
 
 		tt := ui.NewTester(func() {
 			m = fsm.UseMachine(def)
@@ -1126,22 +1196,22 @@ func TestRegressionStopDuringStateSetAndActionAndOnEnter(t *testing.T) {
 		var m *fsm.Machine[testState, testEvent]
 		var enterRan, exitRan bool
 
-		def := fsm.New[testState, testEvent](stIdle).
-			State(stIdle, fsm.On(evStart, stLoading).Action(func(_ fsm.Transition[testState, testEvent]) {
-				m.Stop()
-			})).
-			State(stLoading,
-				fsm.After[testState](time.Second, evTimeout),
-				fsm.On(evTimeout, stTimedOut),
-				fsm.OnEnter(func(_ context.Context, _ fsm.Transition[testState, testEvent]) {
-					enterRan = true
-				}),
-				fsm.OnExit(func(_ fsm.Transition[testState, testEvent]) {
-					exitRan = true
-				}),
-			).
-			State(stTimedOut).
-			MustBuild()
+		b := fsm.New[testState, testEvent](stIdle)
+		b.State(stIdle).
+			On(evStart, stLoading).Action(func(_ fsm.Transition[testState, testEvent]) {
+			m.Stop()
+		})
+		b.State(stLoading).
+			After(time.Second, evTimeout).
+			On(evTimeout, stTimedOut).
+			OnEnter(func(_ context.Context, _ fsm.Transition[testState, testEvent]) {
+				enterRan = true
+			}).
+			OnExit(func(_ fsm.Transition[testState, testEvent]) {
+				exitRan = true
+			})
+		b.State(stTimedOut)
+		def := b.MustBuild()
 
 		m = fsm.Start(def, fsm.MachineOptions[testState, testEvent]{Clock: clk})
 		if err := m.Send(evStart); err != nil {
@@ -1159,22 +1229,21 @@ func TestRegressionStopDuringStateSetAndActionAndOnEnter(t *testing.T) {
 		var m *fsm.Machine[testState, testEvent]
 		var trace []string
 
-		def := fsm.New[testState, testEvent](stIdle).
-			State(stIdle, fsm.On(evStart, stLoading)).
-			State(stLoading,
-				fsm.OnEnter(func(_ context.Context, _ fsm.Transition[testState, testEvent]) {
-					trace = append(trace, "enter1")
-					m.Stop()
-					trace = append(trace, "afterStop")
-				}),
-				fsm.OnEnter(func(_ context.Context, _ fsm.Transition[testState, testEvent]) {
-					trace = append(trace, "enter2")
-				}),
-				fsm.OnExit(func(_ fsm.Transition[testState, testEvent]) {
-					trace = append(trace, "exit")
-				}),
-			).
-			MustBuild()
+		b := fsm.New[testState, testEvent](stIdle)
+		b.State(stIdle).On(evStart, stLoading)
+		b.State(stLoading).
+			OnEnter(func(_ context.Context, _ fsm.Transition[testState, testEvent]) {
+				trace = append(trace, "enter1")
+				m.Stop()
+				trace = append(trace, "afterStop")
+			}).
+			OnEnter(func(_ context.Context, _ fsm.Transition[testState, testEvent]) {
+				trace = append(trace, "enter2")
+			}).
+			OnExit(func(_ fsm.Transition[testState, testEvent]) {
+				trace = append(trace, "exit")
+			})
+		def := b.MustBuild()
 
 		m = fsm.Start(def)
 		if err := m.Send(evStart); err != nil {
@@ -1189,16 +1258,15 @@ func TestRegressionStopDuringStateSetAndActionAndOnEnter(t *testing.T) {
 
 func TestRegressionOnExitPanicDoesNotStickState(t *testing.T) {
 	var exitCount int
-	def := fsm.New[testState, testEvent](stIdle).
-		State(stIdle,
-			fsm.On(evStart, stLoading),
-			fsm.OnExit(func(_ fsm.Transition[testState, testEvent]) {
-				exitCount++
-				panic("boom in OnExit")
-			}),
-		).
-		State(stLoading).
-		MustBuild()
+	b := fsm.New[testState, testEvent](stIdle)
+	b.State(stIdle).
+		On(evStart, stLoading).
+		OnExit(func(_ fsm.Transition[testState, testEvent]) {
+			exitCount++
+			panic("boom in OnExit")
+		})
+	b.State(stLoading)
+	def := b.MustBuild()
 
 	m := fsm.Start(def)
 	func() {
@@ -1221,15 +1289,14 @@ func TestRegressionUseMachineInitialOnEnterUntrackedAndReactiveCanStop(t *testin
 	var external *ui.Signal[int]
 	var observed int
 
-	def := fsm.New[testState, testEvent](stIdle).
-		State(stIdle,
-			fsm.OnEnter(func(_ context.Context, _ fsm.Transition[testState, testEvent]) {
-				observed = external.Get()
-			}),
-			fsm.On(evStart, stLoading),
-		).
-		State(stLoading).
-		MustBuild()
+	b := fsm.New[testState, testEvent](stIdle)
+	b.State(stIdle).
+		OnEnter(func(_ context.Context, _ fsm.Transition[testState, testEvent]) {
+			observed = external.Get()
+		}).
+		On(evStart, stLoading)
+	b.State(stLoading)
+	def := b.MustBuild()
 
 	tt := ui.NewTester(func() {
 		external = ui.NewSignal(42)
@@ -1262,18 +1329,17 @@ func TestRegressionRound2CanDeadlockAndPhaseClobber(t *testing.T) {
 		inGuard := make(chan struct{})
 		releaseGuard := make(chan struct{})
 
-		def := fsm.New[testState, testEvent](stIdle).
-			State(stIdle,
-				fsm.On(evStart, stLoading).Guard(func() bool {
-					close(inGuard)
-					<-releaseGuard
-					return true
-				}),
-				fsm.On(evSuccess, stReady),
-			).
-			State(stLoading).
-			State(stReady).
-			MustBuild()
+		b := fsm.New[testState, testEvent](stIdle)
+		b.State(stIdle).
+			On(evStart, stLoading).Guard(func() bool {
+			close(inGuard)
+			<-releaseGuard
+			return true
+		}).
+			On(evSuccess, stReady)
+		b.State(stLoading)
+		b.State(stReady)
+		def := b.MustBuild()
 
 		m := fsm.Start(def)
 		defer m.Stop()
@@ -1314,23 +1380,22 @@ func TestRegressionRound2CanDeadlockAndPhaseClobber(t *testing.T) {
 		releaseGuard := make(chan struct{})
 		var guardCalls atomic.Int32
 
-		def := fsm.New[testState, testEvent](stIdle).
-			State(stIdle, fsm.On(evStart, stLoading)).
-			State(stLoading,
-				fsm.OnEnter(func(_ context.Context, _ fsm.Transition[testState, testEvent]) {
-					close(inEnter)
-					<-releaseEnter
-				}),
-				fsm.On(evSuccess, stReady).Guard(func() bool {
-					if guardCalls.Add(1) == 1 {
-						close(inGuard)
-						<-releaseGuard
-					}
-					return true
-				}),
-			).
-			State(stReady).
-			MustBuild()
+		b := fsm.New[testState, testEvent](stIdle)
+		b.State(stIdle).On(evStart, stLoading)
+		b.State(stLoading).
+			OnEnter(func(_ context.Context, _ fsm.Transition[testState, testEvent]) {
+				close(inEnter)
+				<-releaseEnter
+			}).
+			On(evSuccess, stReady).Guard(func() bool {
+			if guardCalls.Add(1) == 1 {
+				close(inGuard)
+				<-releaseGuard
+			}
+			return true
+		})
+		b.State(stReady)
+		def := b.MustBuild()
 
 		m := fsm.Start(def)
 		defer m.Stop()
@@ -1374,14 +1439,13 @@ func TestRegressionRound2CanDeadlockAndPhaseClobber(t *testing.T) {
 
 func TestRegressionRound2HeadlessReactiveIsolationAndStartPairing(t *testing.T) {
 	t.Run("headless realClock After and OnInternal never race with concurrent Start", func(t *testing.T) {
-		def := fsm.New[testState, testEvent](stLoading).
-			State(stLoading,
-				fsm.After[testState](time.Millisecond, evTimeout),
-				fsm.OnInternal[testState](evPing),
-				fsm.On(evTimeout, stTimedOut),
-			).
-			State(stTimedOut).
-			MustBuild()
+		b := fsm.New[testState, testEvent](stLoading)
+		b.State(stLoading).
+			After(time.Millisecond, evTimeout).
+			OnInternal(evPing).
+			On(evTimeout, stTimedOut)
+		b.State(stTimedOut)
+		def := b.MustBuild()
 
 		var wg sync.WaitGroup
 		wg.Go(func() {
@@ -1410,21 +1474,20 @@ func TestRegressionRound2HeadlessReactiveIsolationAndStartPairing(t *testing.T) 
 			parentCtx, cancel := context.WithCancel(t.Context())
 			var entered, exited atomic.Int32
 			exitCh := make(chan struct{})
-			def := fsm.New[testState, testEvent](stIdle).
-				State(stIdle,
-					fsm.After[testState](time.Millisecond, evTimeout),
-					fsm.On(evTimeout, stTimedOut),
-					fsm.OnEnter(func(_ context.Context, _ fsm.Transition[testState, testEvent]) {
-						entered.Add(1)
-					}),
-					fsm.OnExit(func(_ fsm.Transition[testState, testEvent]) {
-						if exited.Add(1) == 1 {
-							close(exitCh)
-						}
-					}),
-				).
-				State(stTimedOut).
-				MustBuild()
+			b := fsm.New[testState, testEvent](stIdle)
+			b.State(stIdle).
+				After(time.Millisecond, evTimeout).
+				On(evTimeout, stTimedOut).
+				OnEnter(func(_ context.Context, _ fsm.Transition[testState, testEvent]) {
+					entered.Add(1)
+				}).
+				OnExit(func(_ fsm.Transition[testState, testEvent]) {
+					if exited.Add(1) == 1 {
+						close(exitCh)
+					}
+				})
+			b.State(stTimedOut)
+			def := b.MustBuild()
 
 			var wg sync.WaitGroup
 			wg.Go(cancel)

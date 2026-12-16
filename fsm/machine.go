@@ -75,18 +75,29 @@ type Machine[S, E comparable] struct {
 	queue           []E
 }
 
+func machineOptions[S, E comparable](opts []MachineOptions[S, E]) MachineOptions[S, E] {
+	if len(opts) > 1 {
+		panic("fsm: expected at most one MachineOptions")
+	}
+	if len(opts) == 0 {
+		return MachineOptions[S, E]{}
+	}
+	return opts[0]
+}
+
 // Start creates and starts a new Machine instance from def.
+// It panics if more than one MachineOptions value is provided.
 // Entering the initial state creates its state context (when OnEnter hooks exist),
 // starts any After() timer, and runs its OnEnter hooks.
 // When UIContext is nil (headless mode), reactive signals/selectors are not created
 // eagerly so concurrent headless timers never touch MyGo's single-threaded reactive graph.
 func Start[S, E comparable](def *Def[S, E], opts ...MachineOptions[S, E]) *Machine[S, E] {
+	return startMachine(def, machineOptions(opts))
+}
+
+func startMachine[S, E comparable](def *Def[S, E], opt MachineOptions[S, E]) *Machine[S, E] {
 	if def == nil {
 		panic("fsm: Start requires a non-nil *Def")
-	}
-	var opt MachineOptions[S, E]
-	if len(opts) > 0 {
-		opt = opts[0]
 	}
 
 	parentCtx := opt.ParentContext
@@ -219,16 +230,14 @@ func Start[S, E comparable](def *Def[S, E], opts ...MachineOptions[S, E]) *Machi
 
 // UseMachine starts a Machine bound to the current MyGo component owner,
 // automatically wiring UIContext from ui.Current() and calling Stop() on ui.OnCleanup.
+// It panics if more than one MachineOptions value is provided.
 func UseMachine[S, E comparable](def *Def[S, E], opts ...MachineOptions[S, E]) *Machine[S, E] {
+	opt := machineOptions(opts)
 	c := ui.Current()
-	var opt MachineOptions[S, E]
-	if len(opts) > 0 {
-		opt = opts[0]
-	}
 	if opt.UIContext == nil {
 		opt.UIContext = c
 	}
-	m := Start(def, opt)
+	m := startMachine(def, opt)
 	ui.OnCleanup(m.Stop)
 	return m
 }

@@ -7,10 +7,10 @@ import (
 )
 
 func BenchmarkCanUnguarded(b *testing.B) {
-	def := fsm.New[testState, testEvent](stIdle).
-		State(stIdle, fsm.On(evStart, stLoading)).
-		State(stLoading).
-		MustBuild()
+	builder := fsm.New[testState, testEvent](stIdle)
+	builder.State(stIdle).On(evStart, stLoading)
+	builder.State(stLoading)
+	def := builder.MustBuild()
 	m := fsm.Start(def)
 	defer m.Stop()
 
@@ -25,10 +25,10 @@ func BenchmarkCanUnguarded(b *testing.B) {
 
 func BenchmarkCanGuarded(b *testing.B) {
 	ready := true
-	def := fsm.New[testState, testEvent](stIdle).
-		State(stIdle, fsm.On(evStart, stLoading).Guard(func() bool { return ready })).
-		State(stLoading).
-		MustBuild()
+	builder := fsm.New[testState, testEvent](stIdle)
+	builder.State(stIdle).On(evStart, stLoading).Guard(func() bool { return ready })
+	builder.State(stLoading)
+	def := builder.MustBuild()
 	m := fsm.Start(def)
 	defer m.Stop()
 
@@ -43,11 +43,12 @@ func BenchmarkCanGuarded(b *testing.B) {
 
 func BenchmarkSendOnInternal(b *testing.B) {
 	hits := 0
-	def := fsm.New[testState, testEvent](stIdle).
-		State(stIdle, fsm.OnInternal[testState](evPing).Action(func(_ fsm.Transition[testState, testEvent]) {
-			hits++
-		})).
-		MustBuild()
+	builder := fsm.New[testState, testEvent](stIdle)
+	builder.State(stIdle).
+		OnInternal(evPing).Action(func(_ fsm.Transition[testState, testEvent]) {
+		hits++
+	})
+	def := builder.MustBuild()
 	m := fsm.Start(def)
 	defer m.Stop()
 
@@ -61,10 +62,10 @@ func BenchmarkSendOnInternal(b *testing.B) {
 }
 
 func BenchmarkSendNormalTransition(b *testing.B) {
-	def := fsm.New[testState, testEvent](stIdle).
-		State(stIdle, fsm.On(evStart, stLoading)).
-		State(stLoading, fsm.On(evReset, stIdle)).
-		MustBuild()
+	builder := fsm.New[testState, testEvent](stIdle)
+	builder.State(stIdle).On(evStart, stLoading)
+	builder.State(stLoading).On(evReset, stIdle)
+	def := builder.MustBuild()
 	m := fsm.Start(def)
 	defer m.Stop()
 

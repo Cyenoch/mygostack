@@ -28,15 +28,6 @@ func (t Transition[S, E]) PostSend(ev E) {
 	t.machine.postSendIfGen(t.Gen, ev)
 }
 
-// StateOption configures a state within Builder.State.
-type StateOption[S, E comparable] interface {
-	apply(*stateSpec[S, E])
-}
-
-type stateOptionFunc[S, E comparable] func(*stateSpec[S, E])
-
-func (f stateOptionFunc[S, E]) apply(s *stateSpec[S, E]) { f(s) }
-
 type edgeSpec[S, E comparable] struct {
 	event    E
 	target   S
@@ -54,31 +45,47 @@ type stateSpec[S, E comparable] struct {
 	afterCount int
 }
 
-// EdgeBuilder configures a transition edge for a state.
-// *EdgeBuilder implements StateOption[S, E].
+// StateBuilder configures one state declared by [Builder.State].
+type StateBuilder[S, E comparable] struct {
+	spec *stateSpec[S, E]
+}
+
+func (s *StateBuilder[S, E]) state() *stateSpec[S, E] {
+	if s == nil || s.spec == nil {
+		panic("fsm: obtain a StateBuilder from Builder.State")
+	}
+	return s.spec
+}
+
+// EdgeBuilder configures one edge and promotes the declaring state's methods
+// so another edge or hook can follow in the same chain.
 type EdgeBuilder[S, E comparable] struct {
-	spec edgeSpec[S, E]
+	*StateBuilder[S, E]
+	index int
+}
+
+func (s *StateBuilder[S, E]) addEdge(edge edgeSpec[S, E]) *EdgeBuilder[S, E] {
+	spec := s.state()
+	spec.edges = append(spec.edges, edge)
+	return &EdgeBuilder[S, E]{StateBuilder: s, index: len(spec.edges) - 1}
+}
+
+func (e *EdgeBuilder[S, E]) edge() *edgeSpec[S, E] {
+	if e == nil || e.StateBuilder == nil || e.spec == nil || e.index >= len(e.spec.edges) {
+		panic("fsm: obtain an EdgeBuilder from On or OnInternal")
+	}
+	return &e.spec.edges[e.index]
 }
 
 // On declares a transition edge triggered by ev to target.
-func On[S, E comparable](ev E, target S) *EdgeBuilder[S, E] {
-	return &EdgeBuilder[S, E]{
-		spec: edgeSpec[S, E]{
-			event:  ev,
-			target: target,
-		},
-	}
+func (s *StateBuilder[S, E]) On(ev E, target S) *EdgeBuilder[S, E] {
+	return s.addEdge(edgeSpec[S, E]{event: ev, target: target})
 }
 
 // OnInternal declares an internal self-transition triggered by ev that does not
 // run OnExit/OnEnter, cancel the active state context, or reset After timers.
-func OnInternal[S, E comparable](ev E) *EdgeBuilder[S, E] {
-	return &EdgeBuilder[S, E]{
-		spec: edgeSpec[S, E]{
-			event:    ev,
-			internal: true,
-		},
-	}
+func (s *StateBuilder[S, E]) OnInternal(ev E) *EdgeBuilder[S, E] {
+	return s.addEdge(edgeSpec[S, E]{event: ev, internal: true})
 }
 
 // Guard attaches a predicate to the transition edge. Multiple Guard calls are combined
@@ -87,10 +94,11 @@ func (e *EdgeBuilder[S, E]) Guard(fn func() bool) *EdgeBuilder[S, E] {
 	if fn == nil {
 		return e
 	}
-	if prev := e.spec.guard; prev != nil {
-		e.spec.guard = func() bool { return prev() && fn() }
+	edge := e.edge()
+	if prev := edge.guard; prev != nil {
+		edge.guard = func() bool { return prev() && fn() }
 	} else {
-		e.spec.guard = fn
+		edge.guard = fn
 	}
 	return e
 }
@@ -101,49 +109,46 @@ func (e *EdgeBuilder[S, E]) Action(fn func(Transition[S, E])) *EdgeBuilder[S, E]
 	if fn == nil {
 		return e
 	}
-	if prev := e.spec.action; prev != nil {
-		e.spec.action = func(t Transition[S, E]) {
+	edge := e.edge()
+	if prev := edge.action; prev != nil {
+		edge.action = func(t Transition[S, E]) {
 			prev(t)
 			fn(t)
 		}
 	} else {
-		e.spec.action = fn
+		edge.action = fn
 	}
 	return e
 }
 
-func (e *EdgeBuilder[S, E]) apply(s *stateSpec[S, E]) {
-	s.edges = append(s.edges, e.spec)
-}
-
 // OnEnter registers a callback invoked whenever the machine enters the state.
 // The provided ctx is canceled immediately upon leaving the state or calling Stop().
-func OnEnter[S, E comparable](fn func(ctx context.Context, t Transition[S, E])) StateOption[S, E] {
-	return stateOptionFunc[S, E](func(s *stateSpec[S, E]) {
-		if fn != nil {
-			s.onEnter = append(s.onEnter, fn)
-		}
-	})
+func (s *StateBuilder[S, E]) OnEnter(fn func(context.Context, Transition[S, E])) *StateBuilder[S, E] {
+	if fn != nil {
+		spec := s.state()
+		spec.onEnter = append(spec.onEnter, fn)
+	}
+	return s
 }
 
 // OnExit registers a callback invoked when leaving the state or stopping the machine,
 // after the state context has been canceled and any After timer has been stopped.
-func OnExit[S, E comparable](fn func(t Transition[S, E])) StateOption[S, E] {
-	return stateOptionFunc[S, E](func(s *stateSpec[S, E]) {
-		if fn != nil {
-			s.onExit = append(s.onExit, fn)
-		}
-	})
+func (s *StateBuilder[S, E]) OnExit(fn func(Transition[S, E])) *StateBuilder[S, E] {
+	if fn != nil {
+		spec := s.state()
+		spec.onExit = append(spec.onExit, fn)
+	}
+	return s
 }
 
 // After schedules ev to fire automatically if the machine remains in the state for d.
 // Leaving the state or stopping the machine cancels the timer immediately.
-func After[S, E comparable](d time.Duration, ev E) StateOption[S, E] {
-	return stateOptionFunc[S, E](func(s *stateSpec[S, E]) {
-		s.afterCount++
-		s.afterDelay = d
-		s.afterEvent = ev
-	})
+func (s *StateBuilder[S, E]) After(d time.Duration, ev E) *StateBuilder[S, E] {
+	spec := s.state()
+	spec.afterCount++
+	spec.afterDelay = d
+	spec.afterEvent = ev
+	return s
 }
 
 // Builder collects state and transition declarations before compiling an immutable *Def.
@@ -165,20 +170,18 @@ func New[S, E comparable](initial S) *Builder[S, E] {
 	return b
 }
 
-// State declares or extends state s with the given options.
-func (b *Builder[S, E]) State(s S, opts ...StateOption[S, E]) *Builder[S, E] {
+// State declares s. Repeated calls extend the same state in declaration order.
+func (b *Builder[S, E]) State(s S) *StateBuilder[S, E] {
+	if b == nil || b.specs == nil {
+		panic("fsm: create a Builder with New before calling State")
+	}
 	spec, ok := b.specs[s]
 	if !ok {
 		spec = &stateSpec[S, E]{}
 		b.specs[s] = spec
 		b.order = append(b.order, s)
 	}
-	for _, opt := range opts {
-		if opt != nil {
-			opt.apply(spec)
-		}
-	}
-	return b
+	return &StateBuilder[S, E]{spec: spec}
 }
 
 type edgeKey[S, E comparable] struct {

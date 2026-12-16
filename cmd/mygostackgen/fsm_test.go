@@ -27,7 +27,10 @@ import (
     "github.com/Cyenoch/mygostack/fsm"
 )
 func TestStates(t *testing.T) {
-    def := fsm.New[AuthState,string](Idle).State(Idle, fsm.On("start",Loading)).State(Loading).MustBuild()
+    b := fsm.New[AuthState, string](Idle)
+    b.State(Idle).On("start", Loading)
+    b.State(Loading)
+    def := b.MustBuild()
     if idle!="Idle" || !strings.Contains(def.Mermaid(label,nil), "Idle --> Loading: start") {t.Fatal("state labels")}
     if !slices.Equal(AllAuthStates(),[]AuthState{Ready,Idle,Loading}) {t.Fatal(AllAuthStates())}
     cases := AuthStateCases[int]{Idle:func() int{return 1}, Loading:func() int{return 2}, Ready:func() int{return 3}}
