@@ -710,7 +710,7 @@ func renderAIPlayground(_ *SiteState) {
 								ui.Column().BaseStyle(s.Width(s.Fill), s.Height(258), s.Align(s.Center), s.Justify(s.Center), s.Gap(6)).Children(func() {
 									ui.Text("Thread cleared").BaseStyle(s.FontSize(13), s.FontWeight(kit.TypeScale.LabelWeight)).
 										Style(s.TextColor(func() s.Color { return tokens().TextSecondary }))
-									ui.Text("Click Run Scenario or type a prompt below to start streaming.").BaseStyle(s.FontSize(12)).
+									ui.Text("Click Run or type a prompt below to start streaming.").BaseStyle(s.FontSize(12)).
 										Style(s.TextColor(func() s.Color { return tokens().TextMuted }))
 								})
 							})
@@ -773,7 +773,7 @@ func renderAIPlayground(_ *SiteState) {
 					ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Width(s.Fill), s.Gap(8), s.Align(s.Center), s.MinWidth(0)).Children(func() {
 						kit.TextInput(promptInput, kit.InputOptions{
 							Label:       "Custom prompt",
-							Placeholder: "Ask a follow-up question or click Run Scenario…",
+							Placeholder: "Ask a follow-up question or click Run…",
 							Style:       []s.Attr{s.Grow(1), s.MinWidth(0)},
 						})
 						kit.Button("Send", kit.ButtonOptions{Variant: kit.Secondary, Size: kit.Small}).
@@ -782,9 +782,9 @@ func renderAIPlayground(_ *SiteState) {
 					})
 
 					// Action controls bar (pure idiomatic English labels — zero Go symbols).
-					btnCompact := s.Padding(0, 10)
-					ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Width(s.Fill), s.Wrap(true), s.Gap(5), s.Align(s.Center)).Children(func() {
-						kit.Button("Run Scenario", kit.ButtonOptions{Variant: kit.Primary, Size: kit.Small}).
+					btnCompact := s.Padding(0, 8)
+					ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Width(s.Fill), s.Wrap(true), s.Gap(4), s.Align(s.Center)).Children(func() {
+						kit.Button("Run", kit.ButtonOptions{Variant: kit.Primary, Size: kit.Small}).
 							Style(btnCompact).
 							Disabled(func() bool { return !chat.Status().CanSend() }).
 							OnClick(runCurrentScenario)

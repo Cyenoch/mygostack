@@ -1101,7 +1101,7 @@ func TestAIPlaygroundViewportsAndCodegenToolTab(t *testing.T) {
 			tt.Frame()
 
 			actionButtons := []string{
-				"Run Scenario",
+				"Run",
 				"Stop",
 				"Edit Last",
 				"Regenerate",
@@ -1127,11 +1127,22 @@ func TestAIPlaygroundViewportsAndCodegenToolTab(t *testing.T) {
 			}
 			if vp.w >= 1024 {
 				firstRect, _ := tt.Find(actionButtons[0])
+				lastRect, _ := tt.Find(actionButtons[len(actionButtons)-1])
+				sendRect, okSend := tt.Find("Send")
+				if !okSend {
+					t.Fatalf("%s: missing Send button", vp.name)
+				}
 				for _, btn := range actionButtons[1:] {
 					r, _ := tt.Find(btn)
 					if r.Y != firstRect.Y {
 						t.Fatalf("%s: action button %q wrapped onto second row (Y=%.1f vs %.1f)", vp.name, btn, r.Y, firstRect.Y)
 					}
+				}
+				rowRight := sendRect.X + sendRect.W
+				margin := rowRight - (lastRect.X + lastRect.W)
+				t.Logf("%s: action bar rowRight=%.1f lastRight=%.1f margin=%.1f", vp.name, rowRight, lastRect.X+lastRect.W, margin)
+				if vp.w >= 1440 && margin < 90 {
+					t.Fatalf("%s: action bar horizontal margin %.1fpx < 90px (rowRight=%.1f, lastRight=%.1f)", vp.name, margin, rowRight, lastRect.X+lastRect.W)
 				}
 			}
 
@@ -1174,7 +1185,7 @@ func TestAIPlaygroundStreamingZeroRemountsApprovalsStopUndoAndTruncatedRecovery(
 	}
 
 	// 1. Streaming & Reasoning: user row mounts once (2 -> 3), stays frozen at 3 while streaming, commits to 4.
-	if err := tt.Click("Run Scenario"); err != nil {
+	if err := tt.Click("Run"); err != nil {
 		t.Fatal(err)
 	}
 	waitUntil(t, tt, 2*time.Second, func() bool {
@@ -1198,7 +1209,7 @@ func TestAIPlaygroundStreamingZeroRemountsApprovalsStopUndoAndTruncatedRecovery(
 	}
 	tt.Frame()
 	assertZeroShift("tab switch to Tool Approval Loop")
-	if err := tt.Click("Run Scenario"); err != nil {
+	if err := tt.Click("Run"); err != nil {
 		t.Fatal(err)
 	}
 	waitUntil(t, tt, 3*time.Second, func() bool {
@@ -1216,7 +1227,7 @@ func TestAIPlaygroundStreamingZeroRemountsApprovalsStopUndoAndTruncatedRecovery(
 	})
 
 	// 2b. Tool Approval Loop -> Approve (original rolling max_conns = 640).
-	if err := tt.Click("Run Scenario"); err != nil {
+	if err := tt.Click("Run"); err != nil {
 		t.Fatal(err)
 	}
 	waitUntil(t, tt, 3*time.Second, func() bool {
@@ -1230,7 +1241,7 @@ func TestAIPlaygroundStreamingZeroRemountsApprovalsStopUndoAndTruncatedRecovery(
 	})
 
 	// 2c. Tool Approval Loop -> Deny (preserves synthetic error tool result).
-	if err := tt.Click("Run Scenario"); err != nil {
+	if err := tt.Click("Run"); err != nil {
 		t.Fatal(err)
 	}
 	waitUntil(t, tt, 3*time.Second, func() bool {
@@ -1251,7 +1262,7 @@ func TestAIPlaygroundStreamingZeroRemountsApprovalsStopUndoAndTruncatedRecovery(
 		t.Fatal(err)
 	}
 	tt.Frame()
-	if err := tt.Click("Run Scenario"); err != nil {
+	if err := tt.Click("Run"); err != nil {
 		t.Fatal(err)
 	}
 	waitUntil(t, tt, 2*time.Second, func() bool {
@@ -1295,7 +1306,7 @@ func TestAIPlaygroundStreamingZeroRemountsApprovalsStopUndoAndTruncatedRecovery(
 		t.Fatal(err)
 	}
 	tt.Frame()
-	if err := tt.Click("Run Scenario"); err != nil {
+	if err := tt.Click("Run"); err != nil {
 		t.Fatal(err)
 	}
 	waitUntil(t, tt, 3*time.Second, func() bool {
