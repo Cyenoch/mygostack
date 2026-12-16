@@ -149,6 +149,8 @@ type AsyncQueuer[In, Out any] struct {
 	queue         []*asyncTask[In]
 	inFlight      map[uint64]*asyncTask[In]
 	running       int
+	hasLastStart  bool
+	hasWaitDue    bool
 	lastStart     time.Time
 	waitDue       time.Time
 	waitTimerStop func() bool
@@ -451,17 +453,19 @@ func (q *AsyncQueuer[In, Out]) stopWaitTimerLocked() {
 		q.waitTimerStop()
 		q.waitTimerStop = nil
 	}
+	q.hasWaitDue = false
 	q.waitDue = time.Time{}
 }
 
 func (q *AsyncQueuer[In, Out]) pumpLocked() (toStart []startedTask[In]) {
 	for q.phase == queueRunning && len(q.queue) > 0 && q.running < q.concurrency {
-		if q.wait > 0 && !q.lastStart.IsZero() {
+		if q.wait > 0 && q.hasLastStart {
 			now := q.clock.Now()
 			nextStart := q.lastStart.Add(q.wait)
 			if now.Before(nextStart) {
-				if q.waitTimerStop == nil || !q.waitDue.Equal(nextStart) {
+				if q.waitTimerStop == nil || !q.hasWaitDue || !q.waitDue.Equal(nextStart) {
 					q.stopWaitTimerLocked()
+					q.hasWaitDue = true
 					q.waitDue = nextStart
 					q.waitTimerStop = q.clock.AfterFunc(nextStart.Sub(now), q.waitTimerFn)
 				}
@@ -495,6 +499,7 @@ func (q *AsyncQueuer[In, Out]) pumpLocked() (toStart []startedTask[In]) {
 		q.running++
 		q.inFlight[task.seq] = task
 		if q.wait > 0 {
+			q.hasLastStart = true
 			q.lastStart = q.clock.Now()
 		}
 		toStart = append(toStart, st)
@@ -526,12 +531,13 @@ func (q *AsyncQueuer[In, Out]) onWaitTimerUI() {
 		q.mu.Unlock()
 		return
 	}
-	if !q.waitDue.IsZero() && q.clock.Now().Before(q.waitDue) {
+	if q.hasWaitDue && q.clock.Now().Before(q.waitDue) {
 		// Stale timer callback from an earlier Wait cycle.
 		q.mu.Unlock()
 		return
 	}
 	q.waitTimerStop = nil
+	q.hasWaitDue = false
 	q.waitDue = time.Time{}
 	toStart := q.pumpLocked()
 	status := q.statusLocked()

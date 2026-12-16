@@ -931,7 +931,7 @@ func (s *Session) snapshotLocked() Snapshot {
 				Model:     s.activeModel,
 				Parts:     s.acc.Parts(),
 				CreatedAt: s.acc.createdAt,
-				Finish:    FinishInterrupt,
+				Finish:    s.acc.finish,
 				Usage:     s.stepUsageSum.Add(s.acc.usage),
 			})
 		}
@@ -998,6 +998,13 @@ func isPausedApprovalAssistantMessage(m Message, approvals []ApprovalRequest) bo
 	if m.Finish == FinishInterrupt {
 		return true
 	}
+	if m.ID != "" {
+		for j := range approvals {
+			if approvals[j].MessageID == m.ID {
+				return true
+			}
+		}
+	}
 	for i := range m.Parts {
 		if m.Parts[i].Kind != PartToolCall {
 			continue
@@ -1050,6 +1057,8 @@ func (s *Session) restorePausedTurnLocked(paused Message, approvals []ApprovalRe
 	if s.acc.createdAt.IsZero() {
 		s.acc.createdAt = s.clock.Now()
 	}
+	s.acc.finish = paused.Finish
+	s.acc.hasFinish = paused.Finish != FinishStop
 	s.activeModel = paused.Model
 	if s.activeModel == "" {
 		s.activeModel = s.model
