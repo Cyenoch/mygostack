@@ -4,16 +4,16 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>MyGo Stack — Headless Application Primitives for Go &amp; MyGo</title>
-    <meta name="description" content="MyGo Stack v{{version}}: headless, zero-reflection application primitives for Go 1.27.3+ and MyGo. 11 zero-cross-import packages covering routing, async queries, forms, local DB, FSMs, actions, fuzzy search, tables, selection, history, and flow control." />
-    <link rel="canonical" href="https://cyenoch.github.io/mygostack/" />
+    <meta name="description" content="MyGo Stack v{{version}}: headless, zero-reflection application primitives for Go 1.27.3+ and MyGo. 12 zero-cross-import packages covering routing, async queries, forms, local DB, 120fps AI streaming &amp; tool approvals, FSMs, actions, fuzzy search, tables, selection, history, and flow control." />
+    <link rel="canonical" href="https://cyenoch.github.io{{base}}/" />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="MyGo Stack" />
     <meta property="og:title" content="MyGo Stack — Headless Application Primitives for Go &amp; MyGo" />
-    <meta property="og:description" content="Zero-reflection, zero-cross-import primitives for Go &amp; MyGo: router, query, form, db, pace, table, action, history, fsm, selection, fuzzy, and optional mygostackgen codegen." />
-    <meta property="og:url" content="https://cyenoch.github.io/mygostack/" />
+    <meta property="og:description" content="Zero-reflection, zero-cross-import primitives for Go &amp; MyGo: router, query, form, db, ai, pace, table, action, history, fsm, selection, fuzzy, and optional mygostackgen codegen." />
+    <meta property="og:url" content="https://cyenoch.github.io{{base}}/" />
     <meta name="twitter:card" content="summary" />
     <meta name="twitter:title" content="MyGo Stack — Headless Application Primitives for Go &amp; MyGo" />
-    <meta name="twitter:description" content="11 zero-reflection, UI-library-agnostic Go &amp; MyGo primitives with live interactive playgrounds." />
+    <meta name="twitter:description" content="12 zero-reflection, UI-library-agnostic Go &amp; MyGo primitives with live interactive playgrounds." />
     <noscript><style>#loader { display: none !important; }</style></noscript>
     <style>
       :root { color-scheme: light dark; --bg: #fff; --ink: #18181b; --muted: #52525b; --line: #e4e4e7; --accent: #4f46e5; }
@@ -103,15 +103,16 @@
     <noscript>
       <article class="noscript-doc">
         <h1>MyGo Stack v{{version}}</h1>
-        <p>Headless, zero-reflection application primitives for <a href="https://github.com/egoist/mygo">MyGo</a> and Go 1.27.3+. Zero cross-imports across all 11 packages; works natively with <code>egoist/mygo</code> or paired with <a href="https://github.com/Cyenoch/mygoui">MyGo UI</a>.</p>
+        <p>Headless, zero-reflection application primitives for <a href="https://github.com/egoist/mygo">MyGo</a> and Go 1.27.3+. Zero cross-imports across all 12 packages; works natively with <code>egoist/mygo</code> or paired with <a href="https://github.com/Cyenoch/mygoui">MyGo UI</a>.</p>
         <h2>Install</h2>
         <pre><code>go get github.com/Cyenoch/mygostack@v{{version}}</code></pre>
-        <h2>11 Packages</h2>
+        <h2>12 Packages</h2>
         <ul>
           <li><strong>router</strong> (<code>github.com/Cyenoch/mygostack/router</code>) — Type-safe declarative routing, search codecs, keep-alive hooks, and navigation guards.</li>
           <li><strong>query</strong> (<code>github.com/Cyenoch/mygostack/query</code>) — Shared async cache, singleflight deduplication, SWR views, tag invalidation, and optimistic mutations.</li>
           <li><strong>form</strong> (<code>github.com/Cyenoch/mygostack/form</code>) — Windowless typed form state machine, 9 validators, reactive scopes, and server FieldErrors mapping.</li>
           <li><strong>db</strong> (<code>github.com/Cyenoch/mygostack/db</code>, <code>db/persist</code>, <code>db/sqltx</code>) — Reactive local Collection, Hub/UseLive queries, and cross-platform Persist bindings.</li>
+          <li><strong>ai</strong> (<code>github.com/Cyenoch/mygostack/ai</code>) — Two-lane 120fps streaming chat, pure io.Reader SSE/NDJSON framing, typed client tools with human approval gates, and structured outputs.</li>
           <li><strong>pace</strong> (<code>github.com/Cyenoch/mygostack/pace</code>) — Deterministic Debouncer, Throttler, RateLimiter, AsyncQueuer, and Batcher.</li>
           <li><strong>table</strong> (<code>github.com/Cyenoch/mygostack/table</code>) — Memoized filtering, sorting, grouping/tree, faceting, pagination, and ui.Table layout.</li>
           <li><strong>action</strong> (<code>github.com/Cyenoch/mygostack/action</code>) — Unified command registry, scope stack, dynamic chord trie, conflict detection, and IME-safe overlays.</li>
@@ -121,7 +122,7 @@
           <li><strong>fuzzy</strong> (<code>github.com/Cyenoch/mygostack/fuzzy</code>) — Zero-alloc UTF-8 subsequence matcher with HighlightSpansInto and TextRange helpers.</li>
         </ul>
         <h2>Optional Codegen</h2>
-        <p><code>cmd/mygostackgen</code> generates typed forms, routes, search codecs, tables, FSM enum helpers, action bindings, and sqlc live repositories with zero runtime intrusion.</p>
+        <p><code>cmd/mygostackgen</code> generates zero-reflection JSON Schemas for AI tools (<code>//mygostack:tool</code>), typed forms, routes, search codecs, tables, FSM enum helpers, action bindings, and sqlc live repositories with zero runtime intrusion.</p>
         <h2>Ecosystem</h2>
         <ul>
           <li><a href="https://github.com/egoist/mygo">MyGo</a> — Native desktop, mobile &amp; WASM reactive UI runtime</li>

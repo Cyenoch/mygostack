@@ -231,6 +231,7 @@ func checkRoutes(t *testing.T, width, height float32) {
 		{"/codegen", "Optional Codegen"},
 		{"/packages/query", "Query Client Controls"},
 		{"/packages/form", "Typed Form & Scoped Async Validation"},
+		{"/packages/ai", "Streaming Agent & Tool Approval Workbench"},
 		{"/packages/fsm", "Deploy Pipeline State Machine"},
 		{"/packages/action", "Shortcut Registry, Conflicts & IME Guards"},
 		{"/packages/fuzzy", "Live Matcher over"},
@@ -1077,4 +1078,233 @@ func TestPaceInspectorDebouncerAndThrottler(t *testing.T) {
 	if !tt.HasText("THROTTLED fired (300ms): \"now-5\"") {
 		t.Fatal("expected TriggerNow to execute throttler immediately")
 	}
+}
+
+func TestAIPlaygroundViewportsAndCodegenToolTab(t *testing.T) {
+	for _, vp := range []struct {
+		name string
+		w, h float32
+	}{
+		{"Desktop1440", 1440, 900},
+		{"Compact1024", 1024, 900},
+		{"Mobile390", 390, 844},
+	} {
+		t.Run(vp.name, func(t *testing.T) {
+			var state *SiteState
+			tt := ui.NewTesterWith(func() {
+				state = ViewWith(Options{InitialLocation: "/packages/ai"})
+			}, vp.w, vp.h, ui.TesterOptions{ReduceMotion: true})
+			t.Cleanup(func() {
+				tt.Close()
+				assertCleanDiagnostics(t, tt)
+			})
+			tt.Frame()
+
+			actionButtons := []string{
+				"Run Scenario",
+				"Stop",
+				"Edit Last",
+				"Regenerate",
+				"Undo",
+				"Redo",
+				"Clear",
+			}
+			for _, label := range append([]string{
+				"Streaming & Reasoning",
+				"Tool Approval Loop",
+				"Stop, Edit & Regenerate",
+				"Truncated Stream",
+				"Normal",
+				"Burst 500 tok/s",
+			}, actionButtons...) {
+				r, ok := tt.Find(label)
+				if !ok {
+					t.Fatalf("%s: missing control %q; texts=%v", vp.name, label, tt.Texts())
+				}
+				if r.X < -0.5 || r.X+r.W > vp.w+0.5 {
+					t.Fatalf("%s: control %q overflows viewport %.0f: %+v", vp.name, label, vp.w, r)
+				}
+			}
+			if vp.w >= 1024 {
+				firstRect, _ := tt.Find(actionButtons[0])
+				for _, btn := range actionButtons[1:] {
+					r, _ := tt.Find(btn)
+					if r.Y != firstRect.Y {
+						t.Fatalf("%s: action button %q wrapped onto second row (Y=%.1f vs %.1f)", vp.name, btn, r.Y, firstRect.Y)
+					}
+				}
+			}
+
+			// Navigate to /codegen and verify //mygostack:tool renders exact generated symbols without overflow.
+			state.window.Post(func() {
+				navigateByPath(state.nav, "/codegen")
+			})
+			tt.Frame()
+			if !tt.HasText("//mygostack:tool") || !tt.HasText("PatchInputToolName") || !tt.HasText("PatchInputToolSchema") {
+				t.Fatalf("%s: /codegen missing //mygostack:tool generated symbols; texts=%v", vp.name, tt.Texts())
+			}
+		})
+	}
+}
+
+func TestAIPlaygroundStreamingZeroRemountsApprovalsStopUndoAndTruncatedRecovery(t *testing.T) {
+	tt := ui.NewTesterWith(func() {
+		ViewWith(Options{InitialLocation: "/packages/ai"})
+	}, 1440, 900, ui.TesterOptions{ReduceMotion: true})
+	t.Cleanup(func() {
+		tt.Close()
+		assertCleanDiagnostics(t, tt)
+	})
+	tt.Frame()
+
+	// Initial seed transcript mounts 2 committed rows.
+	if !tt.HasText("Ready · 2 committed messages · 2 row mounts") {
+		t.Fatalf("unexpected initial AI playground banner: %v", tt.Texts())
+	}
+	guaranteesAnchor, ok := tt.Find("Key Guarantees")
+	if !ok {
+		t.Fatal("missing Key Guarantees section below AI playground")
+	}
+	assertZeroShift := func(phase string) {
+		t.Helper()
+		cur, found := tt.Find("Key Guarantees")
+		if !found || cur.Y != guaranteesAnchor.Y {
+			t.Fatalf("layout shifted during %s: Key Guarantees Y %.1f -> %.1f", phase, guaranteesAnchor.Y, cur.Y)
+		}
+	}
+
+	// 1. Streaming & Reasoning: user row mounts once (2 -> 3), stays frozen at 3 while streaming, commits to 4.
+	if err := tt.Click("Run Scenario"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, tt, 2*time.Second, func() bool {
+		return tt.HasText("Streaming at 120fps (Step 1) · Committed row mounts frozen at 3")
+	})
+	assertZeroShift("streaming")
+	waitUntil(t, tt, 4*time.Second, func() bool {
+		return tt.HasText("Ready · 4 committed messages · 4 row mounts")
+	})
+	assertZeroShift("post-stream idle")
+
+	// Switch to Burst 500 tok/s for fast multi-step tool and truncation checks.
+	if err := tt.Click("Burst 500 tok/s"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+
+	// 2a. Tool Approval Loop -> Edit Args & Approve (canary max_conns = 520).
+	if err := tt.Click("Tool Approval Loop"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	assertZeroShift("tab switch to Tool Approval Loop")
+	if err := tt.Click("Run Scenario"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, tt, 3*time.Second, func() bool {
+		return tt.HasText("Paused for human tool approval (1 pending)") && tt.HasText("apply_config_patch")
+	})
+	assertZeroShift("awaiting approval")
+	if !tt.HasExactText("Approval") {
+		t.Fatalf("expected non-truncated Phase tile 'Approval', texts=%v", tt.Texts())
+	}
+	if err := tt.Click("Edit Args & Approve"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, tt, 3*time.Second, func() bool {
+		return tt.HasText("Applied edited canary patch (max_conns = 520)") && tt.HasText("Ready · 6 committed messages")
+	})
+
+	// 2b. Tool Approval Loop -> Approve (original rolling max_conns = 640).
+	if err := tt.Click("Run Scenario"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, tt, 3*time.Second, func() bool {
+		return tt.HasText("Paused for human tool approval (1 pending)")
+	})
+	if err := tt.Click("Approve"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, tt, 3*time.Second, func() bool {
+		return tt.HasText("Applied rolling patch (max_conns = 640)") && tt.HasText("Ready · 8 committed messages")
+	})
+
+	// 2c. Tool Approval Loop -> Deny (preserves synthetic error tool result).
+	if err := tt.Click("Run Scenario"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, tt, 3*time.Second, func() bool {
+		return tt.HasText("Paused for human tool approval (1 pending)")
+	})
+	if err := tt.Click("Deny"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, tt, 3*time.Second, func() bool {
+		return tt.HasText("synthetic error tool result kept the transcript valid") && tt.HasText("Ready · 10 committed messages")
+	})
+
+	// 3. Stop, Edit & Regenerate + Undo/Redo checkpoints via history.Stack[ai.Snapshot].
+	if err := tt.Click("Normal"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("Stop, Edit & Regenerate"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if err := tt.Click("Run Scenario"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, tt, 2*time.Second, func() bool {
+		return tt.HasText("Streaming at 120fps")
+	})
+	if err := tt.Click("Stop"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("Stream stopped · Partial turn committed to history") || !tt.HasExactText("Aborted") {
+		t.Fatalf("expected stopped turn with Aborted badge, got %v", tt.Texts())
+	}
+
+	// Switch back to Burst 500 tok/s, edit last prompt, then Undo & Redo across checkpoints.
+	if err := tt.Click("Burst 500 tok/s"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("Edit Last"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, tt, 3*time.Second, func() bool {
+		return tt.HasText("PgBouncer (400 cap)") && tt.HasText("Ready · 12 committed messages")
+	})
+	if err := tt.Click("Undo"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasExactText("Aborted") {
+		t.Fatalf("expected Undo to restore stopped Aborted checkpoint, got %v", tt.Texts())
+	}
+	if err := tt.Click("Redo"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("PgBouncer (400 cap)") {
+		t.Fatalf("expected Redo to restore edited executive summary, got %v", tt.Texts())
+	}
+
+	// 4. Truncated Stream fault injection -> Protocol error -> 1-click Retry recovery.
+	if err := tt.Click("Truncated Stream"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if err := tt.Click("Run Scenario"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, tt, 3*time.Second, func() bool {
+		return tt.HasText("Protocol error: ai: stream ended with unterminated frame") && tt.HasExactText("Truncated")
+	})
+	if err := tt.Click("Retry"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, tt, 3*time.Second, func() bool {
+		return tt.HasText("Region ap-northeast: 19 ms replication lag. All replicas healthy.") && tt.HasText("Ready · 14 committed messages")
+	})
 }

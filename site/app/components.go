@@ -307,7 +307,7 @@ func dualCodeTabs(nativeCode, uiCode string, initialTab int, onSelectTab func(in
 }
 
 func installPill(name, path string) ui.Element {
-	command := "go get " + path + "@v0.4.0"
+	command := "go get " + path + "@v0.5.0"
 	tokens := kit.CurrentTokens()
 	compact := func() bool { return ui.Current().Size().Get().Width < 1160 }
 	return ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Height(36), s.Align(s.Center), s.Padding(0, 3, 0, 10), s.Gap(4), s.MinWidth(0), s.Radius(10), s.BorderWidth(1)).

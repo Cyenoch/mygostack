@@ -33,7 +33,7 @@ func renderHomePage(state *SiteState, rc *router.Context[router.NoParams, router
 				ui.Text("Headless Application Primitives for Go & MyGo").Role(ui.RoleHeading).Level(1).
 					BaseStyle(s.FontSize(36), s.FontWeight(s.Bold), s.LetterSpacing(-.8), s.LineHeight(1.12)).
 					Style(s.When(compactHero, s.FontSize(28)), s.TextColor(func() s.Color { return tokens().Foreground }))
-				ui.Text("Build reactive Go apps with 11 independent packages, from typed forms to shared data caches.").
+				ui.Text("Build reactive Go apps with 12 independent packages, from typed forms and shared caches to 120fps AI agent streams.").
 					BaseStyle(s.FontSize(15), s.LineHeight(1.45)).Style(s.TextColor(func() s.Color { return tokens().TextSecondary }))
 				installPill("MyGo Stack", "github.com/Cyenoch/mygostack").Style(s.AlignSelf(s.Start), s.MaxWidth(s.Fill))
 				ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Gap(8), s.Align(s.Center)).Children(func() {
@@ -292,7 +292,7 @@ func packageDirectory(state *SiteState, title string, packages []*PackageEntry) 
 			BaseStyle(s.FontSize(18), s.FontWeight(kit.TypeScale.HeadingWeight), s.LetterSpacing(-.3)).
 			Style(s.TextColor(func() s.Color { return tokens().Foreground }))
 		ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Width(s.Fill), s.Wrap(true), s.Gap(12), s.Align(s.Stretch)).Children(func() {
-			for i, pkg := range packages {
+			for _, pkg := range packages {
 				ui.ButtonBase().Role(ui.RoleButton).Label("Open "+pkg.Title).
 					BaseStyle(s.Direction(s.Vertical), s.MinWidth(0), s.Grow(1), s.Padding(16), s.Gap(10), s.Radius(14), s.BorderWidth(1), s.Cursor(s.CursorPointer)).
 					Style(s.Dynamic(func() s.Attr {
@@ -300,8 +300,6 @@ func packageDirectory(state *SiteState, title string, packages []*PackageEntry) 
 						basis := s.Percent(46)
 						if isPhone() {
 							basis = s.Fill
-						} else if pkg.Layer == LayerDX && i >= 4 {
-							basis = s.Percent(30)
 						}
 						return s.Of(s.Basis(basis), s.Background(t.Surface), s.BorderColor(t.Border), s.Hover(s.BorderColor(t.AccentBorder), s.Background(t.SurfaceHover)))
 					})).OnClick(func() { state.nav.Push(packageRoute.To(pkg.Slug)) }).Children(func() {
@@ -400,7 +398,7 @@ func ProfileView() {
 					rc.Nav.Push(homeRoute.Target())
 				}
 			},
-			Description: "Install MyGo Stack v0.4.0 in Go 1.27.3+ and pair headless state primitives with native MyGo or MyGo UI.",
+			Description: "Install MyGo Stack v0.5.0 in Go 1.27.3+ and pair headless state primitives with native MyGo or MyGo UI.",
 		})
 
 		surfaceCard("1. Prerequisites & Installation", "Single direct runtime dependency: github.com/egoist/mygo v1.0.0-beta.13+", nil, func() {
@@ -410,7 +408,7 @@ func ProfileView() {
 					kit.BadgeWith("egoist/mygo v1.0.0-beta.13+", kit.BadgeOptions{Tone: kit.BadgeNeutral, Pill: true})
 					kit.BadgeWith("WASM Clean", kit.BadgeOptions{Tone: kit.BadgeSuccess, Dot: true, Pill: true})
 				})
-				kit.Snippet("go get github.com/Cyenoch/mygostack@v0.4.0", kit.SnippetOptions{
+				kit.Snippet("go get github.com/Cyenoch/mygostack@v0.5.0", kit.SnippetOptions{
 					Prefix:      "$",
 					Label:       "Install mygostack",
 					NotifyToast: true,
@@ -419,12 +417,12 @@ func ProfileView() {
 		})
 
 		surfaceCard("2. Zero-Cross-Dependency Modularity", "Import only the packages your app uses.", nil, func() {
-			ui.Text("All 11 top-level packages (router, query, form, db, pace, table, action, history, fsm, selection, fuzzy) have zero imports of one another and zero direct reflect or regexp imports. SQLite bridges live separately in db/sqltx so WASM builds stay minimal.").
+			ui.Text("All 12 top-level packages (router, query, form, db, ai, pace, table, action, history, fsm, selection, fuzzy) have zero imports of one another and zero direct reflect or regexp imports. SQLite bridges live separately in db/sqltx so WASM builds stay minimal.").
 				BaseStyle(s.FontSize(kit.TypeScale.SM), s.LineHeight(1.5)).
 				Style(s.TextColor(func() s.Color { return tokens().TextSecondary }))
 
 			ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Gap(8), s.Wrap(true)).Children(func() {
-				for _, slug := range []string{"query", "form", "fsm", "action", "fuzzy"} {
+				for _, slug := range []string{"ai", "query", "form", "fsm", "action", "fuzzy"} {
 					sl := slug
 					kit.Button("Explore "+sl, kit.ButtonOptions{Variant: kit.Secondary, Size: kit.Small}).
 						OnClick(func() { rc.Nav.Push(packageRoute.To(sl)) })
@@ -454,6 +452,31 @@ func renderCodegenPage(state *SiteState, rc *router.Context[router.NoParams, rou
 	}
 
 	directives := []directiveSpec{
+		{
+			tab:       "tool",
+			directive: "//mygostack:tool",
+			summary:   "Generates deterministic Draft 2020-12 JSON Schema and ToolMetadata methods discovered automatically by ai.DefineTool with zero runtime reflection.",
+			input: `//go:generate go tool mygostackgen
+
+// Apply a rolling or canary configuration patch to a service.
+//mygostack:tool name=apply_config_patch
+type PatchInput struct {
+    Service  string ` + "`json:\"service\" tool:\"desc=Target service identifier\"`" + `
+    MaxConns int    ` + "`json:\"max_conns\" tool:\"desc=Connection pool limit\"`" + `
+    Strategy string ` + "`json:\"strategy,omitempty\" tool:\"enum=canary|rolling\"`" + `
+}`,
+			generated: `const PatchInputToolName = "apply_config_patch"
+
+var PatchInputToolSchema = json.RawMessage(` + "`" + `{"type":"object","properties":{"service":{"type":"string","description":"Target service identifier"},"max_conns":{"type":"integer","description":"Connection pool limit"},"strategy":{"type":"string","enum":["canary","rolling"]}},"required":["service","max_conns"],"additionalProperties":false}` + "`" + `)
+
+func (PatchInput) ToolMetadata() (string, string) {
+    return PatchInputToolName, "Apply a rolling or canary configuration patch to a service."
+}
+
+func (PatchInput) ToolSchema() json.RawMessage {
+    return PatchInputToolSchema
+}`,
+		},
 		{
 			tab:       "db",
 			directive: "//mygostack:db",
@@ -590,7 +613,7 @@ func BindEditor(reg *action.Registry, h EditorHandlers) (func(), error) {
 					rc.Nav.Push(homeRoute.Target())
 				}
 			},
-			Description: "100% optional compile-time Go code generation for db, table, fsm, actions, form, route, and search. Zero runtime overhead.",
+			Description: "100% optional compile-time Go code generation for tool schemas, db, table, fsm, actions, form, route, and search. Zero runtime overhead.",
 			Override: kit.Override{
 				Trailing: func() {
 					kit.BadgeWith("Zero Runtime Import", kit.BadgeOptions{Tone: kit.BadgeSuccess, Pill: true})
@@ -620,6 +643,7 @@ func BindEditor(reg *action.Registry, h EditorHandlers) (func(), error) {
 			kit.Tabs(selectedTab, kit.Choices{
 				Label: "Codegen directives",
 				Items: choices,
+				Style: []s.Attr{s.Wrap(true), s.MaxWidth(s.Fill)},
 			})
 
 			for i, d := range directives {

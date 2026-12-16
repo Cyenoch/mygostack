@@ -32,7 +32,7 @@ func renderBrandMark(tokens func() kit.Tokens) {
 			s.FontSize(15), s.FontWeight(kit.TypeScale.HeadingWeight),
 			s.LetterSpacing(-0.35), s.NoWrap(true),
 		).Style(s.When(isPhone, s.FontSize(14))).Style(s.TextColor(func() s.Color { return tokens().Foreground }))
-		kit.BadgeWith("v0.4.0", kit.BadgeOptions{
+		kit.BadgeWith("v0.5.0", kit.BadgeOptions{
 			Tone: kit.BadgeNeutral,
 			Size: kit.Small,
 			Pill: true,
@@ -261,7 +261,7 @@ func renderSidebar(state *SiteState, borderless bool) ui.Element {
 	overviewItems := []navItemSpec{
 		{path: "/", label: "Overview", keywords: "home architecture packages stack"},
 		{path: "/getting-started", label: "Getting Started", keywords: "install prerequisites go get setup"},
-		{path: "/codegen", label: "Codegen (mygostackgen)", keywords: "codegen generate db table fsm actions route form search"},
+		{path: "/codegen", label: "Codegen (mygostackgen)", keywords: "codegen generate tool jsonschema db table fsm actions route form search"},
 	}
 
 	type pkgGroup struct {
@@ -356,7 +356,7 @@ func renderSidebar(state *SiteState, borderless bool) ui.Element {
 						}
 					})
 				})
-				ui.Text("MyGo Stack v0.4.0 · 11 packages").BaseStyle(s.FontSize(11), s.SingleLine(true), s.MinWidth(0)).
+				ui.Text("MyGo Stack v0.5.0 · 12 packages").BaseStyle(s.FontSize(11), s.SingleLine(true), s.MinWidth(0)).
 					Style(s.TextColor(func() s.Color { return tokens().TextMuted }))
 			})
 		},
@@ -441,7 +441,7 @@ func mountSiteActions(state *SiteState) {
 		},
 		{
 			ID: "nav:codegen", Category: "Navigate", Label: "Codegen (cmd/mygostackgen)",
-			Keywords: "codegen mygostackgen generate directives db table fsm actions",
+			Keywords: "codegen mygostackgen generate directives tool jsonschema db table fsm actions",
 			Run:      func(action.ExecContext) { state.nav.Push(codegenRoute.Target()) },
 		},
 		{

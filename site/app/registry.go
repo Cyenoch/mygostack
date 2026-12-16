@@ -32,7 +32,7 @@ type PackageEntry struct {
 	RenderPlayground func(state *SiteState, slug string)
 }
 
-// buildPackageCatalog returns the ordered registry of all 11 MyGo Stack packages.
+// buildPackageCatalog returns the ordered registry of all 12 MyGo Stack packages.
 func buildPackageCatalog() []*PackageEntry {
 	return []*PackageEntry{
 		{
@@ -232,6 +232,70 @@ ui.Row().BaseStyle(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8)).Child
     kit.Badge(func() string {
         return fmt.Sprintf("Rev %d", status.Get().Revision)
     }, kit.Override{})
+})`,
+		},
+		{
+			Slug:       "ai",
+			Title:      "ai",
+			ImportPath: "github.com/Cyenoch/mygostack/ai",
+			Layer:      LayerDX,
+			Icon:       lucide.Sparkles(),
+			Capability: "120fps · Tool approvals",
+			Tagline:    "Stream multi-part chats and gate client tools without remounts.",
+			Summary:    "Two-lane 120fps streaming (comparable CommittedRefs + frame-coalesced ActiveSlots), pure io.Reader SSE/NDJSON framers, typed DefineTool approval loops, UseStructured decoding, and Snapshot persistence.",
+			Keywords:   "ai chat stream sse ndjson tool approval reasoning agent structured snapshot hydrate",
+			Highlights: []string{
+				"Two-lane 120fps streaming: 0 CommittedRefs updates and 0 reflect.DeepEqual calls per token",
+				"Explicit 7-phase ChatStatus state machine with generation-fenced Stop, Reload, and Edit",
+				"Typed DefineTool[In, Out] with human-in-the-loop RequireApproval and //mygostack:tool schemas",
+				"Pure io.Reader ReadSSE and ReadNDJSON framers (>64 KiB safe, ErrStreamTruncated detection, WASM-clean)",
+			},
+			RenderPlayground: func(state *SiteState, _ string) { renderAIPlayground(state) },
+			NativeCode: `//mygostack:tool name=apply_patch
+type PatchInput struct {
+    Service  string ` + "`json:\"service\" tool:\"desc=Target service\"`" + `
+    Strategy string ` + "`json:\"strategy\" tool:\"enum=canary|rolling\"`" + `
+}
+
+patchTool := ai.DefineTool(ai.ToolSpec[PatchInput, string]{
+    Approval: ai.RequireApproval, // schema & name auto-discovered from //mygostack:tool
+    Execute:  applyServicePatch,
+})
+
+chat := ai.UseChat(ai.TransportFunc(func(ctx context.Context, req ai.Request) iter.Seq2[ai.Event, error] {
+    return ai.DecodeSSEEvents(ai.ReadSSE(ctx, openSSEStream(ctx, req)))
+}), ai.SessionOptions{Model: "hydrogen-4", Tools: []ai.Tool{patchTool}})
+
+// Committed lane: 0 emissions while tokens stream
+ui.For(chat.CommittedRefs().Get, ai.MessageRef.Key, func(ref ai.MessageRef) {
+    msg, _ := chat.Message(ref.ID)
+    ui.Text(msg.Text())
+})
+// Active lane: frame-coalesced 120fps leaf updates
+ui.Show(chat.HasActive, func() {
+    ui.Text(chat.StreamingText().Get)
+})`,
+			MyGoUICode: `snapSig := db.Equal(ai.Snapshot.Equal).Persist(store, "chat:main", ai.Snapshot{}, db.Debounce(250*time.Millisecond))
+chat := ai.UseChat(sseTransport, ai.SessionOptions{
+    Model: "hydrogen-4",
+    Tools: []ai.Tool{metricsTool, patchTool},
+}, ai.WithStateSignal(snapSig))
+
+report := ai.UseStructured[IncidentReport](chat)
+
+kit.Surface(func() {
+    ui.For(chat.PendingApprovals().Get, func(a ai.ApprovalRequest) string { return a.CallID }, func(a ai.ApprovalRequest) {
+        ui.Row().BaseStyle(s.Gap(8), s.Align(s.Center)).Children(func() {
+            kit.BadgeWith(a.ToolName, kit.BadgeOptions{Tone: kit.BadgeWarning, Pill: true})
+            kit.Button("Approve", kit.ButtonOptions{Variant: kit.Primary, Size: kit.Small}).
+                OnClick(func() { _ = chat.ApproveTool(a.CallID) })
+            kit.Button("Deny", kit.ButtonOptions{Variant: kit.Secondary, Size: kit.Small}).
+                OnClick(func() { _ = chat.DenyTool(a.CallID, "Rejected by operator") })
+        })
+    })
+    ui.Show(func() bool { return report.Get().Phase == ai.StructuredReady }, func() {
+        kit.BadgeWith(func() string { return report.Get().Value.Summary }, kit.BadgeOptions{Tone: kit.BadgeSuccess})
+    })
 })`,
 		},
 		{

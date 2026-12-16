@@ -23,14 +23,18 @@ import (
 //go:embed loader.html
 var loaderTemplate string
 
-const defaultVersion = "0.4.0"
+const (
+	defaultVersion = "0.5.0"
+	defaultBase    = "/mygostack"
+)
 
 func main() {
 	outDir := flag.String("out", "dist/web", "Output directory for static web distribution")
 	version := flag.String("version", defaultVersion, "MyGo Stack version displayed in metadata")
+	basePath := flag.String("base", defaultBase, "Canonical URL path prefix for SEO metadata")
 	flag.Parse()
 
-	stats, err := buildDist(*outDir, *version)
+	stats, err := buildDist(*outDir, *version, *basePath)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -49,7 +53,7 @@ type distStats struct {
 	indexBytes    int64
 }
 
-func buildDist(outDir, version string) (distStats, error) {
+func buildDist(outDir, version, basePath string) (distStats, error) {
 	if outDir == "" {
 		return distStats{}, fmt.Errorf("empty output directory")
 	}
@@ -91,7 +95,7 @@ func buildDist(outDir, version string) (distStats, error) {
 		return distStats{}, err
 	}
 
-	indexHTML := renderIndexHTML(wasmName, int64(len(wasmData)), version)
+	indexHTML := renderIndexHTML(wasmName, int64(len(wasmData)), version, basePath)
 	if err := os.WriteFile(filepath.Join(outDir, "index.html"), []byte(indexHTML), 0o644); err != nil {
 		return distStats{}, err
 	}
@@ -153,15 +157,29 @@ func gzipBytes(src []byte) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-func renderIndexHTML(wasmFile string, rawBytes int64, version string) string {
+func normalizeBasePath(basePath string) string {
+	trimmed := strings.TrimSpace(basePath)
+	trimmed = strings.Trim(trimmed, "/")
+	if trimmed == "" {
+		return ""
+	}
+	return "/" + trimmed
+}
+
+func renderIndexHTML(wasmFile string, rawBytes int64, version string, basePaths ...string) string {
 	ver := strings.TrimPrefix(strings.TrimSpace(version), "v")
 	if ver == "" {
 		ver = defaultVersion
+	}
+	base := defaultBase
+	if len(basePaths) > 0 {
+		base = normalizeBasePath(basePaths[0])
 	}
 	repl := strings.NewReplacer(
 		"{{wasm}}", html.EscapeString(wasmFile),
 		"{{bytes}}", strconv.FormatInt(rawBytes, 10),
 		"{{version}}", html.EscapeString(ver),
+		"{{base}}", html.EscapeString(base),
 	)
 	return repl.Replace(loaderTemplate)
 }
