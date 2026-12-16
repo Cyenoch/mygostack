@@ -1,6 +1,6 @@
 module github.com/Cyenoch/mygostack/examples/db-sqlite
 
-go 1.27.5
+go 1.27.3
 
 require (
 	github.com/Cyenoch/mygostack v0.0.0
