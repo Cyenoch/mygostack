@@ -52,18 +52,21 @@ type Spec struct {
 	Run                               func(ExecContext)
 }
 
-// Clock schedules callbacks on the UI thread. A mounted registry uses its
-// window's clock by default, including under ui.Tester.
+// Clock schedules chord timeouts. AfterFunc may run fn on any goroutine.
+// The returned stop function reports whether it prevented fn from running.
 type Clock interface {
-	After(time.Duration, func()) func()
+	AfterFunc(d time.Duration, fn func()) (stop func() bool)
 }
 
 // RegistryOptions configures dispatch. ChordTimeout defaults to one second.
 type RegistryOptions struct {
 	ChordTimeout time.Duration
-	Clock        Clock
-	OnConflict   func(Conflict)
-	OnInvoke     func(ExecContext)
+	// Clock defaults to the window clock, driven by ui.Tester.Advance in tests.
+	Clock Clock
+	// OnConflict reports collisions during registration and rebinding.
+	// Use [Registry.Conflicts] to inspect all current bindings on demand.
+	OnConflict func(Conflict)
+	OnInvoke   func(ExecContext)
 	// WithoutRootObserver leaves the window's ObserveInput slot to the host.
 	// Forward events to HandleInputEvent or bind fields with UseComposition.
 	WithoutRootObserver bool

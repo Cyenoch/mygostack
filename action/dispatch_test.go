@@ -2,6 +2,7 @@ package action
 
 import (
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +19,84 @@ func tester(t *testing.T, view func()) *ui.Tester {
 		}
 	})
 	return w
+}
+
+type chordClock struct {
+	delay time.Duration
+	fire  func()
+	stops int
+}
+
+var _ Clock = (*chordClock)(nil)
+
+func (*chordClock) Now() time.Time { return time.Time{} }
+
+func (c *chordClock) AfterFunc(d time.Duration, fn func()) func() bool {
+	c.delay, c.fire = d, fn
+	return func() bool {
+		c.stops++
+		return false // The timer has already handed off its callback.
+	}
+}
+
+func TestClockChordTimeoutAndReentry(t *testing.T) {
+	clock := new(chordClock)
+	const timeout = 125 * time.Millisecond
+	r := NewRegistry(RegistryOptions{Clock: clock, ChordTimeout: timeout})
+	var runs int
+	r.Register(Spec{ID: "go", Shortcuts: []Chord{MustChord("g i")}, Run: func(ExecContext) { runs++ }})
+	w := tester(t, func() { Mount(r) })
+	w.Key(0, ui.KeyG)
+	w.Advance(timeout)
+	if clock.delay != timeout || r.ChordState().Peek().Phase != ChordPending {
+		t.Fatalf("expected injected timeout %v, got %v and %+v", timeout, clock.delay, r.ChordState().Peek())
+	}
+	clock.fire()
+	if r.ChordState().Peek().Phase != ChordPending {
+		t.Fatal("timeout ran before the UI processed the post")
+	}
+	w.Frame()
+	if r.ChordState().Peek().Phase != ChordIdle || clock.stops != 1 {
+		t.Fatal("timeout did not clear the prefix and stop the timer")
+	}
+	w.Key(0, ui.KeyG)
+	clock.fire()
+	r.CancelChord()
+	// Key dispatches the new G before its frame drains the previous timeout.
+	w.Key(0, ui.KeyG)
+	w.Key(0, ui.KeyI)
+	if runs != 1 {
+		t.Fatal("posted timeout cancelled the re-entered prefix")
+	}
+}
+
+func TestClockFireRacingWithCleanup(t *testing.T) {
+	for _, mode := range []string{"cancel", "unmount"} {
+		t.Run(mode, func(t *testing.T) {
+			clock := new(chordClock)
+			r := NewRegistry(RegistryOptions{Clock: clock})
+			r.Register(Spec{ID: "go", Shortcuts: []Chord{MustChord("g i")}, Run: func(ExecContext) {}})
+			mounted := ui.NewSignal(true)
+			w := tester(t, func() { ui.Show(mounted, func() { Mount(r) }) })
+			w.Key(0, ui.KeyG)
+			var firing sync.WaitGroup
+			firing.Go(clock.fire)
+			if mode == "cancel" {
+				r.CancelChord()
+			} else {
+				mounted.Set(false)
+			}
+			firing.Wait()
+			if clock.stops != 1 || r.ChordState().Peek().Phase != ChordIdle {
+				t.Fatal("cleanup left a timer or prefix active")
+			}
+			mounted.Set(true)
+			w.Key(0, ui.KeyG)
+			if r.ChordState().Peek().Phase != ChordPending {
+				t.Fatal("stale timer cancelled a new chord")
+			}
+		})
+	}
 }
 
 func TestWindowChordsWithoutFocus(t *testing.T) {

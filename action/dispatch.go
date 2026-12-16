@@ -161,10 +161,6 @@ func Mount(r *Registry) {
 			r.eventComposing.Set(false)
 		}
 	})
-	clock := r.opts.Clock
-	if clock == nil {
-		clock = c
-	}
 	ui.OnCleanup(func() {
 		r.mounted = false
 		r.eventComposing.Set(false)
@@ -184,7 +180,7 @@ func Mount(r *Registry) {
 			if n == nil {
 				n = tree
 			} else {
-				ui.OnCleanup(clock.After(r.opts.ChordTimeout, r.CancelChord))
+				r.watchChordTimeout(c)
 				r.watchInvalidKey(c, n)
 			}
 			// A Watch rerun has a window context but no current parent.
@@ -205,6 +201,27 @@ func Mount(r *Registry) {
 				}
 			})
 		})
+	})
+}
+
+func (r *Registry) watchChordTimeout(c *ui.Context) {
+	clock := r.opts.Clock
+	if clock == nil {
+		ui.OnCleanup(c.After(r.opts.ChordTimeout, r.CancelChord))
+		return
+	}
+	// The same prefix can be re-entered before a queued timeout reaches the UI.
+	active := true
+	stop := clock.AfterFunc(r.opts.ChordTimeout, func() {
+		c.Post(func() {
+			if active {
+				r.CancelChord()
+			}
+		})
+	})
+	ui.OnCleanup(func() {
+		active = false
+		stop()
 	})
 }
 

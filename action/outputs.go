@@ -17,9 +17,27 @@ func (s *Spec) primary() Chord {
 
 func (r *Registry) shown(s *Spec) bool { return r.rank(s) >= 0 && s.visible() }
 
-// CommandItems returns this registry's reactive command.Palette items.
+// CommandItems returns the registry's cached memo for [command.Palette].
+// Treat the memo and its item slice as borrowed, read-only values.
+//
+//	command.Palette(state, r.CommandItems(), r.PaletteChoose())
 func (r *Registry) CommandItems() *ui.Memo[[]command.Item] {
 	return r.items
+}
+
+// Category returns the category of the currently shown action with id, or ""
+// if r is nil, id is empty or unknown, or the action is hidden or out of scope.
+// It tracks registry revisions and action visibility reactively.
+func (r *Registry) Category(id ID) string {
+	if r == nil || id == "" {
+		return ""
+	}
+	r.revision.Get()
+	s := r.byID[id]
+	if !r.shown(s) {
+		return ""
+	}
+	return s.Category
 }
 
 func (r *Registry) commandItems() []command.Item {

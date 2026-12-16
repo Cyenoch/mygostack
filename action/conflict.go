@@ -26,19 +26,38 @@ type Conflict struct {
 }
 
 func cloneChords(id ID, chords []Chord) []Chord {
-	out := make([]Chord, len(chords))
-	for i, chord := range chords {
+	out := make([]Chord, 0, len(chords))
+	for _, chord := range chords {
 		if len(chord) == 0 || slices.ContainsFunc(chord, ui.KeyShortcut.IsZero) {
 			panic(fmt.Sprintf("action: invalid chord for %q", id))
 		}
-		out[i] = slices.Clone(chord)
+		if !slices.ContainsFunc(out, func(old Chord) bool { return slices.Equal(old, chord) }) {
+			out = append(out, slices.Clone(chord))
+		}
 	}
 	return out
 }
 
-func (r *Registry) conflicts(s *Spec, chord Chord) iter.Seq[Conflict] {
+// Conflicts reports each colliding binding pair between distinct actions once
+// per shared scope, in registration order. It tracks registry changes reactively.
+// The caller owns the result and its chords. A nil registry returns nil.
+func (r *Registry) Conflicts() []Conflict {
+	if r == nil {
+		return nil
+	}
+	r.revision.Get()
+	var result []Conflict
+	for i, s := range r.order {
+		for _, chord := range s.Shortcuts {
+			result = slices.AppendSeq(result, conflicts(r.order[:i], s, chord))
+		}
+	}
+	return result
+}
+
+func conflicts(actions []*Spec, s *Spec, chord Chord) iter.Seq[Conflict] {
 	return func(yield func(Conflict) bool) {
-		for _, other := range r.order {
+		for _, other := range actions {
 			if other == s {
 				continue
 			}
@@ -51,8 +70,11 @@ func (r *Registry) conflicts(s *Spec, chord Chord) iter.Seq[Conflict] {
 				if len(old) != len(chord) {
 					kind = ConflictPrefixShadow
 				}
-				for _, scope := range s.Scopes {
-					if slices.Contains(other.Scopes, scope) && !yield(Conflict{scope, slices.Clone(chord[:n]), other.ID, s.ID, kind}) {
+				for i, scope := range s.Scopes {
+					if slices.Contains(s.Scopes[:i], scope) || !slices.Contains(other.Scopes, scope) {
+						continue
+					}
+					if !yield(Conflict{scope, slices.Clone(chord[:n]), other.ID, s.ID, kind}) {
 						return
 					}
 				}
@@ -66,7 +88,7 @@ func (r *Registry) reportConflicts(s *Spec) {
 		return
 	}
 	for _, chord := range s.Shortcuts {
-		for conflict := range r.conflicts(s, chord) {
+		for conflict := range conflicts(r.order, s, chord) {
 			r.opts.OnConflict(conflict)
 		}
 	}
@@ -81,7 +103,7 @@ func (r *Registry) ValidateShortcut(forID ID) func(ui.KeyShortcut) error {
 			return fmt.Errorf("action: unknown ID %q", forID)
 		}
 		if !k.IsZero() {
-			for c := range r.conflicts(s, Chord{k}) {
+			for c := range conflicts(r.order, s, Chord{k}) {
 				return fmt.Errorf("%s conflicts with %s", k, c.ExistingID)
 			}
 		}

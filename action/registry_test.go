@@ -7,6 +7,84 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+func equalConflict(a, b Conflict) bool {
+	return a.Scope == b.Scope && a.ExistingID == b.ExistingID && a.NewID == b.NewID &&
+		a.Kind == b.Kind && slices.Equal(a.Chord, b.Chord)
+}
+
+func TestConflictsWithinBatch(t *testing.T) {
+	if (*Registry)(nil).Conflicts() != nil {
+		t.Fatal("expected nil conflicts for nil registry")
+	}
+	r := NewRegistry()
+	run := func(ExecContext) {}
+	r.RegisterAll(
+		Spec{ID: "global", Shortcuts: []Chord{MustChord("g")}, Run: run},
+		Spec{ID: "first", Scopes: []Scope{"edit", "view"}, Shortcuts: []Chord{MustChord("g"), MustChord("g i")}, Run: run},
+		Spec{ID: "second", Scopes: []Scope{"edit", "view", "edit"}, Shortcuts: []Chord{MustChord("g i")}, Run: run},
+	)
+	want := []Conflict{
+		{"edit", MustChord("g"), "first", "second", ConflictPrefixShadow},
+		{"view", MustChord("g"), "first", "second", ConflictPrefixShadow},
+		{"edit", MustChord("g i"), "first", "second", ConflictDuplicate},
+		{"view", MustChord("g i"), "first", "second", ConflictDuplicate},
+	}
+	got := r.Conflicts()
+	if !slices.EqualFunc(got, want, equalConflict) {
+		t.Fatalf("batch conflicts = %+v, want %+v", got, want)
+	}
+	got[0].Chord[0].Key = ui.KeyX
+	if got[1].Chord[0].Key != ui.KeyG || !slices.EqualFunc(r.Conflicts(), want, equalConflict) {
+		t.Fatal("mutating a conflict changed another result or the registered bindings")
+	}
+}
+
+func TestConflictsCountDistinctBindings(t *testing.T) {
+	var pushed []Conflict
+	r := NewRegistry(RegistryOptions{OnConflict: func(c Conflict) { pushed = append(pushed, c) }})
+	run := func(ExecContext) {}
+	aliases := []Chord{MustChord("Mod+K"), MustChord("CmdOrCtrl+K")}
+	r.RegisterAll(
+		Spec{ID: "first", Shortcuts: aliases, Run: run},
+		Spec{ID: "second", Shortcuts: aliases, Run: run},
+	)
+	check := func(want ...Conflict) {
+		t.Helper()
+		got := r.Conflicts()
+		if !slices.EqualFunc(got, want, equalConflict) || !slices.EqualFunc(pushed, want, equalConflict) {
+			t.Errorf("conflicts = %+v, pushed = %+v, want %+v", got, pushed, want)
+		}
+		pushed = nil
+	}
+	check(Conflict{ScopeGlobal, aliases[0], "first", "second", ConflictDuplicate})
+	r.SetShortcuts("second", MustChord("Mod+K i"), MustChord("Mod+K j"), MustChord("CmdOrCtrl+K i"))
+	// Two distinct continuations share the same reported prefix.
+	prefix := Conflict{ScopeGlobal, aliases[0], "first", "second", ConflictPrefixShadow}
+	check(prefix, prefix)
+}
+
+func TestConflictsReactToRebindingAndRemoval(t *testing.T) {
+	r := NewRegistry()
+	run := func(ExecContext) {}
+	r.Register(Spec{ID: "first", Shortcuts: []Chord{MustChord("g")}, Run: run})
+	var counts []int
+	tester(t, func() {
+		ui.Watch(func() int { return len(r.Conflicts()) }, func(n, _ int) {
+			counts = append(counts, n)
+		})
+	})
+	remove := r.Register(Spec{ID: "second", Shortcuts: []Chord{MustChord("g")}, Run: run})
+	r.SetShortcuts("first", MustChord("x"))
+	r.SetShortcuts("first", MustChord("g i"))
+	if got := r.Conflicts(); len(got) != 1 || got[0].Kind != ConflictPrefixShadow || got[0].ExistingID != "first" {
+		t.Fatalf("conflicts after rebinding = %+v", got)
+	}
+	remove()
+	if !slices.Equal(counts, []int{0, 1, 0, 1, 0}) {
+		t.Fatalf("observed conflict counts %v", counts)
+	}
+}
+
 func TestConflictsFollowRebindingAndSharedScopes(t *testing.T) {
 	var got []Conflict
 	r := NewRegistry(RegistryOptions{OnConflict: func(c Conflict) { got = append(got, c) }})

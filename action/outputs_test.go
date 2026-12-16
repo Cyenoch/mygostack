@@ -155,3 +155,104 @@ func TestPaletteStartsParameterStep(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestCategory(t *testing.T) {
+	var nilReg *Registry
+	if got := nilReg.Category("save"); got != "" {
+		t.Fatalf("nil registry returned %q", got)
+	}
+
+	r := NewRegistry()
+	if got := r.Category(""); got != "" {
+		t.Fatalf("empty ID returned %q", got)
+	}
+	if got := r.Category("missing"); got != "" {
+		t.Fatalf("unknown ID returned %q", got)
+	}
+
+	run := func(ExecContext) {}
+	visible := ui.NewSignal(true)
+	var cat *ui.Memo[string]
+	w := tester(t, func() {
+		Mount(r)
+		cat = ui.NewMemo(func() string { return r.Category("save") })
+		ui.Text(func() string { return "cat:" + cat.Get() })
+		ui.Text(func() string { return "edit:" + r.Category("edit") })
+	})
+
+	check := func(wantSave, wantEdit string) {
+		t.Helper()
+		w.Frame()
+		if got := cat.Peek(); got != wantSave {
+			t.Fatalf("memo Category(save) = %q, want %q", got, wantSave)
+		}
+		if !w.HasExactText("cat:"+wantSave) || !w.HasExactText("edit:"+wantEdit) {
+			t.Fatalf("texts %v, want cat:%s and edit:%s", w.Texts(), wantSave, wantEdit)
+		}
+	}
+
+	// Unregistered actions must return "".
+	check("", "")
+
+	// Registering visible and scoped actions updates reactively.
+	removeSave := r.Register(Spec{ID: "save", Label: "Save", Category: "File", Visible: visible.Get, Run: run})
+	r.Register(Spec{ID: "edit", Label: "Edit", Scopes: []Scope{"editor"}, Category: "Editor", Run: run})
+	check("File", "")
+
+	// Scope activation reveals scoped action category; deactivation hides it again.
+	popScope := r.PushScope("editor")
+	check("File", "Editor")
+	popScope()
+	check("File", "")
+
+	// Toggling Visible false -> true hides and restores category reactively.
+	visible.Set(false)
+	check("", "")
+	visible.Set(true)
+	check("File", "")
+
+	// Unregistering clears category, and re-registering with a new category updates it.
+	removeSave()
+	check("", "")
+	r.Register(Spec{ID: "save", Label: "Save", Category: "Document", Run: run})
+	check("Document", "")
+}
+
+func BenchmarkCategory(b *testing.B) {
+	r := NewRegistry()
+	visible := true
+	r.RegisterAll(
+		Spec{ID: "save", Label: "Save", Category: "File", Visible: func() bool { return visible }, Run: func(ExecContext) {}},
+		Spec{ID: "hidden", Label: "Hidden", Category: "Secret", Visible: func() bool { return false }, Run: func(ExecContext) {}},
+	)
+	b.Run("Visible", func(b *testing.B) {
+		b.ReportAllocs()
+		var got string
+		for b.Loop() {
+			got = r.Category("save")
+		}
+		if got != "File" {
+			b.Fatalf("got %q", got)
+		}
+	})
+	b.Run("Hidden", func(b *testing.B) {
+		b.ReportAllocs()
+		var got string
+		for b.Loop() {
+			got = r.Category("hidden")
+		}
+		if got != "" {
+			b.Fatalf("got %q", got)
+		}
+	})
+	b.Run("Unknown", func(b *testing.B) {
+		b.ReportAllocs()
+		var got string
+		for b.Loop() {
+			got = r.Category("missing")
+		}
+		if got != "" {
+			b.Fatalf("got %q", got)
+		}
+	})
+}
