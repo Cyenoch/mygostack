@@ -1481,6 +1481,239 @@ func TestPollingStopsOnMeteredAndHiddenWindows(t *testing.T) {
 	check(1)
 }
 
+func TestSeedIfAbsentPreservesFreshness(t *testing.T) {
+	clock := query.NewManualClock(time.Unix(1000, 0))
+	c := query.NewClient(query.ClientOptions{Clock: clock})
+	defer c.Close()
+	var calls atomic.Int32
+	d := query.Define(query.Spec[int, string]{
+		StaleTime: time.Minute,
+		Fetch: func(context.Context, int) (string, error) {
+			calls.Add(1)
+			return "server", nil
+		},
+	})
+	if !c.SeedIfAbsent(d, 1, "disk", clock.Now().Add(-45*time.Second)) {
+		t.Fatal("fresh snapshot rejected")
+	}
+	var q *query.Result[string]
+	tt := ui.NewTester(func() { q = query.UseKey(c, d, 1) }, 300, 200)
+	defer assertTesterClean(t, tt)
+	if q.Phase() != query.PhaseReady || q.PeekData() != "disk" {
+		t.Fatalf("mount: %q (%s)", q.PeekData(), q.Phase())
+	}
+	clock.Advance(14 * time.Second)
+	if c.SeedIfAbsent(d, 1, "replacement", clock.Now()) {
+		t.Fatal("second seed replaced existing data")
+	}
+	if v, err := c.Ensure(t.Context(), d, 1); err != nil || v != "disk" || calls.Load() != 0 {
+		t.Fatalf("fresh: %q, %v, fetches=%d", v, err, calls.Load())
+	}
+	clock.Advance(time.Second)
+	if v, err := c.Ensure(t.Context(), d, 1); err != nil || v != "server" || calls.Load() != 1 {
+		t.Fatalf("expired: %q, %v, fetches=%d", v, err, calls.Load())
+	}
+}
+
+func TestSeedIfAbsentStaleRefresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := query.NewClient()
+		defer c.Close()
+		cause := errors.New("refresh failed")
+		release := make(chan struct{})
+		var calls atomic.Int32
+		d := query.Define(query.Spec[int, string]{
+			StaleTime: time.Minute,
+			Retry:     query.NoRetry(),
+			Fetch: func(context.Context, int) (string, error) {
+				calls.Add(1)
+				<-release
+				return "", cause
+			},
+		})
+		if !c.SeedIfAbsent(d, 1, "disk", time.Now().Add(-2*time.Minute)) {
+			t.Fatal("stale snapshot rejected")
+		}
+		synctest.Wait()
+		if calls.Load() != 0 {
+			t.Error("seeding started a fetch before subscription")
+		}
+		var results [2]*query.Result[string]
+		tt := ui.NewTester(func() {
+			for i := range results {
+				results[i] = query.UseKey(c, d, 1)
+			}
+		}, 300, 200)
+		defer assertTesterClean(t, tt)
+		for _, q := range results {
+			if q.Phase() != query.PhaseRefreshing || q.PeekData() != "disk" {
+				t.Errorf("mount: %q (%s)", q.PeekData(), q.Phase())
+			}
+		}
+		close(release)
+		synctest.Wait()
+		tt.Frame()
+		if calls.Load() != 1 {
+			t.Fatalf("expected one shared refresh, got %d", calls.Load())
+		}
+		for _, q := range results {
+			if q.Phase() != query.PhaseStaleError || q.PeekData() != "disk" || q.PeekErr() != cause {
+				t.Fatalf("after failure: %q (%s), %v", q.PeekData(), q.Phase(), q.PeekErr())
+			}
+		}
+	})
+}
+
+func TestSeedIfAbsentRecoversObservedError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := query.NewClient()
+		defer c.Close()
+		d := query.Define(query.Spec[int, string]{
+			StaleTime: time.Minute,
+			Retry:     query.NoRetry(),
+			Fetch:     func(context.Context, int) (string, error) { return "", errors.New("unavailable") },
+		})
+		var q *query.Result[string]
+		tt := ui.NewTester(func() { q = query.UseKey(c, d, 1) }, 300, 200)
+		defer assertTesterClean(t, tt)
+		synctest.Wait()
+		tt.Frame()
+		if q.Phase() != query.PhaseError || !c.SeedIfAbsent(d, 1, "disk", time.Now()) {
+			t.Fatalf("failed to seed after initial error, phase=%s", q.Phase())
+		}
+		tt.Frame()
+		if q.Phase() != query.PhaseReady || q.PeekData() != "disk" || q.PeekErr() != nil {
+			t.Fatalf("after seed: %q (%s), %v", q.PeekData(), q.Phase(), q.PeekErr())
+		}
+	})
+}
+
+func TestSeedIfAbsentRejectsInvalidInput(t *testing.T) {
+	c := query.NewClient()
+	defer c.Close()
+	d := query.Define(query.Spec[int, int]{})
+	if c.SeedIfAbsent(d, 1, 1, time.Time{}) {
+		t.Fatal("accepted zero timestamp")
+	}
+	if (*query.Client)(nil).SeedIfAbsent(d, 1, 1, time.Now()) || c.SeedIfAbsent(nil, 1, 1, time.Now()) {
+		t.Fatal("accepted nil client or definition")
+	}
+	if _, ok := c.GetData(d, 1); ok {
+		t.Fatal("invalid snapshot entered cache")
+	}
+	c.Close()
+	if c.SeedIfAbsent(d, 1, 1, time.Now()) {
+		t.Fatal("closed client accepted seed")
+	}
+}
+
+func TestSeedIfAbsentClampsFutureTimestamp(t *testing.T) {
+	clock := query.NewManualClock(time.Unix(1000, 0))
+	c := query.NewClient(query.ClientOptions{Clock: clock, DefaultStaleTime: time.Minute})
+	defer c.Close()
+	c.SetOnline(false)
+	d := query.Define(query.Spec[int, int]{})
+	if !c.SeedIfAbsent(d, 1, 0, clock.Now().Add(time.Hour)) {
+		t.Fatal("future snapshot rejected")
+	}
+	clock.Advance(59 * time.Second)
+	if v, err := c.Ensure(t.Context(), d, 1); err != nil || v != 0 {
+		t.Fatalf("fresh zero value: %d, %v", v, err)
+	}
+	clock.Advance(time.Second)
+	if _, err := c.Ensure(t.Context(), d, 1); err != query.ErrOffline {
+		t.Fatalf("expected offline miss at expiry, got %v", err)
+	}
+}
+
+func TestSeedIfAbsentDuringFetch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := query.NewClient()
+		defer c.Close()
+		release := make(chan struct{})
+		d := query.Define(query.Spec[int, string]{
+			Fetch: func(ctx context.Context, _ int) (string, error) {
+				<-release
+				return "server", ctx.Err()
+			},
+		})
+		go func() {
+			if v, err := c.Ensure(t.Context(), d, 1); err != nil || v != "server" {
+				t.Errorf("fetch interrupted: %q, %v", v, err)
+			}
+		}()
+		synctest.Wait()
+		if c.SeedIfAbsent(d, 1, "disk", time.Now()) {
+			t.Error("seed accepted during fetch")
+		}
+		close(release)
+		synctest.Wait()
+		if v, ok := c.GetData(d, 1); !ok || v != "server" {
+			t.Fatalf("cached after fetch: %q, %v", v, ok)
+		}
+	})
+}
+
+func TestSeedIfAbsentNetworkWinsDuringTags(t *testing.T) {
+	c := query.NewClient()
+	defer c.Close()
+	entered, release := make(chan struct{}), make(chan struct{})
+	var first atomic.Bool
+	d := query.Define(query.Spec[int, string]{
+		Tags: func(int) []query.Tag {
+			if !first.Swap(true) {
+				close(entered)
+				<-release
+			}
+			return nil
+		},
+		Fetch: func(context.Context, int) (string, error) { return "server", nil },
+	})
+	seeded := make(chan bool, 1)
+	go func() { seeded <- c.SeedIfAbsent(d, 1, "disk", time.Now()) }()
+	receive(t, entered)
+	v, err := c.Ensure(t.Context(), d, 1)
+	close(release)
+	if err != nil || v != "server" || receive(t, seeded) {
+		t.Fatalf("network write lost during tag lookup: %q, %v", v, err)
+	}
+	if got, ok := c.GetData(d, 1); !ok || got != "server" {
+		t.Fatalf("cached after late seed: %q, %v", got, ok)
+	}
+}
+
+func TestSeedIfAbsentTagsAndGC(t *testing.T) {
+	clock := query.NewManualClock(time.Unix(1000, 0))
+	c := query.NewClient(query.ClientOptions{Clock: clock})
+	defer c.Close()
+	tag := query.NewTag[int]("org")
+	d := query.Define(query.Spec[int, int]{
+		StaleTime: time.Hour,
+		GCTime:    time.Minute,
+		Tags:      func(k int) []query.Tag { return []query.Tag{tag.Of(k)} },
+		Fetch:     func(context.Context, int) (int, error) { return 10, nil },
+	})
+	if !c.SeedIfAbsent(d, 1, 1, clock.Now()) || !c.SeedIfAbsent(d, 2, 2, clock.Now()) {
+		t.Fatal("seed rejected")
+	}
+	clock.Advance(30 * time.Second)
+	c.InvalidateTag(tag.Of(1))
+	if v, err := c.Ensure(t.Context(), d, 1); err != nil || v != 10 {
+		t.Fatalf("tagged seed after invalidation: %d, %v", v, err)
+	}
+	clock.Advance(30 * time.Second)
+	if _, ok := c.GetData(d, 2); ok {
+		t.Fatal("unobserved seed survived GCTime")
+	}
+	if !c.SeedIfAbsent(d, 2, 3, clock.Now()) {
+		t.Fatal("could not reseed evicted key")
+	}
+	c.EvictUnused()
+	if _, ok := c.GetData(d, 2); ok {
+		t.Fatal("unobserved seed survived EvictUnused")
+	}
+}
+
 func TestSetDataRollbackRestoresFreshness(t *testing.T) {
 	clock := query.NewManualClock(time.Time{})
 	c := query.NewClient(query.ClientOptions{Clock: clock})

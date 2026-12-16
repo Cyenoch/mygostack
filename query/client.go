@@ -774,6 +774,34 @@ func (c *Client) SetData[K comparable, V any](def *QueryDef[K, V], key K, val V)
 	c.setData(def, key, val, false)
 }
 
+// SeedIfAbsent stores a snapshot only if the key has neither data nor an
+// in-flight fetch. A successful seed clears any prior error and notifies observers.
+// Freshness starts at updatedAt, with future times clamped to the client's
+// clock. A stale snapshot refreshes on the next active subscription.
+// It reports whether it wrote the snapshot. A nil or closed client, nil
+// definition, invalid key or zero timestamp always returns false.
+func (c *Client) SeedIfAbsent[K comparable, V any](d *QueryDef[K, V], key K, value V, updatedAt time.Time) bool {
+	if c == nil || d == nil || updatedAt.IsZero() || !validKey(key) {
+		return false
+	}
+	c.mu.Lock()
+	if c.closed.Load() {
+		c.mu.Unlock()
+		return false
+	}
+	e, _ := getOrCreateEntryLocked(c, bucketOf(c, d), key, nil)
+	if e == nil || e.hasData || e.activeFlight != nil {
+		c.mu.Unlock()
+		return false
+	}
+	if now := c.clock.Now(); updatedAt.After(now) {
+		updatedAt = now
+	}
+	e.setDataLocked(c, value, false, updatedAt)
+	c.unlockAndFlush()
+	return true
+}
+
 // SetDataRollback writes val like SetData and returns an idempotent undo for
 // Mutation.OnMutate. Undo restores the prior value and freshness, or clears
 // missing data. A later write, successful fetch, invalidation, cancellation or
@@ -832,20 +860,24 @@ func (c *Client) setData[K comparable, V any](def *QueryDef[K, V], key K, val V,
 			break
 		}
 	}
-	c.cancelGCLocked(e)
 	var before rollbackSnapshot[V]
 	if optimistic {
 		before = rollbackSnapshot[V]{value: e.cachedValue, dataVer: e.dataVer, created: created, interrupted: e.fetch != FetchIdle}
 	}
-	e.store(val, same, c.clock.Now())
+	e.setDataLocked(c, val, same, c.clock.Now())
 	gen := e.writeGen
-	e.enqueueObservers(c)
-	c.scheduleGCLocked(tbl, e)
 	c.unlockAndFlush()
 	if optimistic {
 		return e.rollback(c, gen, before)
 	}
 	return nil
+}
+
+func (e *entry[K, V]) setDataLocked(c *Client, val V, same bool, updatedAt time.Time) {
+	c.cancelGCLocked(e)
+	e.store(val, same, updatedAt)
+	e.enqueueObservers(c)
+	c.scheduleGCLocked(e.table, e)
 }
 
 type rollbackSnapshot[V any] struct {
