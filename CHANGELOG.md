@@ -2,6 +2,25 @@
 
 All notable changes to **MyGo Stack** are documented in this file.
 
+## [v0.6.0](https://github.com/Cyenoch/mygostack/compare/v0.5.1...v0.6.0) — 2026-12-18
+
+
+### Features
+
+- **query,db,form:** Adopt mygo beta.14 native AsyncSource and Form.PreventPop ([662e030](https://github.com/Cyenoch/mygostack/commit/662e030c2bccd01b1bdbe9d1426a68fd1b9bf849))
+- **router:** Adopt mygo beta.14 native history, guards, keep-alive, and transitions ([3ac714a](https://github.com/Cyenoch/mygostack/commit/3ac714a9b80e5f30007184294bd3c25b7edad9cb))
+
+
+### Documentation
+
+- **readme,site:** Document mygo beta.14 APIs and bump site metadata to v0.6.0 ([5f26518](https://github.com/Cyenoch/mygostack/commit/5f26518a3acd68e6de875bdfd3504e6c595b724b))
+
+
+### Refactor & Chore
+
+- Apply gofmt alignment across remaining packages ([1aca665](https://github.com/Cyenoch/mygostack/commit/1aca6659cf883fb84ec7418b55d93a66b1e64a06))
+- **deps:** Upgrade egoist/mygo to v1.0.0-beta.14 ([795c510](https://github.com/Cyenoch/mygostack/commit/795c51043cbb6fa6f23926af2851e4d5d857db89))
+
 ## [v0.5.1](https://github.com/Cyenoch/mygostack/compare/v0.5.0...v0.5.1) — 2026-12-16
 
 
