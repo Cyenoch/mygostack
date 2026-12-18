@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Cyenoch/mygostack/pace"
@@ -131,84 +132,85 @@ func TestUseThrottledValueAndCleanup(t *testing.T) {
 }
 
 func TestUseAsyncQueuerUIThreadAffinityAndCleanup(t *testing.T) {
-	show := ui.NewSignal(true)
-	resultSig := ui.NewSignal("idle")
-	started := make(chan int, 4)
-	release1 := make(chan struct{})
-	ctx2Cancelled := make(chan struct{})
-	delivered1 := make(chan struct{})
+	synctest.Test(t, func(t *testing.T) {
+		show := ui.NewSignal(true)
+		resultSig := ui.NewSignal("idle")
+		started := make(chan int, 4)
+		release1 := make(chan struct{})
+		ctx2Cancelled := make(chan struct{})
+		delivered1 := make(chan struct{})
 
-	var q *pace.AsyncQueuer[int, string]
+		var q *pace.AsyncQueuer[int, string]
 
-	tt := ui.NewTester(func() {
-		ui.Show(show, func() {
-			q = pace.UseAsyncQueuer(func(ctx context.Context, in int) (string, error) {
-				started <- in
-				if in == 1 {
-					<-release1
-					return "done-1", nil
-				}
-				if in == 2 {
-					<-ctx.Done()
-					close(ctx2Cancelled)
-					return "", ctx.Err()
-				}
-				return "done-other", nil
-			}, pace.AsyncQueueOptions[string]{
-				Concurrency: 1,
-				Wait:        50 * time.Millisecond,
-				OnSuccess: func(s string) {
-					// Must run on UI thread: setting reactive signal directly here must be safe & clean.
-					resultSig.Set(s)
-					close(delivered1)
-				},
+		tt := ui.NewTester(func() {
+			ui.Show(show, func() {
+				q = pace.UseAsyncQueuer(func(ctx context.Context, in int) (string, error) {
+					started <- in
+					if in == 1 {
+						<-release1
+						return "done-1", nil
+					}
+					if in == 2 {
+						<-ctx.Done()
+						close(ctx2Cancelled)
+						return "", ctx.Err()
+					}
+					return "done-other", nil
+				}, pace.AsyncQueueOptions[string]{
+					Concurrency: 1,
+					Wait:        50 * time.Millisecond,
+					OnSuccess: func(s string) {
+						// Must run on UI thread: setting reactive signal directly here must be safe & clean.
+						resultSig.Set(s)
+						close(delivered1)
+					},
+				})
+				ui.Textf("res:%s", resultSig)
+				runningCount := ui.NewMemo(func() int { return q.Status().Running })
+				ui.Textf("run:%d", runningCount)
 			})
-			ui.Textf("res:%s", resultSig)
-			runningCount := ui.NewMemo(func() int { return q.Status().Running })
-			ui.Textf("run:%d", runningCount)
-		})
-	}, 300, 200)
-	defer tt.Close()
+		}, 300, 200)
+		defer tt.Close()
 
-	q.Enqueue(1)
-	if got := <-started; got != 1 {
-		t.Fatalf("started = %d, want 1", got)
-	}
-	close(release1)
+		q.Enqueue(1)
+		if got := <-started; got != 1 {
+			t.Fatalf("started = %d, want 1", got)
+		}
+		close(release1)
 
-	// Drain UIContext.Post from worker goroutine by running frames until delivered1 closes.
-	for {
+		// Wait deterministically for worker uiCtx.Post before pumping a single frame
+		// so virtual time advances by only 16ms (< Wait=50ms).
+		synctest.Wait()
+		tt.Frame()
 		select {
 		case <-delivered1:
-			goto doneFirst
 		default:
-			tt.Frame()
+			t.Fatal("expected delivered1 to close on first frame after worker Post")
 		}
-	}
-doneFirst:
-	tt.Frame()
-	if !tt.HasExactText("res:done-1") {
-		t.Fatalf("expected res:done-1, got %v", tt.Texts())
-	}
+		if !tt.HasExactText("res:done-1") {
+			t.Fatalf("expected res:done-1, got %v", tt.Texts())
+		}
 
-	// Enqueue task 2: Wait=50ms uses ContextClock, so it must wait for Tester.Advance.
-	q.Enqueue(2)
-	select {
-	case v := <-started:
-		t.Fatalf("task %d started before Wait elapsed", v)
-	default:
-	}
-	tt.Advance(50 * time.Millisecond)
-	if got := <-started; got != 2 {
-		t.Fatalf("started = %d, want 2", got)
-	}
+		// Enqueue task 2: Wait=50ms uses ContextClock, so it must wait for Tester.Advance.
+		q.Enqueue(2)
+		synctest.Wait()
+		select {
+		case v := <-started:
+			t.Fatalf("task %d started before Wait elapsed", v)
+		default:
+		}
+		tt.Advance(50 * time.Millisecond)
+		if got := <-started; got != 2 {
+			t.Fatalf("started = %d, want 2", got)
+		}
 
-	// Unmounting must Stop() the queuer and cancel task 2's ctx.
-	show.Set(false)
-	tt.Frame()
-	<-ctx2Cancelled
+		// Unmounting must Stop() the queuer and cancel task 2's ctx.
+		show.Set(false)
+		tt.Frame()
+		<-ctx2Cancelled
 
-	assertCleanTester(t, tt)
+		assertCleanTester(t, tt)
+	})
 }
 
 func TestUseBatcherFlushOnCleanupAndDrop(t *testing.T) {
@@ -266,59 +268,66 @@ func TestUseBatcherFlushOnCleanupAndDrop(t *testing.T) {
 }
 
 func TestUseAsyncQueuerDrawToMatchUI(t *testing.T) {
-	resultSig := ui.NewSignal("none")
-	started := make(chan int, 4)
-	ctx1Done := make(chan struct{})
-	allow1 := make(chan struct{})
-	delivered := make(chan string, 2)
-	var q *pace.AsyncQueuer[int, string]
+	synctest.Test(t, func(t *testing.T) {
+		resultSig := ui.NewSignal("none")
+		started := make(chan int, 4)
+		ctx1Done := make(chan struct{})
+		allow1 := make(chan struct{})
+		delivered := make(chan string, 2)
+		var q *pace.AsyncQueuer[int, string]
 
-	tt := ui.NewTester(func() {
-		q = pace.UseAsyncQueuer(func(ctx context.Context, stroke int) (string, error) {
-			started <- stroke
-			if stroke == 1 {
-				<-ctx.Done()
-				close(ctx1Done)
-				<-allow1
-				return "stale-1", nil
-			}
-			return "match-" + string(rune('0'+stroke)), nil
-		}, pace.AsyncQueueOptions[string]{
-			Concurrency: 1,
-			MaxSize:     1,
-			Drop:        pace.DropOldest,
-			Stale:       pace.CancelOlderInFlight,
-			OnSuccess: func(res string) {
-				resultSig.Set(res)
-				delivered <- res
-			},
-		})
-		ui.Textf("match:%s", resultSig)
-	}, 300, 200)
-	defer tt.Close()
+		tt := ui.NewTester(func() {
+			q = pace.UseAsyncQueuer(func(ctx context.Context, stroke int) (string, error) {
+				started <- stroke
+				if stroke == 1 {
+					<-ctx.Done()
+					close(ctx1Done)
+					<-allow1
+					return "stale-1", nil
+				}
+				return "match-" + string(rune('0'+stroke)), nil
+			}, pace.AsyncQueueOptions[string]{
+				Concurrency: 1,
+				MaxSize:     1,
+				Drop:        pace.DropOldest,
+				Stale:       pace.CancelOlderInFlight,
+				OnSuccess: func(res string) {
+					resultSig.Set(res)
+					delivered <- res
+				},
+			})
+			ui.Textf("match:%s", resultSig)
+		}, 300, 200)
+		defer tt.Close()
 
-	q.Enqueue(1)
-	<-started
-	q.Enqueue(2) // cancels 1
-	<-ctx1Done
-	q.Enqueue(3) // evicts 2
-	close(allow1)
+		q.Enqueue(1)
+		<-started
+		q.Enqueue(2) // cancels 1
+		<-ctx1Done
+		q.Enqueue(3) // evicts 2
+		close(allow1)
 
-	for {
+		synctest.Wait()
+		tt.Frame() // drains task 1's Post -> drops stale-1 and starts task 3
+		synctest.Wait()
+		tt.Frame() // drains task 3's Post -> delivers match-3
+
 		select {
 		case res := <-delivered:
 			if res != "match-3" {
 				t.Fatalf("got unexpected stale delivery %q", res)
 			}
-			goto done
 		default:
-			tt.Frame()
+			t.Fatal("expected match-3 delivery after two deterministic frames")
 		}
-	}
-done:
-	tt.Frame()
-	if !tt.HasExactText("match:match-3") {
-		t.Fatalf("texts = %v, want match:match-3", tt.Texts())
-	}
-	assertCleanTester(t, tt)
+		select {
+		case extra := <-delivered:
+			t.Fatalf("got unexpected extra delivery %q", extra)
+		default:
+		}
+		if !tt.HasExactText("match:match-3") {
+			t.Fatalf("texts = %v, want match:match-3", tt.Texts())
+		}
+		assertCleanTester(t, tt)
+	})
 }

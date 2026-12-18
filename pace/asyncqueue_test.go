@@ -54,17 +54,23 @@ func TestAsyncQueuerFIFOAndLIFO(t *testing.T) {
 		}
 
 		close(gate)
+		gotStart := []int{1, <-started, <-started}
 		<-doneAll
 
-		want := []int{10, 20, 30}
+		wantStart := []int{1, 2, 3}
+		wantResults := []int{10, 20, 30}
 		if order == pace.LIFO {
-			want = []int{10, 30, 20}
+			wantStart = []int{1, 3, 2}
+		}
+		if !slices.Equal(gotStart, wantStart) {
+			t.Fatalf("order=%v start order = %v, want %v", order, gotStart, wantStart)
 		}
 		mu.Lock()
 		got := slices.Clone(results)
 		mu.Unlock()
-		if !slices.Equal(got, want) {
-			t.Fatalf("order=%v results = %v, want %v", order, got, want)
+		slices.Sort(got)
+		if !slices.Equal(got, wantResults) {
+			t.Fatalf("order=%v sorted results = %v, want %v", order, got, wantResults)
 		}
 		q.Stop()
 	}
@@ -72,11 +78,13 @@ func TestAsyncQueuerFIFOAndLIFO(t *testing.T) {
 
 func TestAsyncQueuerDropPolicies(t *testing.T) {
 	gate := make(chan struct{})
+	started := make(chan int, 4)
 	var mu sync.Mutex
 	var results []int
 	doneAll := make(chan struct{})
 
 	q := pace.NewAsyncQueuer(func(_ context.Context, in int) (int, error) {
+		started <- in
 		<-gate
 		return in, nil
 	}, pace.AsyncQueueOptions[int]{
@@ -93,7 +101,10 @@ func TestAsyncQueuerDropPolicies(t *testing.T) {
 		},
 	})
 
-	_, ok1 := q.Enqueue(1)  // running
+	_, ok1 := q.Enqueue(1) // running
+	if got := <-started; got != 1 {
+		t.Fatalf("first started = %d, want 1", got)
+	}
 	h2, ok2 := q.Enqueue(2) // queued
 	_, ok3 := q.Enqueue(3)  // evicts 2
 	if !ok1 || !ok2 || !ok3 {
@@ -104,10 +115,15 @@ func TestAsyncQueuerDropPolicies(t *testing.T) {
 	}
 
 	close(gate)
+	gotStart := []int{1, <-started}
 	<-doneAll
+	if !slices.Equal(gotStart, []int{1, 3}) {
+		t.Fatalf("DropOldest start order = %v, want [1 3]", gotStart)
+	}
 	mu.Lock()
 	got := slices.Clone(results)
 	mu.Unlock()
+	slices.Sort(got)
 	if !slices.Equal(got, []int{1, 3}) {
 		t.Fatalf("DropOldest results = %v, want [1 3]", got)
 	}
