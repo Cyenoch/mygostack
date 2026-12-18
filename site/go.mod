@@ -6,7 +6,7 @@ require (
 	github.com/Cyenoch/mygoicons v0.5.0
 	github.com/Cyenoch/mygostack v0.5.1
 	github.com/Cyenoch/mygoui v0.5.12-0.20261216072154-1c95f055ae79
-	github.com/egoist/mygo v1.0.0-beta.13
+	github.com/egoist/mygo v1.0.0-beta.14
 )
 
 require (
