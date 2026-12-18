@@ -186,3 +186,15 @@ func FormField[T any](f *Field[T], label string, content func(*ui.Signal[T])) *u
 	BindField(f, fe.Control())
 	return fe
 }
+
+// PreventPop binds f.Dirty to r.PreventPop and invokes onAttempt (when non-nil)
+// when the user attempts to pop the route while the form has unsaved edits.
+func (f *Form) PreventPop(r *ui.Route, onAttempt func()) {
+	if f == nil || r == nil {
+		return
+	}
+	r.PreventPop(f.Dirty)
+	if onAttempt != nil {
+		r.OnPopAttempt(onAttempt)
+	}
+}

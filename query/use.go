@@ -60,6 +60,7 @@ type Result[V any] struct {
 	placeholderSig *ui.Signal[bool]
 	phaseSig       *ui.Signal[Phase]
 
+	dataVer   uint64
 	refetchFn func()
 }
 
@@ -262,6 +263,7 @@ func (o *observer[K, V]) applySignals(hasData, isPlaceholder bool, data V, desir
 	if !o.pub.sameValueSource(desired) {
 		equal := o.def.spec.Equal
 		if !hasData || o.pub.kind == pubNone || equal == nil || !equal(o.result.PeekData(), data) {
+			o.result.dataVer++
 			o.result.dataSig.Set(data)
 		}
 	}

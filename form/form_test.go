@@ -1047,3 +1047,59 @@ func BenchmarkFormSubmitSync(b *testing.B) {
 		}
 	}
 }
+
+func TestFormPreventPop(t *testing.T) {
+	f := form.New()
+	title := form.NewField(f, "Draft").WithName("title")
+	r := ui.NewRouter("/")
+	r.Transition = ui.PageNone
+	attempts := 0
+
+	tt := ui.NewTester(func() {
+		ui.Column().Children(func() {
+			ui.BackButton(r)
+			r.View(func(rt *ui.Route) {
+				switch {
+				case rt.Match("/"):
+					ui.Text("Home")
+				case rt.Match("/edit"):
+					f.PreventPop(rt, func() { attempts++ })
+					ui.Text("Edit")
+				}
+			})
+		})
+	}, 320, 200)
+	defer func() {
+		tt.Close()
+		if len(tt.Untracked()) != 0 || len(tt.OwnedWrites()) != 0 || len(tt.StaticEffects()) != 0 {
+			t.Fatalf("hygiene violations: untracked=%v writes=%v static=%v", tt.Untracked(), tt.OwnedWrites(), tt.StaticEffects())
+		}
+	}()
+
+	r.Push("/edit")
+	tt.Frame()
+
+	// Dirty form prevents pop on BackButton and KeyBack.
+	title.Set("Modified")
+	tt.Frame()
+	if err := tt.Click("Back"); err != nil {
+		t.Fatal(err)
+	}
+	if r.Path() != "/edit" || attempts != 1 {
+		t.Fatalf("expected dirty form to block BackButton, path=%q attempts=%d", r.Path(), attempts)
+	}
+	tt.Key(0, ui.KeyBack)
+	if r.Path() != "/edit" || attempts != 2 {
+		t.Fatalf("expected dirty form to block KeyBack, path=%q attempts=%d", r.Path(), attempts)
+	}
+
+	// Rebase clears dirty state, allowing pop cleanly.
+	f.Rebase()
+	tt.Frame()
+	if err := tt.Click("Back"); err != nil {
+		t.Fatal(err)
+	}
+	if r.Path() != "/" || attempts != 2 {
+		t.Fatalf("expected clean form after Rebase to allow pop, path=%q attempts=%d", r.Path(), attempts)
+	}
+}

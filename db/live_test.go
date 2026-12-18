@@ -3,6 +3,7 @@ package db_test
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 
@@ -167,5 +168,147 @@ func TestUseLiveRefreshRetriesCommittedRead(t *testing.T) {
 			t.Fatal(v)
 		}
 		checkUI(t, w)
+	})
+}
+
+func TestLiveAsyncSourceBridge(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := db.NewCollection(func(v item) int { return v.ID })
+		c.Upsert(item{1, "initial"})
+
+		gate := make(chan struct{})
+		var fail atomic.Bool
+		var live *db.Live[item]
+		var resetFn func()
+		showChild := ui.NewSignal(false)
+		childLoadingMounts := 0
+
+		w := ui.NewTester(func() {
+			live = db.UseLive(c.Hub(), func() int { return 1 }, c.Table().Row, func(ctx context.Context, k int) (item, error) {
+				select {
+				case <-gate:
+				case <-ctx.Done():
+					return item{}, ctx.Err()
+				}
+				if fail.Load() {
+					return item{}, errors.New("sqlite busy")
+				}
+				v, _ := c.Get(k)
+				return v, nil
+			})
+			a := live.Async()
+			ui.Errored(func(err error, reset func()) {
+				resetFn = reset
+				ui.Text("err:" + err.Error())
+			}, func() {
+				ui.Loading(func() { ui.Text("loading") }, func() {
+					ui.Text(func() string { return a.Get().Name })
+					ui.Text("updating").Hidden(func() bool {
+						return !ui.IsPending(func() { a.Get() })
+					})
+				})
+			})
+			// Already-loaded Live mounted later in a child Show must render with zero Loading flash.
+			ui.Show(showChild.Get, func() {
+				ca := live.Async()
+				ui.Loading(func() {
+					childLoadingMounts++
+					ui.Text("child-loading")
+				}, func() {
+					ui.Text(func() string { return "child:" + ca.Get().Name })
+				})
+			})
+		}, 300, 200)
+		defer func() {
+			w.Close()
+			checkUI(t, w)
+		}()
+
+		if !w.HasText("loading") {
+			t.Fatalf("expected loading before first read completes, got %v", w.Texts())
+		}
+		close(gate)
+		synctest.Wait()
+		w.Frame()
+		if !w.HasText("initial") || w.HasText("updating") {
+			t.Fatalf("expected initial resolved value, got %v", w.Texts())
+		}
+
+		// Mounting child Show after load resolves synchronously with zero Loading flash.
+		showChild.Set(true)
+		w.Frame()
+		if childLoadingMounts != 0 || !w.HasText("child:initial") {
+			t.Fatalf("expected zero-flash child hit, mounts=%d texts=%v", childLoadingMounts, w.Texts())
+		}
+		showChild.Set(false)
+		w.Frame()
+
+		// Hub invalidation triggers pending state then resolves new value; failure triggers Errored -> reset retries.
+		fail.Store(true)
+		c.Upsert(item{1, "updated"})
+		w.Frame()
+		synctest.Wait()
+		w.Frame()
+		if !w.HasText("err:sqlite busy") || resetFn == nil {
+			t.Fatalf("expected Errored state after failed refresh, got %v", w.Texts())
+		}
+
+		fail.Store(false)
+		resetFn()
+		w.Frame()
+		synctest.Wait()
+		w.Frame()
+		if !w.HasText("updated") || w.HasText("updating") {
+			t.Fatalf("expected updated value after Errored reset retry, got %v", w.Texts())
+		}
+		if len(w.DisposedMemos()) > 0 || w.Timers() > 0 {
+			t.Fatalf("hygiene violations: disposedMemos=%v timers=%d", w.DisposedMemos(), w.Timers())
+		}
+	})
+}
+
+func TestLiveAsyncSourceSiblingShowIsolation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := db.NewCollection(func(v item) int { return v.ID })
+		c.Upsert(item{1, "v1"})
+
+		showA := ui.NewSignal(true)
+		showB := ui.NewSignal(true)
+		var live *db.Live[item]
+		w := ui.NewTester(func() {
+			live = db.UseLive(c.Hub(), func() int { return 1 }, c.Table().Row, func(_ context.Context, k int) (item, error) {
+				v, _ := c.Get(k)
+				return v, nil
+			})
+			ui.Show(showA.Get, func() {
+				a := live.Async()
+				ui.Text(func() string { return "A:" + a.Get().Name })
+			})
+			ui.Show(showB.Get, func() {
+				b := live.Async()
+				ui.Text(func() string { return "B:" + b.Get().Name })
+			})
+		}, 300, 200)
+		defer func() {
+			w.Close()
+			checkUI(t, w)
+		}()
+
+		synctest.Wait()
+		w.Frame()
+		if !w.HasText("A:v1") || !w.HasText("B:v1") {
+			t.Fatalf("expected both sibling Show branches to resolve v1, got %v", w.Texts())
+		}
+
+		// Unmount branch A; branch B must stay alive and receive Upsert("v2").
+		showA.Set(false)
+		w.Frame()
+		c.Upsert(item{1, "v2"})
+		w.Frame()
+		synctest.Wait()
+		w.Frame()
+		if !w.HasText("B:v2") || w.HasText("A:v2") {
+			t.Fatalf("expected surviving branch B to receive v2 after A unmounted, got %v", w.Texts())
+		}
 	})
 }

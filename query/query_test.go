@@ -2597,3 +2597,360 @@ func TestTypedPlaceholdersShareCommonOptions(t *testing.T) {
 		t.Fatalf("placeholders: %v", tt.Texts())
 	}
 }
+
+func TestQueryAsyncSourceBridge(t *testing.T) {
+	t.Run("CacheHitZeroLoadingFlash", func(t *testing.T) {
+		c := query.NewClient()
+		defer c.Close()
+		d := query.Define(query.Spec[int, string]{
+			StaleTime: time.Hour,
+			Fetch: func(context.Context, int) (string, error) {
+				t.Fatal("cache hit must not fetch")
+				return "", nil
+			},
+		})
+		c.SetData(d, 1, "Ada")
+
+		tt := ui.NewTester(func() {
+			q := query.UseKey(c, d, 1)
+			a := q.Async()
+			ui.Loading(func() {
+				t.Error("cache hit flashed Loading fallback")
+			}, func() {
+				ui.Text(a)
+			})
+		}, 300, 200)
+		defer assertTesterClean(t, tt)
+		if !tt.HasText("Ada") {
+			t.Fatalf("expected Ada on first frame, got %v", tt.Texts())
+		}
+	})
+
+	t.Run("ColdLoadPendingErrorAndRetry", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c := query.NewClient(query.ClientOptions{DefaultRetry: query.NoRetry()})
+			defer c.Close()
+
+			gate := make(chan struct{})
+			var attempt atomic.Int32
+			d := query.Define(query.Spec[int, string]{
+				Retry: query.NoRetry(),
+				Fetch: func(ctx context.Context, k int) (string, error) {
+					n := attempt.Add(1)
+					if n == 1 {
+						select {
+						case <-gate:
+						case <-ctx.Done():
+							return "", ctx.Err()
+						}
+						return "", errors.New("network offline")
+					}
+					return fmt.Sprintf("v%d-%d", k, n), nil
+				},
+			})
+
+			show := ui.NewSignal(true)
+			var resetFn func()
+			var q *query.Result[string]
+			var asyncVal *ui.Async[string]
+
+			tt := ui.NewTester(func() {
+				ui.Show(show.Get, func() {
+					q = query.UseKey(c, d, 7)
+					asyncVal = q.Async()
+					ui.Errored(func(err error, reset func()) {
+						resetFn = reset
+						ui.Text("err:" + err.Error())
+					}, func() {
+						ui.Loading(func() { ui.Text("loading") }, func() {
+							ui.Text(asyncVal)
+							ui.Text("pending").Hidden(func() bool {
+								return !ui.IsPending(func() { asyncVal.Get() })
+							})
+						})
+					})
+				})
+			}, 300, 200)
+			defer assertTesterClean(t, tt)
+
+			if !tt.HasText("loading") {
+				t.Fatalf("expected loading fallback initially, got %v", tt.Texts())
+			}
+
+			// First fetch fails -> Errored fallback shown.
+			close(gate)
+			synctest.Wait()
+			tt.Frame()
+			if !tt.HasText("err:network offline") || resetFn == nil {
+				t.Fatalf("expected Errored fallback, got %v", tt.Texts())
+			}
+
+			// Retry via Errored reset -> OnRetry triggers Refetch -> resolves v7-2.
+			resetFn()
+			tt.Frame()
+			synctest.Wait()
+			tt.Frame()
+			if !tt.HasText("v7-2") || tt.HasText("pending") {
+				t.Fatalf("expected v7-2 after retry, got %v", tt.Texts())
+			}
+
+			// Unmount cleans up subscriptions with zero leaks/disposed memo issues.
+			show.Set(false)
+			tt.Frame()
+			if len(tt.DisposedMemos()) > 0 || tt.Timers() > 0 {
+				t.Fatalf("unmount hygiene failed: disposedMemos=%v timers=%d", tt.DisposedMemos(), tt.Timers())
+			}
+		})
+	})
+
+	t.Run("BackgroundRefreshReportsIsPendingWithoutLoadingFlash", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c := query.NewClient(query.ClientOptions{DefaultRetry: query.NoRetry()})
+			defer c.Close()
+
+			gate := make(chan string, 1)
+			d := query.Define(query.Spec[int, string]{
+				StaleTime: time.Hour,
+				Fetch: func(ctx context.Context, _ int) (string, error) {
+					select {
+					case v := <-gate:
+						return v, nil
+					case <-ctx.Done():
+						return "", ctx.Err()
+					}
+				},
+			})
+			c.SetData(d, 1, "cached")
+
+			loadingMounts := 0
+			var q *query.Result[string]
+			tt := ui.NewTester(func() {
+				q = query.UseKey(c, d, 1)
+				a := q.Async()
+				ui.Loading(func() {
+					loadingMounts++
+					ui.Text("loading")
+				}, func() {
+					ui.Text(a)
+					ui.Text("updating").Hidden(func() bool {
+						return !ui.IsPending(func() { a.Get() })
+					})
+				})
+			}, 300, 200)
+			defer assertTesterClean(t, tt)
+
+			if !tt.HasText("cached") || tt.HasText("updating") || loadingMounts != 0 {
+				t.Fatalf("expected cached without loading flash, texts=%v mounts=%d", tt.Texts(), loadingMounts)
+			}
+
+			c.Invalidate(d, 1)
+			tt.Frame()
+			if !tt.HasText("cached") || !tt.HasText("updating") || loadingMounts != 0 {
+				t.Fatalf("expected IsPending while refreshing, texts=%v mounts=%d", tt.Texts(), loadingMounts)
+			}
+
+			gate <- "fresh"
+			synctest.Wait()
+			tt.Frame()
+			if !tt.HasText("fresh") || tt.HasText("updating") || loadingMounts != 0 {
+				t.Fatalf("expected fresh without pending/loading, texts=%v mounts=%d", tt.Texts(), loadingMounts)
+			}
+		})
+	})
+
+	t.Run("DynamicOnAndSiblingShowIsolationAndConditionalDisabled", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c := query.NewClient(query.ClientOptions{DefaultRetry: query.NoRetry()})
+			defer c.Close()
+
+			var fetches atomic.Int32
+			d := query.Define(query.Spec[int, string]{
+				StaleTime: time.Hour,
+				Retry:     query.NoRetry(),
+				Fetch: func(_ context.Context, k int) (string, error) {
+					n := fetches.Add(1)
+					if n == 1 {
+						return "init", nil
+					}
+					return fmt.Sprintf("k%d-r%d", k, n), nil
+				},
+			})
+			c.SetData(d, 1, "v1")
+
+			branchKey := ui.NewSignal(0)
+			showA := ui.NewSignal(true)
+			showB := ui.NewSignal(true)
+			enabled := ui.NewSignal(true)
+			var dynRetries int
+			var dynAsync, condAsync *ui.Async[string]
+
+			tt := ui.NewTester(func() {
+				q := query.UseKey(c, d, 1)
+				ui.DynamicOn(branchKey.Get, func(b int) {
+					dynAsync = q.Async()
+					ui.Text(func() string { return fmt.Sprintf("dyn%d:%s", b, dynAsync.Get()) })
+				})
+				ui.Show(showA.Get, func() {
+					a := q.Async()
+					ui.Text(func() string { return "A:" + a.Get() })
+				})
+				ui.Show(showB.Get, func() {
+					b := q.Async()
+					ui.Text(func() string { return "B:" + b.Get() })
+				})
+				cq := query.UseConditional(c, d, func() (int, bool) {
+					if !enabled.Get() {
+						return 0, false
+					}
+					return 1, true
+				})
+				condAsync = cq.Async()
+				ui.Text(func() string {
+					if ui.IsPending(func() { condAsync.Get() }) {
+						return "cond:pending"
+					}
+					return "cond:" + condAsync.Get()
+				})
+			}, 300, 200)
+			defer assertTesterClean(t, tt)
+
+			if !tt.HasText("dyn0:v1") || !tt.HasText("A:v1") || !tt.HasText("B:v1") || !tt.HasText("cond:v1") {
+				t.Fatalf("unexpected initial texts: %v", tt.Texts())
+			}
+
+			// Swap DynamicOn branch AND unmount Show branch A; surviving branches must still receive updates & Refresh.
+			branchKey.Set(1)
+			showA.Set(false)
+			tt.Frame()
+			c.SetData(d, 1, "v2")
+			tt.Frame()
+			if !tt.HasText("dyn1:v2") || !tt.HasText("B:v2") || tt.HasText("A:v2") {
+				t.Fatalf("expected rebuilt dyn1 and surviving B to receive v2, got %v", tt.Texts())
+			}
+
+			// Refresh on rebuilt DynamicOn Async must still work (OnRetry not cleared by old branch cleanup).
+			fetches.Store(1)
+			ui.Refresh(dynAsync)
+			dynRetries++
+			tt.Frame()
+			synctest.Wait()
+			tt.Frame()
+			if dynRetries != 1 || !tt.HasText("dyn1:k1-r2") || !tt.HasText("B:k1-r2") {
+				t.Fatalf("expected Refresh on rebuilt DynamicOn Async to succeed, got %v", tt.Texts())
+			}
+
+			// Disabling UseConditional (PhaseLoading + FetchIdle) must NOT stick IsPending() == true.
+			enabled.Set(false)
+			tt.Frame()
+			if tt.HasText("cond:pending") {
+				t.Fatalf("disabled UseConditional stuck in IsPending: %v", tt.Texts())
+			}
+		})
+	})
+
+	t.Run("PhaseStaleErrorPreservesDataAndRetries", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c := query.NewClient(query.ClientOptions{DefaultRetry: query.NoRetry()})
+			defer c.Close()
+
+			var fail atomic.Bool
+			d := query.Define(query.Spec[int, string]{
+				StaleTime: time.Hour,
+				Retry:     query.NoRetry(),
+				Fetch: func(context.Context, int) (string, error) {
+					if fail.Load() {
+						return "", errors.New("stale refresh failed")
+					}
+					return "fresh", nil
+				},
+			})
+			c.SetData(d, 1, "stale")
+
+			var resetFn func()
+			var asyncVal *ui.Async[string]
+			tt := ui.NewTester(func() {
+				q := query.UseKey(c, d, 1)
+				asyncVal = q.Async()
+				ui.Errored(func(err error, reset func()) {
+					resetFn = reset
+					ui.Text("err:" + err.Error() + ";peek:" + asyncVal.Peek())
+				}, func() {
+					ui.Text(asyncVal)
+				})
+			}, 300, 200)
+			defer assertTesterClean(t, tt)
+
+			if !tt.HasText("stale") {
+				t.Fatalf("expected stale initially, got %v", tt.Texts())
+			}
+
+			fail.Store(true)
+			c.Invalidate(d, 1)
+			synctest.Wait()
+			tt.Frame()
+			if !tt.HasText("err:stale refresh failed;peek:stale") || resetFn == nil {
+				t.Fatalf("expected Errored with preserved Peek stale, got %v", tt.Texts())
+			}
+
+			fail.Store(false)
+			resetFn()
+			tt.Frame()
+			synctest.Wait()
+			tt.Frame()
+			if !tt.HasText("fresh") {
+				t.Fatalf("expected fresh after StaleError retry, got %v", tt.Texts())
+			}
+		})
+	})
+
+	t.Run("PhaseStaleErrorRecoversWithEqualData", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c := query.NewClient(query.ClientOptions{DefaultRetry: query.NoRetry()})
+			defer c.Close()
+
+			var fail atomic.Bool
+			d := query.Define(query.Spec[int, string]{
+				StaleTime: time.Hour,
+				Retry:     query.NoRetry(),
+				Equal:     func(a, b string) bool { return a == b },
+				Fetch: func(context.Context, int) (string, error) {
+					if fail.Load() {
+						return "", errors.New("stale refresh failed")
+					}
+					return "same-value", nil
+				},
+			})
+			c.SetData(d, 1, "same-value")
+
+			tt := ui.NewTester(func() {
+				q := query.UseKey(c, d, 1)
+				a := q.Async()
+				ui.Errored(func(err error, _ func()) {
+					ui.Text("err:" + err.Error())
+				}, func() {
+					ui.Text(a)
+				})
+			}, 300, 200)
+			defer assertTesterClean(t, tt)
+
+			if !tt.HasText("same-value") {
+				t.Fatalf("expected initial same-value, got %v", tt.Texts())
+			}
+
+			fail.Store(true)
+			c.Invalidate(d, 1)
+			synctest.Wait()
+			tt.Frame()
+			if !tt.HasText("err:stale refresh failed") {
+				t.Fatalf("expected Errored on failed invalidate, got %v", tt.Texts())
+			}
+
+			// Recover via SetData with an equal value (unchanged dataVer).
+			c.SetData(d, 1, "same-value")
+			tt.Frame()
+			if !tt.HasText("same-value") || tt.HasText("err:stale refresh failed") {
+				t.Fatalf("expected recovery from Errored to same-value, got %v", tt.Texts())
+			}
+		})
+	})
+}

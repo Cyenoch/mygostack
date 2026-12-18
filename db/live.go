@@ -32,14 +32,78 @@ type overlay[T any] struct {
 
 // Live is a UI-thread reader. Get tracks dependencies and Peek reads once.
 type Live[T any] struct {
-	signal *ui.Signal[Result[T]]
-	base   Result[T]
-	patch  *overlay[T]
-	start  func()
+	signal   *ui.Signal[Result[T]]
+	base     Result[T]
+	patch    *overlay[T]
+	start    func()
+	hasValue bool
+	valueVer uint64
 }
 
 func (l *Live[T]) Get() Result[T]  { return l.signal.Get() }
 func (l *Live[T]) Peek() Result[T] { return l.signal.Peek() }
+
+// Async bridges l into a native *ui.Async[T] via ui.NewAsyncSource for ui.Loading,
+// ui.Errored, ui.IsPending, and ui.Refresh. Must be called inside a component.
+// Each call returns an owner-scoped *ui.Async[T]; already-loaded results resolve
+// synchronously before the first read for zero Loading flash.
+func (l *Live[T]) Async() *ui.Async[T] {
+	a, src := ui.NewAsyncSource[T]()
+	src.OnRetry(l.Refresh)
+
+	var (
+		resolved    bool
+		resolvedVer uint64
+		pending     bool
+		errored     bool
+	)
+	resolveIfChanged := func(cur Result[T]) {
+		if l.hasValue && (!resolved || l.valueVer != resolvedVer) {
+			src.Resolve(cur.Value)
+			resolved = true
+			resolvedVer = l.valueVer
+			errored = false
+			pending = false
+		}
+	}
+	sync := func(cur Result[T]) {
+		if cur.State == Closed {
+			return
+		}
+		if cur.Err != nil && (cur.State == Idle || cur.State == Paused) {
+			resolveIfChanged(cur)
+			src.Reject(cur.Err)
+			errored = true
+			pending = false
+			return
+		}
+		if cur.State == Running || cur.State == RunningDirty {
+			resolveIfChanged(cur)
+			src.SetPending()
+			errored = false
+			pending = resolved
+			return
+		}
+		if l.hasValue && (!resolved || errored || l.valueVer != resolvedVer || pending) {
+			src.Resolve(cur.Value)
+			resolved = true
+			resolvedVer = l.valueVer
+			errored = false
+			pending = false
+		}
+	}
+
+	sync(l.signal.Peek())
+	first := true
+	ui.WatchFunc(l.signal.Get, func(cur, _ Result[T]) {
+		if first {
+			first = false
+			return
+		}
+		sync(cur)
+	}, nil)
+	return a
+}
 
 // Refresh requests an authoritative read or queues one behind a running read.
 func (l *Live[T]) Refresh() {
@@ -71,6 +135,7 @@ func (l *Live[T]) Optimistic(apply func(T) T) (finish func(error), err error) {
 	}
 	p := &overlay[T]{value: apply(l.base.Value)}
 	l.patch = p
+	l.valueVer++
 	l.show(l.base.State)
 	return func(err error) {
 		if l.patch != p || p.committed {
@@ -78,6 +143,7 @@ func (l *Live[T]) Optimistic(apply func(T) T) (finish func(error), err error) {
 		}
 		if err != nil {
 			l.patch = nil
+			l.valueVer++
 			l.show(l.base.State)
 			return
 		}
@@ -122,6 +188,8 @@ func UseLive[K comparable, T any](hub *Hub, key func() K, dep func(K) Dependency
 		if sel.key != prev.key {
 			l.base = Result[T]{}
 			l.patch = nil
+			l.hasValue = false
+			l.valueVer++
 		}
 		if !sel.active {
 			l.show(Paused)
@@ -145,6 +213,8 @@ func UseLive[K comparable, T any](hub *Hub, key func() K, dep func(K) Dependency
 					}
 					if err == nil {
 						l.base.Value = v
+						l.hasValue = true
+						l.valueVer++
 						if l.patch != nil && l.patch.committed {
 							l.patch = nil
 						}
