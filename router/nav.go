@@ -63,7 +63,10 @@ const (
 	navPush navKind = iota
 	navReplace
 	navReplaceForward
+	navReset
 	navGo
+	navNativeBack
+	navNativeForward
 	navInitial
 )
 
@@ -154,7 +157,27 @@ type AsyncGuardFunc func(ctx context.Context, gc *GuardContext) GuardResult
 // PageContext is satisfied by *Context[P, S] for decoupling helpers such as UseBlocker.
 type PageContext interface {
 	navigator() *Navigator
+	uiRoute() *ui.Route
 	Active() ui.Reader[bool]
+}
+
+type routeActiveReader struct {
+	route *ui.Route
+	alive atomic.Bool
+}
+
+func (a *routeActiveReader) Get() bool {
+	if !a.alive.Load() {
+		return false
+	}
+	return a.route.Active()
+}
+
+func (a *routeActiveReader) Peek() bool {
+	if !a.alive.Load() {
+		return false
+	}
+	return ui.Untrack(a.route.Active)
 }
 
 // Context provides typed parameters, memoized search params, fine-grained Select,
@@ -164,7 +187,7 @@ type Context[P, S any] struct {
 	Nav       *Navigator
 	UIRoute   *ui.Route
 	page      *mountedPage
-	active    *ui.Signal[bool]
+	active    *routeActiveReader
 	search    *ui.Memo[S]
 	codec     SearchCodec[S]
 	hasSearch bool
@@ -173,7 +196,7 @@ type Context[P, S any] struct {
 func newPageContext[P, S any](
 	nav *Navigator,
 	r *ui.Route,
-	params P, codec SearchCodec[S], mp *mountedPage,
+	params P, codec SearchCodec[S], mp *mountedPage, active *routeActiveReader,
 ) *Context[P, S] {
 	hasSearch := codec.Decode != nil
 	equal := codec.Equal
@@ -185,8 +208,7 @@ func newPageContext[P, S any](
 			var zero S
 			return zero
 		}
-		loc := mp.pageLocSig.Get()
-		return decodeSearchFromLocation(loc, codec)
+		return decodeSearchFromLocation(r.Location(), codec)
 	}, equal)
 
 	return &Context[P, S]{
@@ -194,7 +216,7 @@ func newPageContext[P, S any](
 		Nav:       nav,
 		UIRoute:   r,
 		page:      mp,
-		active:    mp.active,
+		active:    active,
 		search:    parsed,
 		codec:     codec,
 		hasSearch: hasSearch,
@@ -202,6 +224,7 @@ func newPageContext[P, S any](
 }
 
 func (c *Context[P, S]) navigator() *Navigator   { return c.Nav }
+func (c *Context[P, S]) uiRoute() *ui.Route      { return c.UIRoute }
 func (c *Context[P, S]) Active() ui.Reader[bool] { return c.active }
 
 // Search returns the per-page single-parse memo for typed search parameters.
@@ -227,10 +250,10 @@ func (c *Context[P, S]) SelectFunc[V any](fn func(S) V, equal func(a, b V) bool)
 // UpdateSearch functionally updates search params on the current path using an
 // independent decoded copy so rejected navigations never mutate cached Search slices.
 func (c *Context[P, S]) UpdateSearch(fn func(*S), opts ...NavOption) {
-	if c.page.active != c.active || !c.active.Peek() || fn == nil || !c.hasSearch || c.codec.Encode == nil {
+	if !c.active.Peek() || fn == nil || !c.hasSearch || c.codec.Encode == nil {
 		return
 	}
-	oldLoc := c.page.pageLocSig.Peek()
+	oldLoc := ui.Untrack(c.UIRoute.Location)
 	q := ParseLocationQuery(oldLoc)
 	cur := c.codec.Decode(NewQueryReader(q))
 	if c.codec.fields != nil {
@@ -268,11 +291,6 @@ func (c *Context[P, S]) UpdateSearch(fn func(*S), opts ...NavOption) {
 	c.Nav.navigateRaw(loc, navPush, nil, opts...)
 }
 
-type mountedPageKey struct {
-	routeID   string
-	matchPath string
-}
-
 type blockerEntry struct {
 	id          uint64
 	active      ui.Reader[bool]
@@ -280,9 +298,25 @@ type blockerEntry struct {
 	blocker     *Blocker
 }
 
-// UseLeaveGuard blocks path changes and unload while dirty returns true.
+// UseLeaveGuard blocks path changes and unload while dirty returns true,
+// binding native ui.Route.PreventPop and ui.Route.OnPopAttempt when mounted in a ui.Route.
 func UseLeaveGuard(rc PageContext, dirty func() bool) *Blocker {
-	return UseBlocker(rc, func(tx Transition) bool { return tx.FromPath != tx.ToPath && dirty() })
+	b := UseBlocker(rc, func(tx Transition) bool { return tx.FromPath != tx.ToPath && dirty != nil && dirty() })
+	if r := rc.uiRoute(); r != nil && dirty != nil {
+		nav := rc.navigator()
+		active := rc.Active()
+		r.PreventPop(func() bool {
+			if !active.Get() || !dirty() {
+				return false
+			}
+			if toLoc := nav.previousBackLoc(); toLoc != "" && pathOfLocation(toLoc) == pathOfLocation(r.Location()) {
+				return false
+			}
+			return true
+		})
+		r.OnPopAttempt(nav.attemptBack)
+	}
+	return b
 }
 
 // Blocker represents an active leave-prevention guard registered via UseBlocker.
@@ -369,16 +403,30 @@ func WithInitialLocation(loc string) NavigatorOption {
 	}
 }
 
+// WithHistoryMode configures the browser history mode (HistoryHash, HistoryPath, or HistoryMemory)
+// on the underlying ui.Router before View is mounted.
+func WithHistoryMode(mode ui.HistoryMode) NavigatorOption {
+	return func(n *Navigator) { n.historyMode = &mode }
+}
+
+// WithBasePath configures the URL base path for ui.HistoryPath on the underlying ui.Router
+// before View is mounted.
+func WithBasePath(basePath string) NavigatorOption {
+	return func(n *Navigator) { n.basePath = &basePath }
+}
+
 // Navigator orchestrates typed routing, guards, blockers, preloads, and active tracking
 // on top of ui.Router.
 type Navigator struct {
-	defaults    motionOverride
-	systemStack *bool
-	baseMotion  motion
-	keepLimit   int
-	cached      []*mountedPage
-	clock       *ui.FrameLoop
-	remaining   time.Duration
+	defaults         motionOverride
+	systemStack      *bool
+	disableEdgeSwipe *bool
+	historyMode      *ui.HistoryMode
+	basePath         *string
+	maxKeepAlive     *int
+	baseMotion       motion
+	clock            *ui.FrameLoop
+	remaining        time.Duration
 
 	tree       *Tree
 	uiRouter   *ui.Router
@@ -395,16 +443,21 @@ type Navigator struct {
 	historyAt                   int
 	unknownBack, unknownForward bool
 
-	expectedChange bool
-	current        locationMatch
-	navGen         uint64
-	commitGen      uint64
-	synced         *ui.Signal[uint64]
-	lifecycle      []*activityHook
-	guardCan       context.CancelFunc
-	uiCtx          *ui.Context
-	intentLoc      string
-	preloadCan     context.CancelFunc
+	inSyncGuard       bool
+	expectedChange    bool
+	expectedNative    bool
+	expectedKind      navKind
+	externalCursor    bool
+	committing        bool
+	navMotionOverride bool
+	navMotion         motion
+	current           locationMatch
+	navGen            uint64
+	commitGen         uint64
+	guardCan          context.CancelFunc
+	uiCtx             *ui.Context
+	intentLoc         string
+	preloadCan        context.CancelFunc
 
 	nextSeq      atomic.Uint64
 	mountedPages map[*mountedPage]struct{}
@@ -417,7 +470,6 @@ type Navigator struct {
 func NewNavigator(tree *Tree, opts ...NavigatorOption) *Navigator {
 	n := &Navigator{
 		tree:         tree,
-		keepLimit:    upstreamPageLimit,
 		initialLoc:   "/",
 		ready:        ui.NewSignal(false),
 		phaseSig:     ui.NewSignal(NavIdle),
@@ -438,6 +490,25 @@ func NewNavigator(tree *Tree, opts ...NavigatorOption) *Navigator {
 	r.Transition, r.Animation = n.baseMotion.transition, n.baseMotion.animation
 	if n.systemStack != nil {
 		r.SystemStack = *n.systemStack
+	}
+	if n.disableEdgeSwipe != nil {
+		r.DisableEdgeSwipe = *n.disableEdgeSwipe
+	}
+	if n.historyMode != nil {
+		r.HistoryMode = *n.historyMode
+	}
+	if n.basePath != nil {
+		r.BasePath = *n.basePath
+	}
+	if n.maxKeepAlive != nil {
+		r.MaxKeepAlive = *n.maxKeepAlive
+	}
+	prevBefore := r.BeforeNavigate
+	r.BeforeNavigate = func(ev ui.NavigationEvent) bool {
+		if prevBefore != nil && !prevBefore(ev) {
+			return false
+		}
+		return n.beforeNavigate(ev)
 	}
 	initLoc := ui.Untrack(n.uiRouter.Location)
 	if initLoc == "" {
@@ -480,6 +551,16 @@ func (n *Navigator) Push(target Target, opts ...NavOption) {
 func (n *Navigator) Replace(target Target, opts ...NavOption) {
 	all := append([]NavOption{Replace()}, opts...)
 	n.Navigate(target, all...)
+}
+
+// Reset resets the router history to target (forwarded to ui.Router.Reset) after evaluating
+// blockers, guards, and preload hooks.
+func (n *Navigator) Reset(target Target, opts ...NavOption) {
+	if target.err != nil {
+		n.lastErrSig.Set(target.err)
+		return
+	}
+	n.navigateRaw(target.Location(), navReset, target.preload, opts...)
 }
 
 // Navigate navigates to target through active blockers, guards, and preload hooks.
@@ -591,21 +672,31 @@ func (n *Navigator) dispatch(p pendingNav) {
 		return
 	}
 	fromLoc := n.history[n.historyAt].loc
-	normLoc, ok := resolveLocation(fromLoc, p.loc)
-	if !ok {
-		if p.redirectCount > 0 {
-			n.cancelNavigation()
+	unknownNativeBack := p.kind == navNativeBack && p.loc == ""
+	unknownNativeForward := p.kind == navNativeForward && p.loc == ""
+	if !unknownNativeBack && !unknownNativeForward {
+		normLoc, ok := resolveLocation(fromLoc, p.loc)
+		if !ok {
+			if p.redirectCount > 0 {
+				n.cancelNavigation()
+			}
+			n.lastErrSig.Set(ErrInvalidLocation)
+			return
 		}
-		n.lastErrSig.Set(ErrInvalidLocation)
-		return
-	}
-	if p.kind != navGo && p.kind != navInitial && normLoc == fromLoc && (n.ready.Peek() || n.uiCtx == nil) {
-		if p.redirectCount > 0 || n.guardCan != nil || n.pending != nil || n.phaseSig.Peek() != NavIdle {
-			n.cancelNavigation()
+		if p.kind != navGo && p.kind != navNativeBack && p.kind != navNativeForward && p.kind != navInitial && p.kind != navReset && normLoc == fromLoc && (n.ready.Peek() || n.uiCtx == nil) {
+			if p.redirectCount > 0 || n.guardCan != nil || n.pending != nil || n.phaseSig.Peek() != NavIdle {
+				n.cancelNavigation()
+			}
+			return
 		}
-		return
+		if p.kind == navReset && normLoc == fromLoc && len(n.history) == 1 && !n.unknownBack && !n.unknownForward && (n.ready.Peek() || n.uiCtx == nil) {
+			if p.redirectCount > 0 || n.guardCan != nil || n.pending != nil || n.phaseSig.Peek() != NavIdle {
+				n.cancelNavigation()
+			}
+			return
+		}
+		p.loc = normLoc
 	}
-	p.loc = normLoc
 	if p.kind == navInitial {
 		fromLoc = ""
 	} else if !n.ready.Peek() && n.uiCtx != nil && p.kind == navPush {
@@ -625,6 +716,9 @@ func (n *Navigator) dispatch(p pendingNav) {
 		fromPath = ""
 	}
 	toPath := pathOfLocation(p.loc)
+	if unknownNativeBack || unknownNativeForward {
+		toPath = ""
+	}
 
 	tx := Transition{
 		FromLocation: fromLoc,
@@ -632,7 +726,7 @@ func (n *Navigator) dispatch(p pendingNav) {
 		ToLocation:   p.loc,
 		ToPath:       toPath,
 		Delta:        p.delta,
-		IsReplace:    p.kind == navReplace || p.kind == navReplaceForward,
+		IsReplace:    p.kind == navReplace || p.kind == navReplaceForward || p.kind == navReset,
 	}
 	for _, entry := range n.blockers {
 		if p.approvedLoc == p.loc && p.approvedBlockers != nil {
@@ -661,9 +755,13 @@ func (n *Navigator) dispatch(p pendingNav) {
 	n.phaseSig.Set(NavCheckingGuards)
 	n.lastErrSig.Set(nil)
 
+	if unknownNativeBack || unknownNativeForward {
+		n.commitNavigation(myGen, p, nil, nil)
+		return
+	}
 	m, err := n.tree.matchSegments(segmentsOfLocation(p.loc))
 	if m == nil {
-		n.commitNavigation(myGen, p, nil, err)
+		n.commitNavigation(myGen, p, m, err)
 		return
 	}
 
@@ -692,7 +790,9 @@ func (n *Navigator) evalStepsFrom(
 		step := m.route.steps[stepIdx]
 
 		for _, g := range step.guards {
+			n.inSyncGuard = true
 			res := g(context.Background(), gc)
+			n.inSyncGuard = false
 			if n.navGen != myGen {
 				return
 			}
@@ -703,28 +803,7 @@ func (n *Navigator) evalStepsFrom(
 		}
 
 		if step.asyncGuard != nil {
-			if n.uiCtx == nil {
-				n.handleGuardOutcome(myGen, Deny(ErrViewRequired), p)
-				return
-			}
-			ctx, cancel := context.WithCancel(context.Background())
-			n.guardCan = cancel
-			uiCtx, next := n.uiCtx, stepIdx+1
-			go func() {
-				res := step.asyncGuard(ctx, gc)
-				uiCtx.Post(func() {
-					cancel()
-					if myGen != n.navGen {
-						return
-					}
-					n.guardCan = nil
-					if res.Action != GuardAllow {
-						n.handleGuardOutcome(myGen, res, p)
-						return
-					}
-					n.evalStepsFrom(myGen, next, p, m, gc)
-				})
-			}()
+			n.startAsyncGuard(myGen, stepIdx, p, m, gc)
 			return
 		}
 	}
@@ -733,6 +812,38 @@ func (n *Navigator) evalStepsFrom(
 		return
 	}
 	n.commitNavigation(myGen, p, m, nil)
+}
+
+func (n *Navigator) startAsyncGuard(
+	myGen uint64,
+	stepIdx int,
+	p pendingNav,
+	m *routeMatch,
+	gc *GuardContext,
+) {
+	if n.uiCtx == nil {
+		n.handleGuardOutcome(myGen, Deny(ErrViewRequired), p)
+		return
+	}
+	step := m.route.steps[stepIdx]
+	ctx, cancel := context.WithCancel(context.Background())
+	n.guardCan = cancel
+	uiCtx, next := n.uiCtx, stepIdx+1
+	go func() {
+		res := step.asyncGuard(ctx, gc)
+		uiCtx.Post(func() {
+			cancel()
+			if myGen != n.navGen {
+				return
+			}
+			n.guardCan = nil
+			if res.Action != GuardAllow {
+				n.handleGuardOutcome(myGen, res, p)
+				return
+			}
+			n.evalStepsFrom(myGen, next, p, m, gc)
+		})
+	}()
 }
 
 func (n *Navigator) handleGuardOutcome(myGen uint64, res GuardResult, p pendingNav) {
@@ -753,7 +864,7 @@ func (n *Navigator) handleGuardOutcome(myGen uint64, res GuardResult, p pendingN
 		if nextKind == navInitial {
 			nextKind = navReplace
 		}
-		if nextKind == navGo {
+		if nextKind == navGo || nextKind == navNativeBack || nextKind == navNativeForward {
 			nextKind = navPush
 		}
 		cfg := navCallConfig{kind: nextKind}
@@ -772,6 +883,13 @@ func (n *Navigator) handleGuardOutcome(myGen uint64, res GuardResult, p pendingN
 	}
 }
 
+func (n *Navigator) restoreBaseMotion() {
+	if n.uiRouter != nil {
+		n.uiRouter.Transition = n.baseMotion.transition
+		n.uiRouter.Animation = n.baseMotion.animation
+	}
+}
+
 func (n *Navigator) commitNavigation(myGen uint64, p pendingNav, matched *routeMatch, matchErr error) {
 	if n.navGen != myGen {
 		return
@@ -787,17 +905,34 @@ func (n *Navigator) commitNavigation(myGen uint64, p pendingNav, matched *routeM
 
 	commit := n.beginCommit()
 	style := n.motionFor(p, matched)
+	hasNavOverride := p.motion.transition != nil || p.motion.animation != nil
+	hasEdgeOverride := hasNavOverride || (p.kind == navGo && n.history[n.historyAt+max(p.delta, 0)].hasOverride)
 	from, to := n.pathSig.Peek(), pathOfLocation(p.loc)
 	if from != to {
-		n.uiRouter.Transition, n.uiRouter.Animation = style.transition, style.animation
+		if hasEdgeOverride && style.animation == nil {
+			n.uiRouter.Animation = nil
+		} else {
+			n.restoreBaseMotion()
+		}
 		n.startMotion(style.duration(from, to, p.kind))
 	} else {
+		if !hasEdgeOverride {
+			n.restoreBaseMotion()
+		}
 		// Query-only entries share the visible page's incoming transition.
 		style = n.history[n.historyAt].edge
+		hasNavOverride = n.history[n.historyAt].hasOverride
 	}
-	entry := historyEntry{loc: p.loc, edge: style}
+	entry := historyEntry{loc: p.loc, edge: style, hasOverride: hasNavOverride}
 	n.current = locationMatch{p.loc, matched, matchErr}
-	n.expectedChange = n.uiCtx != nil && (p.kind == navGo || n.history[n.historyAt].loc != p.loc)
+	n.expectedChange = n.uiCtx != nil && p.kind != navNativeBack && p.kind != navNativeForward && (p.kind == navGo || p.kind == navReset || n.history[n.historyAt].loc != p.loc)
+	n.expectedNative = false
+	prevCommitting := n.committing
+	prevOverride := n.navMotionOverride
+	prevMotion := n.navMotion
+	n.committing = true
+	n.navMotionOverride = hasEdgeOverride
+	n.navMotion = style
 	switch p.kind {
 	case navPush:
 		n.recordHistoryPush(entry)
@@ -809,19 +944,47 @@ func (n *Navigator) commitNavigation(myGen uint64, p pendingNav, matched *routeM
 		} else {
 			n.uiRouter.Replace(p.loc)
 		}
+	case navReset:
+		n.history = []historyEntry{entry}
+		n.historyAt = 0
+		n.unknownBack = false
+		n.unknownForward = false
+		n.uiRouter.Reset(p.loc)
 	case navGo:
 		n.historyAt += p.delta
 		n.uiRouter.Go(p.delta)
+	case navNativeBack:
+		if p.delta < -1 {
+			n.uiRouter.Go(p.delta)
+		} else {
+			n.uiRouter.Back()
+		}
+	case navNativeForward:
+		if p.delta > 1 {
+			n.uiRouter.Go(p.delta)
+		} else {
+			n.uiRouter.Forward()
+		}
 	}
+	if n.remaining <= 0 {
+		n.restoreBaseMotion()
+	}
+	n.committing = prevCommitting
+	n.navMotionOverride = prevOverride
+	n.navMotion = prevMotion
 	if commit != n.commitGen {
 		return
 	}
 	finalLoc := ui.Untrack(n.uiRouter.Location)
 	if finalLoc != p.loc {
 		n.syncExternalLocation(finalLoc)
+		n.ready.Set(true)
+		if myGen == n.navGen {
+			n.phaseSig.Set(NavIdle)
+		}
 		return
 	}
-	n.syncPages(finalLoc, matched)
+	n.syncRouteSignals(finalLoc, matched)
 	if commit != n.commitGen {
 		return
 	}
@@ -829,7 +992,6 @@ func (n *Navigator) commitNavigation(myGen uint64, p pendingNav, matched *routeM
 	if myGen == n.navGen {
 		n.phaseSig.Set(NavIdle)
 	}
-	n.finishCommit(commit)
 }
 
 func (n *Navigator) preload(m *routeMatch, loc string, fallback func(context.Context), intent bool) {
@@ -941,12 +1103,14 @@ func (n *Navigator) refreshUnloadHook() {
 func (n *Navigator) attachHistory(loc string) {
 	n.history = []historyEntry{{loc: loc, edge: n.baseMotion}}
 	n.historyAt = 0
+	n.externalCursor = false
 	n.unknownBack = ui.Untrack(n.uiRouter.CanGoBack)
 	n.unknownForward = ui.Untrack(n.uiRouter.CanGoForward)
 }
 
 func (n *Navigator) historyAgrees(loc string) bool {
-	return loc == n.history[n.historyAt].loc &&
+	return !n.externalCursor &&
+		loc == n.history[n.historyAt].loc &&
 		ui.Untrack(n.uiRouter.CanGoBack) == (n.historyAt > 0 || n.unknownBack) &&
 		ui.Untrack(n.uiRouter.CanGoForward) == (n.historyAt+1 < len(n.history) || n.unknownForward)
 }
@@ -980,17 +1144,221 @@ func (n *Navigator) recordHistoryPush(entry historyEntry) {
 	n.historyAt = len(n.history) - 1
 }
 
+func (n *Navigator) previousBackLoc() string {
+	if n.historyAt > 0 && n.historyAt <= len(n.history) {
+		return n.history[n.historyAt-1].loc
+	}
+	return ""
+}
+
+func (n *Navigator) attemptBack() {
+	if n.historyAt > 0 {
+		n.Back()
+		return
+	}
+	if !ui.Untrack(n.uiRouter.CanGoBack) {
+		return
+	}
+	n.dispatch(pendingNav{
+		loc:   "",
+		kind:  navNativeBack,
+		delta: -1,
+	})
+}
+
+func (n *Navigator) resolveHistoryDelta(ev ui.NavigationEvent) (int, bool) {
+	if !n.historyAgrees(ev.From) || ev.From == ev.To {
+		return 0, false
+	}
+	match := -1
+	switch ev.Kind {
+	case ui.NavigateBack:
+		for i := n.historyAt - 1; i >= 0; i-- {
+			if n.history[i].loc == ev.To {
+				if match != -1 {
+					return 0, false
+				}
+				match = i
+			}
+		}
+	case ui.NavigateForward:
+		for i := n.historyAt + 1; i < len(n.history); i++ {
+			if n.history[i].loc == ev.To {
+				if match != -1 {
+					return 0, false
+				}
+				match = i
+			}
+		}
+	}
+	if match < 0 {
+		return 0, false
+	}
+	return match - n.historyAt, true
+}
+
+func (n *Navigator) beforeNavigate(ev ui.NavigationEvent) bool {
+	if n.committing {
+		return true
+	}
+	delta := 0
+	kind := navPush
+	switch ev.Kind {
+	case ui.NavigateReplace:
+		kind = navReplace
+	case ui.NavigateBack:
+		if d, ok := n.resolveHistoryDelta(ev); ok {
+			kind, delta = navGo, d
+		} else {
+			kind, delta = navNativeBack, -1
+		}
+	case ui.NavigateForward:
+		if d, ok := n.resolveHistoryDelta(ev); ok {
+			kind, delta = navGo, d
+		} else {
+			kind, delta = navNativeForward, 1
+		}
+	}
+
+	if !n.inSyncGuard {
+		n.cancelNavigation()
+	}
+	myGen := n.navGen
+	fromPath := pathOfLocation(ev.From)
+	toPath := pathOfLocation(ev.To)
+	tx := Transition{
+		FromLocation: ev.From,
+		FromPath:     fromPath,
+		ToLocation:   ev.To,
+		ToPath:       toPath,
+		Delta:        delta,
+		IsReplace:    ev.Kind == ui.NavigateReplace,
+	}
+	for _, entry := range n.blockers {
+		if entry.active != nil && !entry.active.Peek() {
+			continue
+		}
+		if entry.shouldBlock != nil && entry.shouldBlock(tx) {
+			if n.navGen != myGen {
+				return false
+			}
+			p := pendingNav{
+				loc:       ev.To,
+				kind:      kind,
+				delta:     delta,
+				blockerID: entry.id,
+			}
+			n.pending = &p
+			entry.blocker.blocked.Set(true)
+			n.phaseSig.Set(NavBlocking)
+			return false
+		}
+		if n.navGen != myGen {
+			return false
+		}
+	}
+
+	m, _ := n.tree.matchSegments(segmentsOfLocation(ev.To))
+	if m != nil {
+		gc := &GuardContext{
+			FromLocation: ev.From,
+			FromPath:     fromPath,
+			ToLocation:   ev.To,
+			ToPath:       toPath,
+			RouteID:      m.route.id,
+			Values:       make(map[any]any),
+		}
+		for stepIdx, step := range m.route.steps {
+			for _, g := range step.guards {
+				n.inSyncGuard = true
+				res := g(context.Background(), gc)
+				n.inSyncGuard = false
+				if n.navGen != myGen {
+					return false
+				}
+				switch res.Action {
+				case GuardDeny:
+					n.lastErrSig.Set(res.Err)
+					n.phaseSig.Set(NavIdle)
+					return false
+				case GuardRedirect:
+					p := pendingNav{
+						loc:   ev.To,
+						kind:  kind,
+						delta: delta,
+					}
+					n.handleGuardOutcome(myGen, res, p)
+					return false
+				}
+			}
+			if step.asyncGuard != nil {
+				if n.uiCtx == nil {
+					n.lastErrSig.Set(ErrViewRequired)
+					n.phaseSig.Set(NavIdle)
+					return false
+				}
+				p := pendingNav{
+					loc:   ev.To,
+					kind:  kind,
+					delta: delta,
+				}
+				n.phaseSig.Set(NavCheckingGuards)
+				n.lastErrSig.Set(nil)
+				n.startAsyncGuard(myGen, stepIdx, p, m, gc)
+				return false
+			}
+		}
+	}
+
+	if !n.inSyncGuard {
+		n.lastErrSig.Set(nil)
+		n.phaseSig.Set(NavIdle)
+		if !n.historyAgrees(ev.From) && kind != navNativeBack && kind != navNativeForward {
+			n.attachHistory(ev.From)
+		}
+		switch kind {
+		case navPush:
+			style := n.motionFor(pendingNav{kind: navPush}, m)
+			n.recordHistoryPush(historyEntry{loc: ev.To, edge: style})
+			n.expectedNative = true
+			n.expectedKind = navPush
+			n.expectedChange = n.uiCtx != nil
+		case navReplace:
+			style := n.motionFor(pendingNav{kind: navReplace}, m)
+			n.history[n.historyAt] = historyEntry{loc: ev.To, edge: style}
+			n.expectedNative = true
+			n.expectedKind = navReplace
+			n.expectedChange = n.uiCtx != nil
+		case navGo:
+			n.historyAt += delta
+			n.expectedNative = true
+			n.expectedKind = navGo
+			n.expectedChange = n.uiCtx != nil
+		case navNativeBack, navNativeForward:
+			n.externalCursor = true
+			n.expectedNative = false
+			n.expectedChange = false
+		}
+	}
+	if n.ready.Peek() || n.uiCtx != nil {
+		n.preload(m, ev.To, nil, false)
+	}
+	n.restoreBaseMotion()
+	return true
+}
+
 func (n *Navigator) syncExternalLocation(loc string) {
-	commit := n.beginCommit()
+	n.beginCommit()
 	n.expectedChange = false
 	style := motion{n.uiRouter.Transition, n.uiRouter.Animation}
 	n.startMotion(style.duration(n.pathSig.Peek(), pathOfLocation(loc), navGo))
 	n.attachHistory(loc)
-	n.cancelNavigation()
-	n.lastErrSig.Set(nil)
+	if !n.inSyncGuard {
+		n.cancelNavigation()
+		n.lastErrSig.Set(nil)
+	}
 	m, _ := n.matchLocation(loc)
-	n.syncPages(loc, m)
-	n.finishCommit(commit)
+	n.syncRouteSignals(loc, m)
 }
 
 type locationMatch struct {
@@ -1007,53 +1375,19 @@ func (n *Navigator) matchLocation(loc string) (*routeMatch, error) {
 	return n.current.match, n.current.err
 }
 
-func escapedPrefix(segs []string) string {
-	if len(segs) == 0 {
-		return "/"
-	}
-	esc := make([]string, len(segs))
-	for i, s := range segs {
-		esc[i] = escapeSegment(s)
-	}
-	return "/" + strings.Join(esc, "/")
-}
-
-func (n *Navigator) syncPages(curLoc string, m *routeMatch) {
+func (n *Navigator) syncRouteSignals(curLoc string, m *routeMatch) {
 	gen := n.commitGen
 	n.pathSig.Set(pathOfLocation(curLoc))
 	if gen != n.commitGen {
 		return
 	}
-	activeKeys := make(map[mountedPageKey]bool)
 	var ids []string
 	if m != nil {
-		segs := m.segments
-		pos := 0
 		for _, step := range m.route.steps {
 			ids = append(ids, step.routeID)
-			if step.hasRest {
-				pos = len(segs)
-			} else {
-				pos = min(pos+step.segCount, len(segs))
-			}
-			activeKeys[mountedPageKey{
-				routeID:   step.routeID,
-				matchPath: escapedPrefix(segs[:pos]),
-			}] = true
 		}
 	}
 	n.activeIDs.Set(ids)
-	// Remove returning pages from the LRU before making room for outgoing ones.
-	for _, want := range []bool{true, false} {
-		for mp := range n.mountedPages {
-			if gen != n.commitGen {
-				return
-			}
-			if activeKeys[mp.key] == want {
-				n.setActive(mp, curLoc, want)
-			}
-		}
-	}
 	n.refreshUnloadHook()
 }
 
@@ -1064,20 +1398,9 @@ func (n *Navigator) View() ui.Element {
 	n.clock = ui.OnFrame(n.advance)
 	n.clock.Stop()
 	n.remaining = 0
-	n.synced = ui.NewSignal(n.commitGen)
-	ui.Watch(n.synced.Get, func(_, _ uint64) {
-		hooks := n.lifecycle
-		n.lifecycle = nil
-		for _, hook := range hooks {
-			if hook.instance.Peek() == hook.active {
-				hook.fn()
-			}
-		}
-	})
 	ui.OnCleanup(func() {
 		n.beginCommit()
-		n.lifecycle = nil
-		n.synced = nil
+		n.restoreBaseMotion()
 		n.uiCtx = nil
 		n.expectedChange = false
 		n.attachHistory(ui.Untrack(n.uiRouter.Location))
@@ -1101,9 +1424,32 @@ func (n *Navigator) View() ui.Element {
 	mounting = false
 	// Even a jump between identical URLs changes MyGo's history cursor.
 	ui.WatchFunc(n.uiRouter.Location, func(loc, prev string) {
-		if n.expectedChange && n.historyAgrees(loc) {
-			n.expectedChange = false
-			return
+		if n.expectedChange {
+			if n.expectedNative {
+				if n.expectedKind == navReplace && !ui.Untrack(n.uiRouter.CanGoBack) && !ui.Untrack(n.uiRouter.CanGoForward) && n.historyAt > 0 {
+					n.history = []historyEntry{n.history[n.historyAt]}
+					n.historyAt = 0
+					n.unknownBack = false
+					n.unknownForward = false
+				}
+				if n.historyAgrees(loc) {
+					n.expectedChange = false
+					n.expectedNative = false
+					style := n.history[n.historyAt].edge
+					n.startMotion(style.duration(n.pathSig.Peek(), pathOfLocation(loc), n.expectedKind))
+					m, _ := n.matchLocation(loc)
+					n.syncRouteSignals(loc, m)
+					if !n.ready.Peek() {
+						n.ready.Set(true)
+						n.phaseSig.Set(NavIdle)
+					}
+					return
+				}
+				n.expectedNative = false
+			} else if n.historyAgrees(loc) {
+				n.expectedChange = false
+				return
+			}
 		}
 		if prev == "" || !n.ready.Peek() {
 			if n.ready.Peek() && n.historyAgrees(loc) {
@@ -1121,7 +1467,7 @@ func (n *Navigator) View() ui.Element {
 }
 
 func (n *Navigator) renderLevel(r *ui.Route, stepIdx int) {
-	rawLoc := ui.Untrack(n.uiRouter.Location)
+	rawLoc := ui.Untrack(r.Location)
 	m, err := n.matchLocation(rawLoc)
 	if m == nil || stepIdx >= len(m.route.steps) || !r.Match(m.route.steps[stepIdx].uiPattern) {
 		switch {
@@ -1135,51 +1481,148 @@ func (n *Navigator) renderLevel(r *ui.Route, stepIdx int) {
 		return
 	}
 	step := m.route.steps[stepIdx]
-	allSegs := m.segments
-	consumed := 0
-	for i := 0; i <= stepIdx; i++ {
-		s := m.route.steps[i]
-		if s.hasRest {
-			consumed = len(allSegs)
-		} else {
-			consumed = min(consumed+s.segCount, len(allSegs))
+	if step.hasKeepAlive {
+		r.KeepAlive(!step.discard)
+	}
+	if n.navMotionOverride {
+		r.Transition(n.navMotion.transition)
+		if n.navMotion.animation != nil {
+			r.Animation(*n.navMotion.animation)
+		}
+	} else {
+		if step.motion.transition != nil {
+			r.Transition(*step.motion.transition)
+		}
+		if step.motion.animation != nil && *step.motion.animation != nil {
+			r.Animation(**step.motion.animation)
 		}
 	}
-	matchPath := escapedPrefix(allSegs[:consumed])
+
 	mp := &mountedPage{
-		key:        mountedPageKey{step.routeID, matchPath},
-		state:      ui.NewSignal(n.enterState()),
-		active:     ui.NewSignal(true).OwnedWrite(),
-		pageLocSig: ui.NewSignal(rawLoc),
-		discard:    step.discard,
+		routeID:   step.routeID,
+		uiRoute:   r,
+		state:     ui.NewSignal(n.enterState()),
+		wasActive: ui.Untrack(r.Active),
 	}
 	n.mountedPages[mp] = struct{}{}
+	params := m.stepParams[stepIdx]
+
 	ui.OnCleanup(func() {
 		delete(n.mountedPages, mp)
-		n.forget(mp)
-		mp.active.Set(false)
+		if mp.active != nil {
+			mp.active.alive.Store(false)
+		}
 		n.refreshUnloadHook()
 	})
-	params := m.stepParams[stepIdx]
+
+	type routeSnap struct {
+		active bool
+		loc    string
+	}
+	watchRoute := func(onChange func(cur routeSnap)) {
+		first := true
+		ui.Watch(func() routeSnap {
+			return routeSnap{r.Active(), r.Location()}
+		}, func(cur, _ routeSnap) {
+			if first {
+				first = false
+				return
+			}
+			onChange(cur)
+		})
+	}
+
 	if step.isLayout {
+		layoutActive := &routeActiveReader{route: r}
+		layoutActive.alive.Store(true)
+		mp.active = layoutActive
 		outlet := func() ui.Element { return r.View(func(child *ui.Route) { n.renderLevel(child, stepIdx+1) }) }
-		step.render(n, r, params, mp, outlet)
+		step.render(n, r, params, mp, layoutActive, outlet)
+		watchRoute(func(cur routeSnap) {
+			if !cur.active {
+				if mp.wasActive {
+					mp.wasActive = false
+					if n.remaining > 0 {
+						mp.state.Set(TransitionLeaving)
+					} else {
+						mp.state.Set(TransitionCached)
+					}
+					n.runActivityHooks(mp, false)
+				} else if mp.state.Peek() == TransitionLeaving && n.remaining <= 0 {
+					mp.state.Set(TransitionCached)
+				}
+				n.refreshUnloadHook()
+				return
+			}
+			if !mp.wasActive {
+				mp.wasActive = true
+				mp.state.Set(n.enterState())
+				n.runActivityHooks(mp, true)
+			} else if n.remaining <= 0 {
+				n.settlePage(mp)
+			}
+			n.refreshUnloadHook()
+		})
 		return
 	}
+
 	key := contentKey{mounted: true}
 	if step.keepKey != nil {
 		mp.keyFor = func(loc string) string { return step.keepKey(params, loc) }
 		key.key = mp.keyFor(rawLoc)
 	}
 	mp.content = ui.NewSignal(key)
-	ui.DynamicOn(mp.content.Get, func(key contentKey) {
-		if !key.mounted {
+	ui.DynamicOn(mp.content.Get, func(k contentKey) {
+		if !k.mounted {
 			return
 		}
-		mp.active = ui.NewSignal(mp.isCurrent()).OwnedWrite()
-		active := mp.active
-		ui.OnCleanup(func() { active.Set(false) })
-		step.render(n, r, params, mp, nil)
+		branchActive := &routeActiveReader{route: r}
+		branchActive.alive.Store(true)
+		mp.active = branchActive
+		ui.OnCleanup(func() { branchActive.alive.Store(false) })
+		step.render(n, r, params, mp, branchActive, nil)
+	})
+	watchRoute(func(cur routeSnap) {
+		if !cur.active {
+			if mp.wasActive {
+				mp.wasActive = false
+				if n.remaining > 0 {
+					mp.state.Set(TransitionLeaving)
+				} else {
+					mp.state.Set(TransitionCached)
+				}
+				n.runActivityHooks(mp, false)
+			} else if mp.state.Peek() == TransitionLeaving && n.remaining <= 0 {
+				mp.state.Set(TransitionCached)
+			}
+			n.refreshUnloadHook()
+			return
+		}
+		wantKey := contentKey{mounted: true}
+		if mp.keyFor != nil {
+			wantKey.key = mp.keyFor(cur.loc)
+		}
+		remount := mp.content.Peek() != wantKey
+		if remount && mp.wasActive {
+			mp.wasActive = false
+			if mp.active != nil {
+				mp.active.alive.Store(false)
+			}
+			n.runActivityHooks(mp, false)
+		}
+		if !mp.wasActive || remount {
+			mp.state.Set(n.enterState())
+		} else if n.remaining <= 0 {
+			n.settlePage(mp)
+		}
+		if remount {
+			mp.wasActive = true
+			mp.content.Set(wantKey)
+		} else if !mp.wasActive {
+			mp.wasActive = true
+			n.runActivityHooks(mp, true)
+		}
+		n.refreshUnloadHook()
 	})
 }
 

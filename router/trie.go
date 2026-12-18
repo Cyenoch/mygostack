@@ -91,9 +91,9 @@ func bindNode[P, S any](
 			}
 			return p, nil
 		},
-		render: func(nav *Navigator, r *ui.Route, raw any, mp *mountedPage, outlet func() ui.Element) {
+		render: func(nav *Navigator, r *ui.Route, raw any, mp *mountedPage, active *routeActiveReader, outlet func() ui.Element) {
 			p := unpack[P](raw)
-			rc := newPageContext(nav, r, p, search, mp)
+			rc := newPageContext(nav, r, p, search, mp, active)
 			if title != nil {
 				r.Title(func() string { return title(p, rc.Search().Get()) })
 			}
@@ -114,6 +114,7 @@ func Node[P, S any](d *RouteDef[P, S], render func(*Context[P, S])) BoundNode[P,
 		render(rc)
 	})
 	n.step.motion = d.motion
+	n.step.hasKeepAlive = d.hasKeepAlive
 	n.step.discard = d.discard
 	if d.keepKey != nil {
 		n.step.keepKey = func(raw any, loc string) string {
@@ -196,19 +197,20 @@ type trieRestEdge struct {
 }
 
 type compiledStep struct {
-	motion     motionOverride
-	discard    bool
-	keepKey    func(any, string) string
-	isLayout   bool
-	routeID    string
-	uiPattern  string
-	segCount   int
-	hasRest    bool
-	guards     []GuardFunc
-	asyncGuard AsyncGuardFunc
-	decode     func(segs []string, parentVal any) (any, error)
-	preload    func(ctx context.Context, p any, loc string)
-	render     func(*Navigator, *ui.Route, any, *mountedPage, func() ui.Element)
+	motion       motionOverride
+	hasKeepAlive bool
+	discard      bool
+	keepKey      func(any, string) string
+	isLayout     bool
+	routeID      string
+	uiPattern    string
+	segCount     int
+	hasRest      bool
+	guards       []GuardFunc
+	asyncGuard   AsyncGuardFunc
+	decode       func(segs []string, parentVal any) (any, error)
+	preload      func(ctx context.Context, p any, loc string)
+	render       func(*Navigator, *ui.Route, any, *mountedPage, *routeActiveReader, func() ui.Element)
 }
 
 type compiledRoute struct {

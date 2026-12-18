@@ -90,22 +90,23 @@ type compiledDef interface {
 
 // RouteDef defines a typed leaf route with path parameters P and search parameters S.
 type RouteDef[P, S any] struct {
-	id         string
-	path       PathBuilder[P]
-	parent     compiledDef
-	hasParent  bool
-	parentPath func(P) []string
-	mergeFrom  func(*P, any)
-	search     SearchCodec[S]
-	preload    func(ctx context.Context, p P, s S)
-	title      func(p P, s S) string
-	motion     motionOverride
-	discard    bool
-	keepKey    func(P, S) string
-	hideTabs   bool
-	guards     []GuardFunc
-	asyncGuard AsyncGuardFunc
-	buildErr   error
+	id           string
+	path         PathBuilder[P]
+	parent       compiledDef
+	hasParent    bool
+	parentPath   func(P) []string
+	mergeFrom    func(*P, any)
+	search       SearchCodec[S]
+	preload      func(ctx context.Context, p P, s S)
+	title        func(p P, s S) string
+	motion       motionOverride
+	hasKeepAlive bool
+	discard      bool
+	keepKey      func(P, S) string
+	hideTabs     bool
+	guards       []GuardFunc
+	asyncGuard   AsyncGuardFunc
+	buildErr     error
 }
 
 // LayoutDef defines a typed layout route with path parameters LP and search parameters LS.
@@ -210,19 +211,20 @@ func (d *RouteDef[P, S]) WithSearch[NewS any](codec SearchCodec[NewS]) *RouteDef
 		err = fmt.Errorf("router: %q must call WithSearch before search-dependent hooks", d.id)
 	}
 	return &RouteDef[P, NewS]{
-		id:         d.id,
-		path:       d.path,
-		parent:     d.parent,
-		hasParent:  d.hasParent,
-		parentPath: d.parentPath,
-		mergeFrom:  d.mergeFrom,
-		search:     codec,
-		motion:     d.motion,
-		discard:    d.discard,
-		hideTabs:   d.hideTabs,
-		guards:     d.guards,
-		asyncGuard: d.asyncGuard,
-		buildErr:   err,
+		id:           d.id,
+		path:         d.path,
+		parent:       d.parent,
+		hasParent:    d.hasParent,
+		parentPath:   d.parentPath,
+		mergeFrom:    d.mergeFrom,
+		search:       codec,
+		motion:       d.motion,
+		hasKeepAlive: d.hasKeepAlive,
+		discard:      d.discard,
+		hideTabs:     d.hideTabs,
+		guards:       d.guards,
+		asyncGuard:   d.asyncGuard,
+		buildErr:     err,
 	}
 }
 

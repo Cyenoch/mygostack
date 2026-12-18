@@ -201,32 +201,59 @@ func TestTransitionsAndReactivation(t *testing.T) {
 	}
 	nav.Push(page.Target(), router.WithNavTransition(ui.PageSlide), router.WithNavAnimation(once))
 	tt.Frame()
-	if r.Transition != ui.PageSlide || r.Animation != once || first.TransitionState() != router.TransitionLeaving || second.TransitionState() != router.TransitionEntering {
+	if r.Transition != ui.PageFade || r.Animation != base || first.TransitionState() != router.TransitionLeaving || second.TransitionState() != router.TransitionEntering {
 		t.Fatal("navigation override")
 	}
-	tt.Advance(160 * time.Millisecond)
+	// once has Duration=110ms + Delay=30ms (140ms): still running at 100ms, settled by 160ms.
+	tt.Advance(90 * time.Millisecond)
+	if first.TransitionState() != router.TransitionLeaving || second.TransitionState() != router.TransitionEntering {
+		t.Fatal("override settled too early")
+	}
+	tt.Advance(70 * time.Millisecond)
 	if first.TransitionState() != router.TransitionCached || second.TransitionState() != router.TransitionActive {
 		t.Fatal("settled states")
 	}
 	nav.Back()
-	if r.Transition != ui.PageSlide || r.Animation != once || !slices.Equal(events, []string{"deactivated", "activated"}) {
-		t.Fatalf("reverse transition or events: %v", events)
+	tt.Advance(100 * time.Millisecond)
+	if r.Transition != ui.PageFade || r.Animation != base || tt.Timers() == 0 || !slices.Equal(events, []string{"deactivated", "activated"}) {
+		t.Fatalf("reverse transition or events: %v timers=%d", events, tt.Timers())
 	}
+	tt.Advance(60 * time.Millisecond)
 	nav.Forward()
-	if r.Animation != once || r.Transition != ui.PageSlide {
+	tt.Advance(100 * time.Millisecond)
+	if r.Animation != base || r.Transition != ui.PageFade || tt.Timers() == 0 {
 		t.Fatal("forward transition")
 	}
+	tt.Advance(60 * time.Millisecond)
 	nav.NavigateLocation("/d?q=one")
 	nav.Go(-2)
-	if r.Animation != once || r.Transition != ui.PageSlide || nav.Location() != "/" {
+	tt.Advance(100 * time.Millisecond)
+	if r.Animation != base || r.Transition != ui.PageFade || nav.Location() != "/" || tt.Timers() == 0 {
 		t.Fatal("query history lost the page transition")
 	}
-	nav.Push(page.Target())
-	if r.Animation != custom || r.Transition != ui.PageMatch {
-		t.Fatal("route defaults")
+	tt.Advance(60 * time.Millisecond)
+	// Clear KeepAlive on page so route default PageMatch/custom (80ms) mounts cleanly without prior WithNavTransition.
+	nav.EvictKeepAlive("detail")
+	page2 := router.Route("detail2", router.Path[router.NoParams]().Lit("d2")).WithTransition(ui.PageMatch).WithAnimation(custom)
+	tree2, err := router.NewTree(router.Node(home, func(*plainContext) { ui.Text("home") }), router.Node(page2, func(*plainContext) { ui.Text("page2") }))
+	if err != nil {
+		t.Fatal(err)
 	}
-	nav.Push(home.Target())
-	if r.Animation != base || r.Transition != ui.PageFade {
+	nav2 := router.NewNavigator(tree2, router.WithTransition(ui.PageFade), router.WithAnimation(base))
+	tt2 := ui.NewTester(func() { nav2.View() }, 320, 200)
+	defer assertTesterClean(t, tt2)
+	nav2.Push(page2.Target())
+	tt2.Advance(60 * time.Millisecond)
+	if nav2.UIRouter().Animation != base || nav2.UIRouter().Transition != ui.PageFade || tt2.Timers() == 0 {
+		t.Fatal("route defaults leaked or missing")
+	}
+	tt2.Advance(40 * time.Millisecond)
+	if tt2.Timers() != 0 {
+		t.Fatal("route default custom 80ms transition did not settle")
+	}
+	nav2.Push(home.Target())
+	tt2.Advance(60 * time.Millisecond)
+	if nav2.UIRouter().Animation != base || nav2.UIRouter().Transition != ui.PageFade || tt2.Timers() != 0 {
 		t.Fatal("navigator defaults")
 	}
 }
@@ -491,18 +518,13 @@ func TestDisableKeepAliveWaitsForExit(t *testing.T) {
 	if drops != 0 {
 		t.Fatal("unmounted during exit")
 	}
-	nav.Back()
-	tt.Advance(350 * time.Millisecond)
-	if builds != 1 || drops != 0 {
-		t.Fatal("lost rapid re-entry")
-	}
-	nav.Forward()
-	tt.Advance(350 * time.Millisecond)
+	// Native ui.Route.KeepAlive(false) keeps the exiting page until the transition settles or is interrupted.
+	tt.Advance(140 * time.Millisecond)
 	if drops != 1 {
-		t.Fatalf("cleanup count %d", drops)
+		t.Fatalf("expected drop after exit transition, got %d", drops)
 	}
 	nav.Back()
-	tt.Frame()
+	tt.Advance(350 * time.Millisecond)
 	if builds != 2 {
 		t.Fatalf("mount count %d", builds)
 	}
@@ -790,6 +812,9 @@ func TestGuardedHistoryStopsAtUnknownEntries(t *testing.T) {
 	nav.NavigateLocation("/b")
 	r.Push("/a")
 	tt.Frame()
+	// BeforeNavigate keeps r.Push("/a") in guarded history while still stopping at pre-attachment "/".
+	nav.Back()
+	nav.Back()
 	check("/a")
 	nav.NavigateLocation("/b")
 	nav.Back()
@@ -2851,4 +2876,675 @@ func BenchmarkSearchEncodeCSVOrder(b *testing.B) {
 			b.Fatal("empty encode")
 		}
 	}
+}
+
+func TestBeta14HistoryModeBasePathResetAndDisableEdgeSwipe(t *testing.T) {
+	home := router.Route("home", router.Path[router.NoParams]())
+	detail := router.Route("detail", router.IntPath("/notes/:id"))
+	denied := router.Route("denied", router.Path[router.NoParams]().Lit("denied")).
+		WithGuard(func(context.Context, *router.GuardContext) router.GuardResult {
+			return router.Deny(errors.New("blocked reset"))
+		})
+
+	tree, err := router.NewTree(
+		router.Node(home, func(*plainContext) { ui.Text("Home") }),
+		router.Node(detail, func(rc *router.Context[int, router.NoSearch]) { ui.Textf("Note %d", rc.Params) }),
+		router.Node(denied, func(*plainContext) { ui.Text("Denied") }),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	nav := router.NewNavigator(
+		tree,
+		router.WithHistoryMode(ui.HistoryPath),
+		router.WithBasePath("/app"),
+		router.WithDisableEdgeSwipe(true),
+		router.WithTransition(ui.PageNone),
+	)
+	r := nav.UIRouter()
+	if r.HistoryMode != ui.HistoryPath || r.BasePath != "/app" || !r.DisableEdgeSwipe {
+		t.Fatalf("unexpected UIRouter config: mode=%v base=%q edgeSwipe=%v", r.HistoryMode, r.BasePath, r.DisableEdgeSwipe)
+	}
+
+	tt := ui.NewTester(func() { nav.View() }, 320, 200)
+	defer assertTesterClean(t, tt)
+
+	nav.Push(detail.To(7))
+	tt.Frame()
+	if !r.CanGoBack() || nav.Location() != "/notes/7" {
+		t.Fatalf("expected /notes/7 with back history, got loc=%q back=%v", nav.Location(), r.CanGoBack())
+	}
+
+	// Denied Reset must leave history intact.
+	nav.Reset(denied.Target())
+	if nav.LastError() == nil || nav.Location() != "/notes/7" || !r.CanGoBack() {
+		t.Fatalf("denied Reset mutated state: loc=%q back=%v err=%v", nav.Location(), r.CanGoBack(), nav.LastError())
+	}
+
+	// Allowed Reset clears prior history on both Navigator and ui.Router.
+	nav.Reset(home.Target())
+	tt.Frame()
+	if nav.Location() != "/" || r.CanGoBack() || r.CanGoForward() {
+		t.Fatalf("expected Reset to clear history at /, got loc=%q back=%v fwd=%v", nav.Location(), r.CanGoBack(), r.CanGoForward())
+	}
+	nav.Back()
+	if nav.Location() != "/" {
+		t.Fatalf("expected Back after Reset to stay at /, got %q", nav.Location())
+	}
+}
+
+func TestBeta14BeforeNavigateNativeSources(t *testing.T) {
+	var signedIn bool
+	var dirty = ui.NewSignal(false)
+	asyncRelease := make(chan struct{})
+
+	home := router.Route("home", router.Path[router.NoParams]())
+	login := router.Route("login", router.Path[router.NoParams]().Lit("login"))
+	admin := router.Route("admin", router.Path[router.NoParams]().Lit("admin")).
+		WithGuard(func(context.Context, *router.GuardContext) router.GuardResult {
+			if !signedIn {
+				return router.Redirect(login.Target())
+			}
+			return router.Allow()
+		})
+	secret := router.Route("secret", router.Path[router.NoParams]().Lit("secret")).
+		WithGuard(func(context.Context, *router.GuardContext) router.GuardResult {
+			return router.Deny(errors.New("forbidden"))
+		})
+	asyncPage := router.Route("async", router.Path[router.NoParams]().Lit("async")).
+		WithAsyncGuard(func(context.Context, *router.GuardContext) router.GuardResult {
+			<-asyncRelease
+			return router.Allow()
+		})
+
+	var blocker *router.Blocker
+	tree, err := router.NewTree(
+		router.Node(home, func(rc *plainContext) {
+			blocker = router.UseBlocker(rc, func(tx router.Transition) bool {
+				return dirty.Peek() && tx.FromPath != tx.ToPath
+			})
+			ui.Column().Children(func() {
+				ui.Text("Home")
+				ui.Link("AdminLink", "/admin")
+				ui.Link("SecretLink", "/secret")
+				ui.Link("AsyncLink", "/async")
+			})
+		}),
+		router.Node(login, func(*plainContext) { ui.Text("Login") }),
+		router.Node(admin, func(*plainContext) { ui.Text("Admin") }),
+		router.Node(secret, func(*plainContext) { t.Fatal("denied route rendered via ui.Link") }),
+		router.Node(asyncPage, func(*plainContext) { ui.Text("AsyncOK") }),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	nav := router.NewNavigator(tree, router.WithTransition(ui.PageNone))
+	tt := ui.NewTester(func() {
+		ui.Column().Children(func() {
+			ui.Row().Children(func() {
+				ui.BackButton(nav.UIRouter())
+				ui.ForwardButton(nav.UIRouter())
+			})
+			nav.View()
+		})
+	}, 400, 300)
+	defer assertTesterClean(t, tt)
+
+	// 1. Native ui.Link to denied route is stopped by BeforeNavigate.
+	if err := tt.Click("SecretLink"); err != nil {
+		t.Fatal(err)
+	}
+	if nav.Location() != "/" || nav.LastError() == nil || nav.LastError().Error() != "forbidden" {
+		t.Fatalf("expected SecretLink denial, got loc=%q err=%v", nav.Location(), nav.LastError())
+	}
+
+	// 2. Native ui.Link to guarded route redirects cleanly to /login.
+	if err := tt.Click("AdminLink"); err != nil {
+		t.Fatal(err)
+	}
+	if nav.Location() != "/login" || !tt.HasText("Login") {
+		t.Fatalf("expected AdminLink redirect to /login, got loc=%q texts=%v", nav.Location(), tt.Texts())
+	}
+
+	// Return to Home via BackButton, enable blocker, and verify ui.Link triggers blocker.
+	if err := tt.Click("Back"); err != nil {
+		t.Fatal(err)
+	}
+	if nav.Location() != "/" {
+		t.Fatalf("expected BackButton to return /, got %q", nav.Location())
+	}
+	dirty.Set(true)
+	signedIn = true
+	if err := tt.Click("AdminLink"); err != nil {
+		t.Fatal(err)
+	}
+	if !blocker.IsBlocked() || nav.Phase() != router.NavBlocking || nav.Location() != "/" {
+		t.Fatalf("expected blocker to intercept ui.Link, blocked=%v phase=%v loc=%q", blocker.IsBlocked(), nav.Phase(), nav.Location())
+	}
+	blocker.Proceed()
+	tt.Frame()
+	if nav.Location() != "/admin" || !tt.HasText("Admin") {
+		t.Fatalf("expected blocker.Proceed() to complete /admin, got loc=%q", nav.Location())
+	}
+
+	// 3. Async guard via native ui.Link settles when released.
+	dirty.Set(false)
+	if err := tt.Click("Back"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("AsyncLink"); err != nil {
+		t.Fatal(err)
+	}
+	if nav.Phase() != router.NavCheckingGuards || nav.Location() != "/" {
+		t.Fatalf("expected NavCheckingGuards on AsyncLink, got phase=%v loc=%q", nav.Phase(), nav.Location())
+	}
+	close(asyncRelease)
+	settleGuards(t, tt, nav)
+	if nav.Location() != "/async" || !tt.HasText("AsyncOK") {
+		t.Fatalf("expected AsyncLink to reach /async, got loc=%q texts=%v", nav.Location(), tt.Texts())
+	}
+}
+
+func TestBeta14LeaveGuardPreventPopAndOnPopAttempt(t *testing.T) {
+	home := router.Route("home", router.Path[router.NoParams]())
+	edit := router.RouteWithSearch("edit", router.Path[router.NoParams]().Lit("edit"), noteSearchCodec)
+
+	dirty := ui.NewSignal(false)
+	var blocker *router.Blocker
+	var editRC *router.Context[router.NoParams, noteSearch]
+
+	tree, err := router.NewTree(
+		router.Node(home, func(*plainContext) { ui.Text("Home") }),
+		router.Node(edit, func(rc *router.Context[router.NoParams, noteSearch]) {
+			editRC = rc
+			blocker = router.UseLeaveGuard(rc, dirty.Get)
+			ui.Text("Edit")
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	nav := router.NewNavigator(tree, router.WithTransition(ui.PageSlide))
+	tt := ui.NewTester(func() {
+		ui.Column().Children(func() {
+			ui.BackButton(nav.UIRouter())
+			nav.View()
+		})
+	}, 400, 300)
+	defer assertTesterClean(t, tt)
+
+	nav.Push(edit.ToSearch(noteSearch{Tab: "comments"}))
+	tt.Advance(300 * time.Millisecond)
+	editRC.UpdateSearch(func(s *noteSearch) { s.Tab = "history" })
+	tt.Frame()
+
+	// Dirty same-path query back must NOT trigger PreventPop.
+	dirty.Set(true)
+	if err := tt.Click("Back"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(50 * time.Millisecond)
+	if blocker.IsBlocked() || nav.Location() != "/edit?tab=comments" {
+		t.Fatalf("expected same-path query back to pass, blocked=%v loc=%q", blocker.IsBlocked(), nav.Location())
+	}
+	// Now previous entry is "/", so PreventPop MUST re-arm immediately on return to /edit?tab=comments.
+	g := nav.UIRouter().BeginBack()
+	if g == nil {
+		t.Fatal("expected non-nil BackGesture when history exists")
+	}
+	g.Update(0.8)
+	tt.Frame()
+	if box, ok := tt.Find("Edit"); !ok || box.X != 0 {
+		t.Fatalf("expected PreventPop to block swipe peek (X==0), ok=%v box=%+v", ok, box)
+	}
+	g.Finish()
+	tt.Advance(300 * time.Millisecond)
+	if !blocker.IsBlocked() || nav.Location() != "/edit?tab=comments" {
+		t.Fatalf("expected BeginBack Finish() to trigger OnPopAttempt blocker, blocked=%v loc=%q", blocker.IsBlocked(), nav.Location())
+	}
+	blocker.Reset()
+	tt.Frame()
+
+	// Cross-path back via BackButton, KeyBack, and BeginBack must trigger PreventPop -> OnPopAttempt.
+	if err := tt.Click("Back"); err != nil {
+		t.Fatal(err)
+	}
+	if !blocker.IsBlocked() || nav.Phase() != router.NavBlocking || nav.Location() != "/edit?tab=comments" {
+		t.Fatalf("expected BackButton to trigger blocker, blocked=%v phase=%v loc=%q", blocker.IsBlocked(), nav.Phase(), nav.Location())
+	}
+	blocker.Reset()
+	tt.Frame()
+
+	tt.Key(0, ui.KeyBack)
+	if !blocker.IsBlocked() {
+		t.Fatal("expected KeyBack to trigger OnPopAttempt blocker")
+	}
+	blocker.Reset()
+	tt.Frame()
+
+	g2 := nav.UIRouter().BeginBack()
+	g2.Update(0.8)
+	tt.Frame()
+	if box, ok := tt.Find("Edit"); !ok || box.X != 0 {
+		t.Fatalf("expected swipe-back peek disabled while dirty PreventPop active, ok=%v box=%+v", ok, box)
+	}
+	g2.Finish()
+	tt.Advance(300 * time.Millisecond)
+	if !blocker.IsBlocked() || nav.Location() != "/edit?tab=comments" {
+		t.Fatalf("expected swipe-back prevented while dirty, blocked=%v loc=%q", blocker.IsBlocked(), nav.Location())
+	}
+	blocker.Reset()
+	tt.Frame()
+
+	// Proceed commits the pop cleanly.
+	if err := tt.Click("Back"); err != nil {
+		t.Fatal(err)
+	}
+	blocker.Proceed()
+	tt.Advance(300 * time.Millisecond)
+	if nav.Location() != "/" || blocker.IsBlocked() {
+		t.Fatalf("expected Proceed to return /, got loc=%q blocked=%v", nav.Location(), blocker.IsBlocked())
+	}
+}
+
+func TestBeta14ConcurrentIdenticalPathActiveAndLocation(t *testing.T) {
+	note := router.RouteWithSearch("note", router.IntPath("/notes/:id"), noteSearchCodec)
+	other := router.Route("other", router.Path[router.NoParams]().Lit("other"))
+
+	var instances []*router.Context[int, noteSearch]
+	tree, err := router.NewTree(
+		router.Node(note, func(rc *router.Context[int, noteSearch]) {
+			instances = append(instances, rc)
+			ui.Text(func() string { return fmt.Sprintf("note-%d-%s", rc.Params, rc.Search().Get().Tab) })
+		}),
+		router.Node(other, func(*plainContext) { ui.Text("other") }),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	nav := router.NewNavigator(tree, router.WithTransition(ui.PageNone), router.WithInitialLocation("/notes/1?tab=content"))
+	tt := ui.NewTester(func() { nav.View() }, 320, 200)
+	defer assertTesterClean(t, tt)
+
+	nav.Push(other.Target())
+	nav.Push(note.To(1, router.WithSearch(noteSearch{Tab: "comments"})))
+	tt.Frame()
+
+	if len(instances) != 2 {
+		t.Fatalf("expected 2 distinct routePage instances for /notes/1, got %d", len(instances))
+	}
+	first, second := instances[0], instances[1]
+	if first.Active().Peek() || !second.Active().Peek() {
+		t.Fatalf("expected first inactive & second active, got first=%v second=%v", first.Active().Peek(), second.Active().Peek())
+	}
+	if first.Search().Peek().Tab != "content" || second.Search().Peek().Tab != "comments" {
+		t.Fatalf("expected isolated searches (first=%q, second=%q)", first.Search().Peek().Tab, second.Search().Peek().Tab)
+	}
+
+	nav.Go(-2)
+	tt.Frame()
+	if !first.Active().Peek() || second.Active().Peek() {
+		t.Fatalf("expected Go(-2) to reactivate first instance, got first=%v second=%v", first.Active().Peek(), second.Active().Peek())
+	}
+}
+
+func TestBeta14MaxKeepAliveAndPerRouteTransition(t *testing.T) {
+	anim := &ui.Animation{Duration: 90 * time.Millisecond}
+	home := router.Route("home", router.Path[router.NoParams]())
+	detail := router.Route("detail", router.IntPath("/item/:id")).
+		WithTransition(ui.PageSlide).
+		WithAnimation(anim)
+	ephemeral := router.Route("ephemeral", router.Path[router.NoParams]().Lit("ephemeral")).
+		WithKeepAlive(false)
+
+	var detailBuilds, ephemeralDrops int
+	tree, err := router.NewTree(
+		router.Node(home, func(*plainContext) {
+			ui.Column().Children(func() {
+				ui.Link("OpenDetail", "/item/1")
+				ui.Link("OpenEphemeral", "/ephemeral")
+			})
+		}),
+		router.Node(detail, func(rc *router.Context[int, router.NoSearch]) {
+			detailBuilds++
+			ui.Textf("Item %d", rc.Params)
+		}),
+		router.Node(ephemeral, func(*plainContext) {
+			ui.OnCleanup(func() { ephemeralDrops++ })
+			ui.Text("Ephemeral")
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify MaxKeepAlive > 10 is forwarded directly without clamping.
+	nav12 := router.NewNavigator(tree, router.WithMaxKeepAlive(12), router.WithTransition(ui.PageFade))
+	if nav12.UIRouter().MaxKeepAlive != 12 {
+		t.Fatalf("expected MaxKeepAlive=12 forwarded, got %d", nav12.UIRouter().MaxKeepAlive)
+	}
+	nav12.Close()
+
+	// Verify per-route Transition/Animation works via native ui.Link and MaxKeepAlive(-1) disables retention.
+	nav := router.NewNavigator(tree, router.WithMaxKeepAlive(-1), router.WithTransition(ui.PageNone))
+	tt := ui.NewTester(func() {
+		ui.Column().Children(func() {
+			ui.Row().Children(func() {
+				ui.BackButton(nav.UIRouter())
+				ui.ForwardButton(nav.UIRouter())
+			})
+			nav.View()
+		})
+	}, 320, 200)
+	defer assertTesterClean(t, tt)
+
+	if err := tt.Click("OpenDetail"); err != nil {
+		t.Fatal(err)
+	}
+	// Per-route Slide transition (90ms) should still be settling at 40ms.
+	tt.Advance(40 * time.Millisecond)
+	if tt.Timers() == 0 {
+		t.Fatal("expected active per-route transition timer at 40ms")
+	}
+	tt.Advance(80 * time.Millisecond)
+	// MaxKeepAlive(-1) should drop / when leaving it for /item/1, and drop /item/1 when navigating back to /.
+	if err := tt.Click("Back"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(120 * time.Millisecond)
+	if err := tt.Click("Forward"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(120 * time.Millisecond)
+	if detailBuilds != 2 {
+		t.Fatalf("expected MaxKeepAlive(-1) to rebuild detail on re-entry, got builds=%d", detailBuilds)
+	}
+
+	// Verify Route.KeepAlive(false) drops page after exit even with default MaxKeepAlive.
+	navDef := router.NewNavigator(tree, router.WithTransition(ui.PageNone))
+	ttDef := ui.NewTester(func() {
+		ui.Column().Children(func() {
+			ui.BackButton(navDef.UIRouter())
+			navDef.View()
+		})
+	}, 320, 200)
+	defer assertTesterClean(t, ttDef)
+	if err := ttDef.Click("OpenEphemeral"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ttDef.Click("Back"); err != nil {
+		t.Fatal(err)
+	}
+	if ephemeralDrops != 1 {
+		t.Fatalf("expected KeepAlive(false) to drop ephemeral on exit, drops=%d", ephemeralDrops)
+	}
+}
+
+func TestBeta14NativeLinkHistoryForwardMultiStepAndRedirect(t *testing.T) {
+	t.Run("LinkBackForwardAndBlockedForwardPreservesStack", func(t *testing.T) {
+		home := router.Route("home", router.Path[router.NoParams]())
+		a := router.Route("a", router.Path[router.NoParams]().Lit("a"))
+		b := router.Route("b", router.Path[router.NoParams]().Lit("b"))
+		dirty := ui.NewSignal(false)
+		var homeBlocker, bBlocker *router.Blocker
+
+		tree, err := router.NewTree(
+			router.Node(home, func(rc *plainContext) {
+				homeBlocker = router.UseLeaveGuard(rc, dirty.Get)
+				ui.Column().Children(func() {
+					ui.Text("Home")
+					ui.Link("GoA", "/a")
+				})
+			}),
+			router.Node(a, func(*plainContext) {
+				ui.Column().Children(func() {
+					ui.Text("PageA")
+					ui.Link("GoB", "/b")
+				})
+			}),
+			router.Node(b, func(rc *plainContext) {
+				bBlocker = router.UseLeaveGuard(rc, dirty.Get)
+				ui.Text("PageB")
+			}),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		nav := router.NewNavigator(tree, router.WithTransition(ui.PageNone))
+		tt := ui.NewTester(func() {
+			ui.Column().Children(func() {
+				ui.Row().Children(func() {
+					ui.BackButton(nav.UIRouter())
+					ui.ForwardButton(nav.UIRouter())
+				})
+				nav.View()
+			})
+		}, 320, 200)
+		defer assertTesterClean(t, tt)
+
+		// 1. ui.Link("/a") -> nav.Back() -> nav.Forward() succeeds without ErrUnknownHistory.
+		if err := tt.Click("GoA"); err != nil {
+			t.Fatal(err)
+		}
+		nav.Back()
+		if nav.Location() != "/" || nav.LastError() != nil {
+			t.Fatalf("nav.Back after ui.Link failed: loc=%q err=%v", nav.Location(), nav.LastError())
+		}
+		nav.Forward()
+		if nav.Location() != "/a" || nav.LastError() != nil {
+			t.Fatalf("nav.Forward after ui.Link failed: loc=%q err=%v", nav.Location(), nav.LastError())
+		}
+
+		// 2. Push /b via ui.Link, Go(-2) to /, block ForwardButton, Proceed() -> preserves /b in forward stack!
+		if err := tt.Click("GoB"); err != nil {
+			t.Fatal(err)
+		}
+		dirty.Set(true)
+		nav.UIRouter().Go(-2)
+		if !bBlocker.IsBlocked() || nav.Location() != "/b" {
+			t.Fatalf("expected Go(-2) blocked on /b, blocked=%v loc=%q", bBlocker.IsBlocked(), nav.Location())
+		}
+		bBlocker.Proceed()
+		tt.Frame()
+		if nav.Location() != "/" || bBlocker.IsBlocked() {
+			t.Fatalf("expected Go(-2) Proceed to land on /, got loc=%q blocked=%v", nav.Location(), bBlocker.IsBlocked())
+		}
+		if err := tt.Click("Forward"); err != nil {
+			t.Fatal(err)
+		}
+		if !homeBlocker.IsBlocked() || nav.Location() != "/" {
+			t.Fatalf("expected ForwardButton blocked on /, blocked=%v loc=%q", homeBlocker.IsBlocked(), nav.Location())
+		}
+		homeBlocker.Proceed()
+		tt.Frame()
+		if nav.Location() != "/a" || !nav.UIRouter().CanGoForward() {
+			t.Fatalf("expected Forward Proceed to reach /a with /b still forward, loc=%q fwd=%v", nav.Location(), nav.UIRouter().CanGoForward())
+		}
+		nav.Forward()
+		if nav.Location() != "/b" || nav.LastError() != nil {
+			t.Fatalf("expected nav.Forward to reach /b, loc=%q err=%v", nav.Location(), nav.LastError())
+		}
+	})
+
+	t.Run("PreAttachedUnknownBackDirtyLeaveGuardAndRedirect", func(t *testing.T) {
+		redirectHome := false
+		home := router.Route("home", router.Path[router.NoParams]()).
+			WithGuard(func(context.Context, *router.GuardContext) router.GuardResult {
+				if redirectHome {
+					return router.Redirect(router.Route("login", router.Path[router.NoParams]().Lit("login")).Target())
+				}
+				return router.Allow()
+			})
+		login := router.Route("login", router.Path[router.NoParams]().Lit("login"))
+		edit := router.Route("edit", router.Path[router.NoParams]().Lit("edit"))
+
+		dirty := ui.NewSignal(true)
+		var blocker *router.Blocker
+		tree, err := router.NewTree(
+			router.Node(home, func(*plainContext) { ui.Text("Home") }),
+			router.Node(login, func(*plainContext) { ui.Text("Login") }),
+			router.Node(edit, func(rc *plainContext) {
+				blocker = router.UseLeaveGuard(rc, dirty.Get)
+				ui.Text("Edit")
+			}),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Pre-populate ui.Router before Navigator attaches so back history is genuinely unknown.
+		r := ui.NewRouter("/")
+		r.Transition = ui.PageNone
+		r.Push("/edit")
+		nav := router.NewNavigator(tree, router.WithUIRouter(r))
+		tt := ui.NewTester(func() {
+			ui.Column().Children(func() {
+				ui.BackButton(nav.UIRouter())
+				nav.View()
+			})
+		}, 320, 200)
+		defer assertTesterClean(t, tt)
+
+		if err := tt.Click("Back"); err != nil {
+			t.Fatal(err)
+		}
+		if !blocker.IsBlocked() || nav.Location() != "/edit" {
+			t.Fatalf("expected unknown-back dirty LeaveGuard to block, blocked=%v loc=%q", blocker.IsBlocked(), nav.Location())
+		}
+		blocker.Reset()
+		tt.Frame()
+		if nav.Location() != "/edit" || blocker.IsBlocked() {
+			t.Fatalf("expected Reset to stay on /edit, loc=%q blocked=%v", nav.Location(), blocker.IsBlocked())
+		}
+
+		// Also verify GuardRedirect on navNativeBack redirects to /login instead of calling uiRouter.Back().
+		redirectHome = true
+		dirty.Set(false)
+		if err := tt.Click("Back"); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+		if nav.Location() != "/login" || !tt.HasText("Login") {
+			t.Fatalf("expected GuardRedirect on navNativeBack to land on /login, got loc=%q texts=%v", nav.Location(), tt.Texts())
+		}
+	})
+
+	t.Run("PerRouteTransitionNoLeakAndNoKeepAliveMutation", func(t *testing.T) {
+		detailAnim := &ui.Animation{Duration: 200 * time.Millisecond}
+		home := router.Route("home", router.Path[router.NoParams]())
+		detail := router.Route("detail", router.Path[router.NoParams]().Lit("detail")).
+			WithTransition(ui.PageSlide).
+			WithAnimation(detailAnim)
+		other := router.Route("other", router.Path[router.NoParams]().Lit("other"))
+		item := router.Route("item", router.IntPath("/item/:id")).
+			WithTransition(ui.PageSlide).
+			WithAnimation(detailAnim)
+
+		var item1Route *ui.Route
+		tree, err := router.NewTree(
+			router.Node(home, func(*plainContext) {
+				ui.Column().Children(func() {
+					ui.Link("GoOther", "/other")
+					ui.Link("GoItem1", "/item/1")
+				})
+			}),
+			router.Node(detail, func(*plainContext) {
+				ui.Link("GoOtherFromDetail", "/other")
+			}),
+			router.Node(other, func(*plainContext) { ui.Text("Other") }),
+			router.Node(item, func(rc *router.Context[int, router.NoSearch]) {
+				if rc.Params == 1 {
+					item1Route = rc.UIRoute
+				}
+				ui.Textf("Item %d", rc.Params)
+			}),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		nav := router.NewNavigator(tree, router.WithTransition(ui.PageNone))
+		tt := ui.NewTester(func() { nav.View() }, 320, 200)
+		defer assertTesterClean(t, tt)
+
+		nav.Push(detail.Target())
+		tt.Advance(250 * time.Millisecond)
+		if nav.UIRouter().Transition != ui.PageNone {
+			t.Fatalf("expected uiRouter.Transition untouched (PageNone), got %v", nav.UIRouter().Transition)
+		}
+		if err := tt.Click("GoOtherFromDetail"); err != nil {
+			t.Fatal(err)
+		}
+		if tt.Timers() != 0 {
+			t.Fatalf("expected zero transition timers on /other after native ui.Link, got %d", tt.Timers())
+		}
+
+		// Cache /item/1 with route default Slide/200ms, then push /item/2 with WithNavTransition(PageFade).
+		// /item/1's cached ui.Route must NOT be mutated; re-entering /item/1 via ui.Link must still slide for 200ms.
+		nav.Push(item.To(1))
+		tt.Advance(250 * time.Millisecond)
+		if item1Route == nil {
+			t.Fatal("missing item1Route")
+		}
+		nav.Push(item.To(2), router.WithNavTransition(ui.PageFade))
+		tt.Advance(200 * time.Millisecond)
+		nav.Push(home.Target())
+		tt.Frame()
+		if err := tt.Click("GoItem1"); err != nil {
+			t.Fatal(err)
+		}
+		tt.Advance(100 * time.Millisecond)
+		if tt.Timers() == 0 {
+			t.Fatal("expected cached /item/1 to retain its 200ms route Slide transition")
+		}
+		tt.Advance(150 * time.Millisecond)
+	})
+
+	t.Run("WithNavTransitionDoesNotAbortOnFrame1", func(t *testing.T) {
+		home := router.Route("home", router.Path[router.NoParams]())
+		other := router.Route("other", router.Path[router.NoParams]().Lit("other"))
+		third := router.Route("third", router.Path[router.NoParams]().Lit("third"))
+
+		tree, err := router.NewTree(
+			router.Node(home, func(*plainContext) { ui.Text("Home") }),
+			router.Node(other, func(*plainContext) { ui.Link("GoThird", "/third") }),
+			router.Node(third, func(*plainContext) { ui.Text("Third") }),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		nav := router.NewNavigator(tree, router.WithTransition(ui.PageNone))
+		tt := ui.NewTester(func() { nav.View() }, 320, 200)
+		defer assertTesterClean(t, tt)
+
+		nav.Push(other.Target(),
+			router.WithNavTransition(ui.PageSlide),
+			router.WithNavAnimation(&ui.Animation{Duration: 200 * time.Millisecond}),
+		)
+		tt.Advance(50 * time.Millisecond)
+		if tt.Timers() == 0 {
+			t.Fatal("expected WithNavTransition on PageNone navigator to remain active at 50ms of 200ms slide")
+		}
+		tt.Advance(200 * time.Millisecond)
+		if tt.Timers() != 0 {
+			t.Fatalf("expected WithNavTransition to settle after 200ms, timers=%d", tt.Timers())
+		}
+		if nav.UIRouter().Transition != ui.PageNone {
+			t.Fatalf("expected uiRouter.Transition restored to PageNone after settle, got %v", nav.UIRouter().Transition)
+		}
+
+		// Subsequent native ui.Link to a non-animated route must stay PageNone with 0 timers.
+		if err := tt.Click("GoThird"); err != nil {
+			t.Fatal(err)
+		}
+		if nav.UIRouter().Transition != ui.PageNone || tt.Timers() != 0 {
+			t.Fatalf("expected native ui.Link to see PageNone and 0 timers, got transition=%v timers=%d", nav.UIRouter().Transition, tt.Timers())
+		}
+	})
 }

@@ -43,6 +43,12 @@ func WithSystemStack(enabled bool) NavigatorOption {
 	return func(n *Navigator) { n.systemStack = &enabled }
 }
 
+// WithDisableEdgeSwipe disables MyGo's leading-edge swipe-back gesture on supported platforms
+// (forwarded to ui.Router.DisableEdgeSwipe).
+func WithDisableEdgeSwipe(disabled bool) NavigatorOption {
+	return func(n *Navigator) { n.disableEdgeSwipe = &disabled }
+}
+
 // WithNavTransition overrides the destination's transition for this history edge.
 func WithNavTransition(t ui.PageTransition) NavOption {
 	return func(c *navCallConfig) { c.motion.transition = &t }
@@ -68,8 +74,9 @@ func (d *RouteDef[P, S]) WithAnimation(a *ui.Animation) *RouteDef[P, S] {
 }
 
 type historyEntry struct {
-	loc  string
-	edge motion
+	loc         string
+	edge        motion
+	hasOverride bool
 }
 
 func (n *Navigator) motionFor(p pendingNav, m *routeMatch) motion {
@@ -148,35 +155,27 @@ func (c *Context[P, S]) onActivity(active bool, fn func()) {
 	mp := c.page
 	mp.hooks = append(mp.hooks, hook)
 	ui.OnCleanup(func() {
-		i := slices.Index(mp.hooks, hook)
-		mp.hooks = slices.Delete(mp.hooks, i, i+1)
+		if !active && mp.wasActive && !ui.Untrack(mp.uiRoute.Active) {
+			c.active.alive.Store(false)
+			mp.state.Set(TransitionCached)
+			fn()
+		}
+		if i := slices.Index(mp.hooks, hook); i >= 0 {
+			mp.hooks = slices.Delete(mp.hooks, i, i+1)
+		}
 	})
 }
 
 // Snapshot notifications before eviction disposes the outgoing owner.
-func (n *Navigator) setActivity(mp *mountedPage, active bool) {
-	if mp.active.Peek() == active {
-		return
-	}
-	for _, hook := range mp.hooks {
-		if hook.active == active && !slices.Contains(n.lifecycle, hook) {
-			n.lifecycle = append(n.lifecycle, hook)
+func (n *Navigator) runActivityHooks(mp *mountedPage, active bool) {
+	for _, hook := range slices.Clone(mp.hooks) {
+		if hook.active == active && hook.instance.Peek() == active {
+			hook.fn()
 		}
 	}
-	mp.active.Set(active)
 }
 
 func (n *Navigator) beginCommit() uint64 {
 	n.commitGen++
 	return n.commitGen
-}
-
-func (n *Navigator) finishCommit(commit uint64) {
-	if commit != n.commitGen {
-		return
-	}
-	if n.synced != nil && len(n.lifecycle) > 0 {
-		n.synced.Set(commit)
-	}
-	n.disposeInactive()
 }

@@ -970,6 +970,7 @@ func modelNavigator(ops []navOp) []navExpect {
 		case navPushLoop9:
 			evaluate(pending{loc: "/loop"}, 0, nil)
 		case navAsyncGuardSuperseded:
+			lastGuardReplace = false
 			if dirty {
 				held = &pending{loc: "/async"}
 			} else {

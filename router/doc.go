@@ -65,24 +65,19 @@
 // A key change rebuilds content within the page. OnActivated runs on re-entry
 // and OnDeactivated runs on leaving. Use ui.OnCleanup for final disposal.
 //
-// # Pure-Userland Boundaries (mygo@v1.0.0-beta.13)
+// # Native ui.Router Integration (mygo@v1.0.0-beta.14)
 //
-// Because ui.Router in mygo@v1.0.0-beta.13 does not yet expose an upstream
-// BeforeNavigate hook, Route.Active, Route.Location, Router.MaxKeepAlive, or
-// Route.KeepAlive, pure-userland code has the following explicit boundaries:
-//   - Navigator and router.Link check guards before committing. Direct calls to ui.Router.Push/Back,
-//     native ui.Link, ui.BackButton, Cmd+[/Alt+Left shortcuts, browser popstate,
-//     Android SystemStack back, and iOS SystemStack edge-swipe bypass Navigator guards.
-//   - Per-page Search parsing reads a per-page location snapshot updated only when that
-//     page is active, so multi-value queries (?tag=a&tag=b) are preserved while keeping
-//     hidden Keep-Alive pages isolated from both global router signals and active pages'
-//     search updates.
-//   - Active page tracking distinguishes pages by (routeID, canonical escaped prefix).
-//     If the exact same path is pushed multiple times into history concurrently, pure
-//     userland cannot distinguish two identical-path routePage instances until upstream
-//     Route.Active lands.
-//   - Keep-Alive retention in userland clamps WithMaxKeepAlive to 0..10 (where 0
-//     currently disables hidden leaf retention) until the next MyGo release exposes
-//     Router.MaxKeepAlive (0 = default 10, >0 = nearest N pages in history, <0 = disabled)
-//     and Route.KeepAlive(bool).
+// router integrates directly with ui.Router's native primitives:
+//   - HistoryMode and BasePath (WithHistoryMode, WithBasePath) forward directly to
+//     ui.Router before View mounts.
+//   - Router.BeforeNavigate intercepts native ui.Link, BackButton, ForwardButton,
+//     keyboard shortcuts, edge swipes, SystemStack pops, and browser popstate through
+//     Navigator blockers and guards.
+//   - UseLeaveGuard binds directly to Route.PreventPop and Route.OnPopAttempt so native
+//     back gestures, BackButton, shortcuts, and SystemStack prompts trigger the blocker.
+//   - Per-page Search memos and active tracking read native Route.Location and Route.Active,
+//     isolating concurrent identical-path entries and hidden Keep-Alive pages.
+//   - WithMaxKeepAlive forwards to ui.Router.MaxKeepAlive (0 = default 10, >0 = nearest N
+//     pages in history, <0 = disabled), and RouteDef.WithKeepAlive forwards to
+//     Route.KeepAlive alongside RouteDef.WithTransition and RouteDef.WithAnimation.
 package router
