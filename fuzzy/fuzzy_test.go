@@ -800,10 +800,10 @@ func TestSpansAndTextRangesConversion(t *testing.T) {
 
 	// Defensive handling of out-of-bounds, inverted, negative, overlapping, and mid-rune ranges.
 	bad := []fuzzy.Range{
-		{Start: -5, End: 2},   // mid-rune inside '应' (0..3) -> clamps/snaps to [0,3) => rune [0,1)
-		{Start: 5, End: 3},    // inverted -> skipped
+		{Start: -5, End: 2},    // mid-rune inside '应' (0..3) -> clamps/snaps to [0,3) => rune [0,1)
+		{Start: 5, End: 3},     // inverted -> skipped
 		{Start: 100, End: 200}, // out of bounds -> skipped
-		{Start: 11, End: 100}, // inside/past '🚀' (10..14) -> snaps to [10,17) => rune [6,10)
+		{Start: 11, End: 100},  // inside/past '🚀' (10..14) -> snaps to [10,17) => rune [6,10)
 	}
 	defSpans := fuzzy.Spans(text, bad, hl)
 	var defRebuilt strings.Builder

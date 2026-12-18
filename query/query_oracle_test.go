@@ -72,12 +72,12 @@ var qsKindNames = [...]string{
 }
 
 type qsOp struct {
-	Kind    qsOpKind
-	Key     uint8 // 0 or 1
-	Slot    uint8 // 0, 1 (Ensure), 2 (Prefetch waiter)
-	ValTag  uint8
-	FlagA   bool // mount or succeed
-	FlagB   bool // active or long advance
+	Kind   qsOpKind
+	Key    uint8 // 0 or 1
+	Slot   uint8 // 0, 1 (Ensure), 2 (Prefetch waiter)
+	ValTag uint8
+	FlagA  bool // mount or succeed
+	FlagB  bool // active or long advance
 }
 
 func decodeQSOps(b *oracle.ByteStream) []qsOp {
@@ -182,12 +182,12 @@ func (e *qsRefEntry) isStale(nowMs int) bool {
 }
 
 type qsRefModel struct {
-	nowMs       int
-	entries     [2]qsRefEntry
-	nextSeq     [2]int
-	ensureRes   [2][2]string
-	obsMounted  bool
-	obsActive   bool
+	nowMs      int
+	entries    [2]qsRefEntry
+	nextSeq    [2]int
+	ensureRes  [2][2]string
+	obsMounted bool
+	obsActive  bool
 }
 
 func (m *qsRefModel) hasObserver(k int) bool {
@@ -777,11 +777,11 @@ var qrKindNames = [...]string{
 }
 
 type qrOp struct {
-	Kind    qrOpKind
-	Key     uint8 // 0 or 1
-	Slot    uint8 // 0 or 1
-	ValTag  uint8 // 0..3
-	Flag    bool
+	Kind   qrOpKind
+	Key    uint8 // 0 or 1
+	Slot   uint8 // 0 or 1
+	ValTag uint8 // 0..3
+	Flag   bool
 }
 
 func decodeQROps(b *oracle.ByteStream) []qrOp {
@@ -2077,14 +2077,14 @@ func propQueryOfflineAndGC() oracle.Property[qoOp, qoObs, qoObs] {
 				Enters: []string{"gc-timer-aborted-by-resubscribe", "gc-evicts-and-rebuilds-tags"},
 				Build: func(_ []qoOp) []qoOp {
 					return []qoOp{
-						{Kind: qoSetData, ValTag: 1},                      // t=0, gc scheduled for t=300
-						{Kind: qoAdvanceQuantum, Quantum: 1},              // t=170 (<300)
-						{Kind: qoSetObserver, FlagA: true, FlagB: true},   // aborts gc timer
-						{Kind: qoCompleteAttempt, FlagA: true},            // refresh completes at t=170
-						{Kind: qoAdvanceQuantum, Quantum: 1},              // t=340 (>300, still alive!)
-						{Kind: qoSetObserver, FlagA: false, FlagB: true},  // unmounts at t=340 -> new gc at t=640
-						{Kind: qoAdvanceQuantum, Quantum: 2},              // t=650 (>640 -> evicted!)
-						{Kind: qoSetData, ValTag: 2},                      // rebuilds tags (TagBuilds == 2)
+						{Kind: qoSetData, ValTag: 1},                     // t=0, gc scheduled for t=300
+						{Kind: qoAdvanceQuantum, Quantum: 1},             // t=170 (<300)
+						{Kind: qoSetObserver, FlagA: true, FlagB: true},  // aborts gc timer
+						{Kind: qoCompleteAttempt, FlagA: true},           // refresh completes at t=170
+						{Kind: qoAdvanceQuantum, Quantum: 1},             // t=340 (>300, still alive!)
+						{Kind: qoSetObserver, FlagA: false, FlagB: true}, // unmounts at t=340 -> new gc at t=640
+						{Kind: qoAdvanceQuantum, Quantum: 2},             // t=650 (>640 -> evicted!)
+						{Kind: qoSetData, ValTag: 2},                     // rebuilds tags (TagBuilds == 2)
 					}
 				},
 			},

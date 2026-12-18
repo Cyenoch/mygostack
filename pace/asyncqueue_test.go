@@ -93,9 +93,9 @@ func TestAsyncQueuerDropPolicies(t *testing.T) {
 		},
 	})
 
-	_, ok1 := q.Enqueue(1) // running
+	_, ok1 := q.Enqueue(1)  // running
 	h2, ok2 := q.Enqueue(2) // queued
-	_, ok3 := q.Enqueue(3) // evicts 2
+	_, ok3 := q.Enqueue(3)  // evicts 2
 	if !ok1 || !ok2 || !ok3 {
 		t.Fatal("DropOldest should accept all enqueues")
 	}

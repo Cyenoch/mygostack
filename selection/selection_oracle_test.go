@@ -2,9 +2,9 @@
 // zero-key focus disambiguation with multi-owner BindFocus/DynamicOn lifecycles,
 // and Shift-range anchor span isolation across disabled items.
 //
-//   sel.Sync([]int{0, 1, 2}); sel.Focus(0) // -> Focused() == (0, true)
-//   sel.ClearFocus()                       // -> Focused() == (0, false), BindFocus(-1).Get() == -1
-//   sel.Click(0, 0); sel.Click(4, Cmd); sel.Click(2, Cmd|Shift) // -> preserves disjoint key 4
+//	sel.Sync([]int{0, 1, 2}); sel.Focus(0) // -> Focused() == (0, true)
+//	sel.ClearFocus()                       // -> Focused() == (0, false), BindFocus(-1).Get() == -1
+//	sel.Click(0, 0); sel.Click(4, Cmd); sel.Click(2, Cmd|Shift) // -> preserves disjoint key 4
 package selection_test
 
 import (
@@ -48,12 +48,12 @@ var srKindNames = [...]string{
 }
 
 type selRecOp struct {
-	CfgMask  uint8 // read from ops[0]: Mode(0..2), Prune(bit2), DisallowEmpty(bit3)
-	Kind     selRecKind
-	Keys     []int
-	DisMask  uint8
-	KeyA     int
-	KeyB     int
+	CfgMask uint8 // read from ops[0]: Mode(0..2), Prune(bit2), DisallowEmpty(bit3)
+	Kind    selRecKind
+	Keys    []int
+	DisMask uint8
+	KeyA    int
+	KeyB    int
 }
 
 func decodeSelRecOps(b *oracle.ByteStream) []selRecOp {
@@ -733,11 +733,11 @@ func formatBFOp(op bfOp) string {
 }
 
 type bfObs struct {
-	HasFocus       bool
-	FocusKey       int
-	IsZeroFocused  bool
-	AllSigsMatch   bool
-	AltSentinelOK  bool
+	HasFocus      bool
+	FocusKey      int
+	IsZeroFocused bool
+	AllSigsMatch  bool
+	AltSentinelOK bool
 }
 
 func formatBFObs(o bfObs) string {

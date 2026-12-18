@@ -201,9 +201,9 @@ func defaultUnmarshalToolInput[In any](raw []byte) (In, error) {
 	return in, nil
 }
 
-func (t *typedTool[In, Out]) Name() string               { return t.name }
-func (t *typedTool[In, Out]) Description() string        { return t.description }
-func (t *typedTool[In, Out]) Schema() json.RawMessage    { return slices.Clone(t.schema) }
+func (t *typedTool[In, Out]) Name() string            { return t.name }
+func (t *typedTool[In, Out]) Description() string     { return t.description }
+func (t *typedTool[In, Out]) Schema() json.RawMessage { return slices.Clone(t.schema) }
 
 func (t *typedTool[In, Out]) RequiresApproval(rawArgs json.RawMessage) (bool, error) {
 	if t.approval == RequireApproval {

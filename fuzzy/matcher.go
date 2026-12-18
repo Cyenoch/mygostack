@@ -10,9 +10,9 @@ import (
 )
 
 const (
-	maxDPCells       = 16384
-	maxGreedyStarts  = 32
-	negInfScore      = math.MinInt / 4
+	maxDPCells      = 16384
+	maxGreedyStarts = 32
+	negInfScore     = math.MinInt / 4
 )
 
 // Matcher reuses internal DP scratch buffers and a flat [Range] slab across

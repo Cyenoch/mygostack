@@ -52,7 +52,7 @@ func Path[P any]() PathBuilder[P] {
 func identityProj[T any](p *T) *T { return p }
 
 func decodeString(raw string) (string, error) { return raw, nil }
-func encodeString(v string) string          { return v }
+func encodeString(v string) string            { return v }
 
 func decodeInt(name string) func(string) (int, error) {
 	return func(raw string) (int, error) {

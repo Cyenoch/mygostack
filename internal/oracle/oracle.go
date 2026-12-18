@@ -27,10 +27,10 @@ type Record[Obs any] struct {
 }
 
 type Verdict struct {
-	Pass                    bool
-	LawID, Checkpoint       string
-	Step                    int
-	Message                 string
+	Pass              bool
+	LawID, Checkpoint string
+	Step              int
+	Message           string
 }
 
 func OK() Verdict { return Verdict{Pass: true} }
