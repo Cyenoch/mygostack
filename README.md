@@ -39,10 +39,10 @@
 ## Install
 
 ```sh
-go get github.com/Cyenoch/mygostack@v0.5.0
+go get github.com/Cyenoch/mygostack@v0.6.0
 ```
 
-Requires Go `1.27.3+` and [`github.com/egoist/mygo`](https://github.com/egoist/mygo) (`v1.0.0-beta.13+`).
+Requires Go `1.27.3+` and [`github.com/egoist/mygo`](https://github.com/egoist/mygo) (`v1.0.0-beta.14+`).
 
 ## Architecture & Ecosystem
 
@@ -60,7 +60,7 @@ Requires Go `1.27.3+` and [`github.com/egoist/mygo`](https://github.com/egoist/m
 
 ## Packages
 
-| Layer | Package | Import Path | Capabilities (`v0.5.0`) |
+| Layer | Package | Import Path | Capabilities (`v0.6.0`) |
 | :--- | :--- | :--- | :--- |
 | **Core Triad** | **[`router`](https://cyenoch.github.io/mygostack/#/packages/router)** | `github.com/Cyenoch/mygostack/router` | Pointer-projected `Path[P]` / `Search[S]`, `StrCSV` & `PreserveOrder`, `NavPhase` guards, `KeepAlive` hooks, `Link` preload |
 | **Core Triad** | **[`query`](https://cyenoch.github.io/mygostack/#/packages/query)** | `github.com/Cyenoch/mygostack/query` | Shared async cache, singleflight dedupe, `Tag` invalidation, 3-slot `View`, `UseMutation` with `SetDataRollback` |
@@ -304,9 +304,8 @@ func buildRouter(requireAuth router.GuardFunc, prefetch func(context.Context, in
 }
 ```
 
-**Pure-userland boundaries (`mygo@v1.0.0-beta.13`):**
-- `Navigator` and `router.Link` enforce guards and blockers; direct `ui.Router.Push`/`Back`, native `ui.Link`, `ui.BackButton`, `Cmd+[`/`Alt+Left`, browser `popstate`, and OS `SystemStack` gestures bypass `Navigator`.
-- Per-page search snapshots update only while active; active tracking keys on `(routeID, canonical escaped prefix)`, and `WithMaxKeepAlive` clamps to `0..10`.
+**Native `ui.Router` integration (`mygo@v1.0.0-beta.14`):**
+- `BeforeNavigate`, `Route.PreventPop`/`OnPopAttempt`, `Route.Location`/`Route.Active`, `HistoryMode`/`BasePath`, `Router.MaxKeepAlive`/`Route.KeepAlive`, and per-route `Transition`/`Animation` are wired natively to `ui.Router`.
 
 </details>
 
